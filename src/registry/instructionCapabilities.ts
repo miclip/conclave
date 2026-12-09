@@ -36,7 +36,7 @@
 import type { InstructionCapabilities } from './types.ts'
 
 /** Verbatim `claude --version`. */
-const CLAUDE_VERSION = '2.1.325 (Claude Code)'
+const CLAUDE_VERSION = '2.1.340 (Claude Code)'
 /** Verbatim `codex --version`. */
 const CODEX_VERSION = 'codex-cli 0.153.4'
 /** Verbatim `opencode --version`. */
@@ -48,10 +48,19 @@ export const CLAUDE_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
   subagents: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    source: '`claude --help`: `--agents <json-or-file>  JSON object defining custom agents, or with --print the path to a file that holds one`; `Task` and `Agent` in the installed bundle',
+    // Measured against 2.1.340: the subagent tool is named `Agent`. "To delegate work to a
+    // subagent, use the Agent tool instead", "Subagents started through the Agent tool in this
+    // session", and `tools:Agent` in the pooled tool-name list. `Task` survives only in a few
+    // older strings ("can be invoked via the Task tool", "Subagent type for Task tool
+    // subagents", a planning prompt's "Use the Task tool to spawn parallel agents"); whether it
+    // is still accepted as an alias was not established. Neither bare name discriminates:
+    // `Task` matches inside `TaskStop`, `TaskCreate`, `TaskOutput` and JSC's `SharedTask`, and
+    // the only quoted `"Agent"` is Node's `http.Agent`. So the probe is the program naming the
+    // TOOL, in the phrase it uses for it.
+    source: '`claude --help`: `--agents <json-or-file>  JSON object defining custom agents, or with --print the path to a file that holds one`; "the Agent tool" in the installed bundle',
     // Not the `--help` line: that text is generated and its spacing shifts between builds, so a
     // search on it fails for formatting rather than for truth.
-    probes: ['--agents', 'Task'],
+    probes: ['--agents', 'the Agent tool'],
     sourceVersion: CLAUDE_VERSION,
   },
   backgroundTasks: {
@@ -69,20 +78,32 @@ export const CLAUDE_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
     supported: true,
     evidence: 'inferred_from_documented_event',
     source: '`claude --help`: `--bg, --background  Start the session in the background and return immediately. Prints the id that `claude attach`, `logs`, `stop` and `rm` take; `claude agents` lists them`, with `claude attach <id|name>`',
-    probes: ['--background'],
+    // Not the bare `--background`: 2.1.340 also carries sudo's flag list (`--askpass --bell
+    // --background --preserve-env ...`), which a bare search would pass on alone.
+    probes: ['--bg, --background'],
     sourceVersion: CLAUDE_VERSION,
   },
   autonomousLoop: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    // Measured against 2.1.325: the bundle advertises a time-based auto-expiry on recurring/cron
-    // loops -- `recurringMaxAgeMs`, "Recurring tasks auto-expire after ", "auto-expired after ",
-    // "-day limit when scheduling recurring jobs". The number of days is interpolated, so it
-    // cannot be read from the string. `ScheduleWakeup`'s "Clamped to [60, 3600]" bounds the
-    // interval between iterations, not how many there are. No iteration cap like kimi's below was
-    // found. Whether the expiry is the same kind of bound as kimi's is open: see #407.
-    source: '`ProposeGoalTool` and `<<autonomous-loop>>` in the installed bundle',
-    probes: ['ProposeGoalTool', 'autonomous-loop'],
+    // Measured against 2.1.340. `ProposeGoalTool` is gone from the bundle. The self-paced loop is
+    // `ScheduleWakeup`, a tool: `<<autonomous-loop>>tools:ScheduleWakeup`, "Session-scoped cron
+    // tasks (CronCreate, ScheduleWakeup, /loop) that will wake this session later", "a
+    // ScheduleWakeup (dynamic /loop) wakeup has fired". The probe is the tool's own refusal
+    // message, "ScheduleWakeup refused: `prompt` is required...", not the bare name, which also
+    // occurs inside the identifier `ScheduleWakeupInputError` and would pass on that alone.
+    //
+    // Bounds advertised: recurring/cron loops auto-expire by age -- `recurringMaxAgeMs`,
+    // "Recurring tasks auto-expire after ", "auto-expired after ", "-day limit when scheduling
+    // recurring jobs" -- and that age is configurable to off: "Age at which a recurring job ends;
+    // 0 = never". The number of days is interpolated, so it cannot be read from the string. The
+    // dynamic loop has a duration bound too: "Wakeup not scheduled. The loop reached its maximum
+    // duration — the loop has ended" (a UTF-16 string, so a UTF-8 probe cannot see it; the
+    // duration is not in it). `ScheduleWakeup`'s "Clamped to [60, 3600]" bounds the interval
+    // between iterations, not how many there are. No iteration cap like kimi's below was found.
+    // Whether these are the same kind of bound as kimi's is open: see #407.
+    source: '`ScheduleWakeup` tool ("ScheduleWakeup refused: ") and `<<autonomous-loop>>` in the installed bundle',
+    probes: ['ScheduleWakeup refused: ', 'autonomous-loop'],
     sourceVersion: CLAUDE_VERSION,
   },
 }
