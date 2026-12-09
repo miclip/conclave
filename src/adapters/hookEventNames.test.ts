@@ -40,8 +40,71 @@ const bundleOf = installedBundle
 /** A name no CLI dispatches. If this is ever "found", the search matches anything and proves nothing. */
 const CANARY = ABSENT_LITERAL_CANARY
 
-/** The event name as it appears in the program's own source: a quoted literal. */
-const dispatches = (bytes: Buffer, event: string) => bytes.includes(`"${event}"`)
+/**
+ * A name no CLI dispatches that LOOKS like one it might. The canary above is nonsense; this is
+ * shaped like an event and absent, which catches a search that has been widened until anything
+ * event-shaped passes.
+ */
+const PLAUSIBLE_ABSENT = 'PreFlurbleSwitch'
+
+/**
+ * A plausible event name that IS in the bundle, but only as a fragment of an unrelated
+ * identifier -- `SessionHistory` lives inside `currentSessionHistorySuppressed`. Nothing
+ * dispatches it.
+ *
+ * This is the control that matters, and mutation is what found it. Replacing the search below
+ * with a bare `bytes.includes(event)` -- the obvious widening, and the one I nearly shipped --
+ * passes every other assertion in this file INCLUDING `PLAUSIBLE_ABSENT`, because that name is
+ * absent from the bundle altogether and a bare search rejects it correctly for the wrong reason.
+ * Only a name that is present-as-substring and absent-as-event can tell the two searches apart.
+ *
+ * It is not hypothetical: `SessionEnd` occurs inside `hasInstalledModuleAtSessionEnd` and
+ * `endSessionEndpoint`. If Claude Code ever stops dispatching `SessionEnd`, a bare search goes on
+ * passing on those two identifiers alone, which is the exact failure `hookEventNames` exists to
+ * prevent.
+ */
+const SUBSTRING_ONLY = 'SessionHistory'
+
+/**
+ * Whether the program knows `event` as a hook name.
+ *
+ * NOT the quoted literal alone, which is what this was and what broke. Claude Code 2.1.340 pools
+ * its strings without quotes -- the bundle contains
+ * `...StopFailuresendInterruptSubagentStartfor Stop / SubagentStopPreCompactPreModelSwitch...`,
+ * names run together with no delimiter -- so `"SubagentStart"` is absent while `SubagentStart` is
+ * present. On that bundle the old search reported SIX of the thirteen registered events missing,
+ * all six of them live: `PostToolUseFailure` has its own row in the bundle's documented table,
+ * `ConfigChange` appears as "a ConfigChange hook blocked the latest change to settings",
+ * `SessionEnd` as `executeSessionEndHooks`. A test written to stop claims about another program
+ * going stale was itself making one.
+ *
+ * The bare substring is not the answer either: `SessionEnd` occurs inside
+ * `hasInstalledModuleAtSessionEnd` and `endSessionEndpoint`, so a bare search would have passed
+ * all six for the wrong reason and gone on passing after a real removal.
+ *
+ * So: four forms, any one of which is the program TALKING ABOUT the name as a hook rather than
+ * merely containing it.
+ *
+ * WHAT IT DOES NOT DISCRIMINATE, stated because it is a real limit: a generic single word that
+ * happens to precede " hook" somewhere -- `Session`, `Tool`, `End` all pass. That is tolerable
+ * only because the inputs are fixed CamelCase event names from `HOOK_EVENTS` and
+ * `KIMI_HOOK_EVENTS`, never arbitrary words, and because `PLAUSIBLE_ABSENT` demonstrates that a
+ * name shaped like an event and absent from the program is rejected. If this is ever pointed at
+ * free-form input, that assumption is gone.
+ *
+ * Validated against every Claude Code bundle on this machine, 2.1.325 through 2.1.340: all
+ * thirteen registered names found in all six, and the canary, `PLAUSIBLE_ABSENT` and
+ * `ProposeGoalTool` -- a literal 2.1.340 genuinely did remove -- rejected in all six.
+ */
+const dispatches = (bytes: Buffer, event: string) =>
+  bytes.includes(`"${event}"`) ||
+  // The bundle's own documented table of events: `| PostToolUseFailure | Tool name | ... |`.
+  bytes.includes(`| ${event} |`) ||
+  // Dispatch and failure messages: "<E> hook output", "<E> hooks failed", "<E> hooks cancelled",
+  // "runs no <E> hook". The space is what keeps this off `AtSessionEnd`-style identifiers.
+  bytes.includes(`${event} hook`) ||
+  // The dispatcher's own identifier, which is how `SessionEnd` shows up in 2.1.340.
+  bytes.includes(`execute${event}Hooks`)
 
 function checkNames(command: string, events: readonly string[], t: { diagnostic: (m: string) => void }) {
   const found = bundleOf(command)
@@ -55,6 +118,17 @@ function checkNames(command: string, events: readonly string[], t: { diagnostic:
     dispatches(found.bytes, CANARY),
     false,
     'the canary was found, so the search matches anything and the assertions below are vacuous',
+  )
+
+  assert.equal(
+    dispatches(found.bytes, PLAUSIBLE_ABSENT),
+    false,
+    `${PLAUSIBLE_ABSENT} was found, so the search passes anything shaped like an event name and the assertions below prove nothing`,
+  )
+  assert.equal(
+    dispatches(found.bytes, SUBSTRING_ONLY),
+    false,
+    `${SUBSTRING_ONLY} was found, so the search counts a fragment of an unrelated identifier as a dispatched event and would pass a removed one`,
   )
 
   const missing = events.filter((e) => !dispatches(found.bytes, e))
