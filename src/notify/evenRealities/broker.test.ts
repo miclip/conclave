@@ -481,8 +481,18 @@ test('#286 a broker nobody ever attached to lingers out, but not before its firs
   // connection that never opens a session -- a probe, as `brokerAlive` is -- is not a run:
   // counted as one, its hang-up re-armed the zero linger and shut the broker down under the
   // run it was probing for. (Both found by mutation.)
-  const b = await broker(t, 0)
+  // BEFORE `broker()`, not after (#415). The grace timer is armed by the last statement of
+  // `start()`, so an origin taken after `start()` resolves is already LATER than the timer's
+  // own. The floor below then has to be paid for out of however late the timer happens to
+  // fire -- measured here at about 4ms against a 5ms setup tail, so a margin of three or four
+  // milliseconds that nothing controls. Both quantities grow with load and they are not
+  // correlated, which is why this failed twice on the busiest CI job and nowhere else.
+  //
+  // Taken before, the setup tail ADDS to the elapsed time instead of being subtracted from it:
+  // the slower the machine, the more margin, which is the right direction for a floor. It costs
+  // the assertion nothing -- a broker that closed at half the grace still fails it.
   const started = Date.now()
+  const b = await broker(t, 0)
   await new Promise((r) => setTimeout(r, 100))
   assert.equal(await brokerAlive(b.socketPath), true, 'a zero linger still gives the first run time to connect')
   await new Promise((r) => setTimeout(r, 100))
