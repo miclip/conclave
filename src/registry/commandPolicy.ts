@@ -192,9 +192,11 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // healthy turns against a context that no longer contains the work being discussed.
       //
       // "LOOPS CARRY OVER" is new since this was first read. It leaves the refusal as it was
-      // and adds a hazard to it. A `/loop` the seat was running goes on firing into the
+      // and adds a hazard to it: a `/loop` the seat was running would go on firing into the
       // emptied context, and every turn it starts is charged to the run (#208) as work the
-      // relay believes continues the conversation it was having.
+      // relay believes continues the conversation it was having. READ FROM THE DESCRIPTION,
+      // not observed -- the clause is 2.1.341's own wording and the consequence is inferred
+      // from it. Nobody has run a `/loop` across a `/clear` to watch what happens.
       //
       // ALIASES NOT DECLARED HERE: 2.1.337 gives `/clear` `aliases:["reset","new"]`, and the
       // 2.1.341 composer still resolves `/reset` to it. Undeclared, so refused anyway, under
