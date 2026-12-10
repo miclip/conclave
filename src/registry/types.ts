@@ -365,12 +365,11 @@ export interface CommandDeclaration {
    * closely enough to be searched for again.
    *
    * The FORM varies per command AND per CLI, and it is not normalised, because normalising it
-   * would be a lie. On Claude, a bundled JavaScript program, commands are declared as
-   * `name:"..."` -- except `/quit`, which exists only as an alias inside another command's
-   * declaration, and `/loop`, whose declaration the bundle carries as a shipped file
-   * (`/loop (loop.md)`) rather than under a `name:` key. It IS a command: the composer renders
-   * it with its arguments, `[interval] [prompt]`, like any other. The pinnable literal for it
-   * is the menu description.
+   * would be a lie. On Claude, a bundled JavaScript program whose strings have been pooled
+   * since 2.1.340, names and aliases are no longer searchable. The pinnable literal is the
+   * description the composer shows beside the command, and `commandPolicy.ts` argues the
+   * choice. `/quit` is an alias with no description of its own, so it carries `/exit`'s, and
+   * the alias itself is unverified by the search.
    * On Codex, a Rust binary, the names are interned into a packed table with no separators, so
    * searching for a bare name proves nothing whatsoever and the pinnable literal is the
    * command's DESCRIPTION instead. One search shape over all of that would either miss most of
