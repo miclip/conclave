@@ -14,8 +14,35 @@
  *
  * HOW THE LITERALS WERE DERIVED, and why they look nothing alike across the two:
  *
- *   Claude Code is a bundled JavaScript program and declares each command as an object
- *   literal, so `name:"compact"` and the description beside it are searchable and specific.
+ *   Claude Code is a bundled JavaScript program, and through 2.1.337 it declared each command
+ *   as an object literal -- `name:"compact"`, its aliases and its description all searchable
+ *   together. From 2.1.340 the bundle is compiled and its strings pooled: names, aliases and
+ *   property keys sit in runs of unrelated identifiers with nothing to say what belongs to
+ *   what (`...reserved-namecommands_DEPRECATEDuserElsewhereinkpost-textsupportsNonInteractive
+ *   disableNonInteractive...`), so neither `name:"rewind"` nor a bare `rewind` (182 hits) is
+ *   evidence of anything (#419).
+ *
+ *   So a Claude `source` is THE DESCRIPTION THE COMPOSER SHOWS BESIDE THE COMMAND when its
+ *   name is typed -- read off the live composer, then found in the bundle. Argued rather than
+ *   assumed, because #419's caution stands: a description is prose, and prose gets reworded
+ *   (`/clear`'s was, between 2.1.260 and 2.1.336). What it has over every alternative:
+ *
+ *     - It is the one part of a declaration that survived the change of bundle form: present
+ *       once, as plain text, in 2.1.340 and 2.1.341, as it was inside the object literal
+ *       before. Names and aliases did not survive it.
+ *     - It is the COMPOSER's text, and the composer is the only way conclave delivers a
+ *       command. Several commands ship a second, `claude -p` declaration with its own
+ *       description (`/goal`, `/model`, `/config`); quoting that one checks a code path no
+ *       seat of ours uses.
+ *     - A reader can check it by eye: type the name, read the line.
+ *     - A rewording fails loudly, in the safe direction. It cannot pass silently over a
+ *       removed command, which is the failure this guard exists for.
+ *
+ *   ENCODING. The bundle stores a string that contains any non-ASCII character as UTF-16LE,
+ *   and the test searches the UTF-8 encoding of `source`. Every source below is ASCII, and
+ *   each composer description is too. A future source with an em-dash or a curly quote would
+ *   be reported missing while present, so look for it in UTF-16LE before believing it gone.
+ *   `/goal`'s `claude -p` description is exactly such a string.
  *
  *   Codex is a Rust binary. Its command NAMES are interned into a packed string table with no
  *   separators -- `...logoutquitexitrolloutps...` -- and every short name in it also occurs
@@ -35,7 +62,7 @@
 import type { CommandDeclaration, CommandPolicy } from './types.ts'
 
 /** Verbatim `claude --version` on the machine every Claude literal below was read from. */
-const CLAUDE_VERSION = '2.1.260 (Claude Code)'
+const CLAUDE_VERSION = '2.1.341 (Claude Code)'
 /** Verbatim `codex --version` on the machine every Codex literal below was read from. */
 const CODEX_VERSION = 'codex-cli 0.147.0'
 
@@ -50,18 +77,22 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       disposition: 'allowed',
       reason:
         'Housekeeping, and continuity-preserving by its own description: it summarises the conversation rather than dropping it, so nothing the relay believes about this seat stops being true.',
-      // Gated on an environment variable the operator may have set -- `isEnabled:()=>!Le(process.env.DISABLE_COMPACT)`
-      // in the same declaration. So the command may be present and still refuse to run, which
-      // is one of the two ways an allowed command can fail in a way no adapter observes.
-      source: 'name:"compact",description:"Free up context by summarizing the conversation so far"',
+      // Gated on the `DISABLE_COMPACT` environment variable, which the operator may have set.
+      // The 2.1.337 declaration made its `isEnabled` depend on it. 2.1.341 no longer shows
+      // which object reads it, but it still names it in its own refusal: "compaction is
+      // switched off in this session (DISABLE_COMPACT), for /compact and plugins alike". So the
+      // command can be present and still refuse to run. That is one of the two ways an allowed
+      // command can fail where no adapter observes it.
+      source: 'Free up context by summarizing the conversation so far',
     },
     {
       command: '/goal',
       description:
         'Sets a condition the seat keeps working toward before it stops. The seat starts a turn of its own on the condition the moment it is typed, and anything else in the same reply is delivered only after that turn ends -- so state the work in the condition, not beside it. Reach for it when the work has a finish line the seat might stop short of.',
       disposition: 'allowed',
-      // Verbatim `argumentHint` from the same declaration. The only command on either agent
-      // that takes one, and the briefing renders it for that reason.
+      // Verbatim `argumentHint` from the composer's declaration (2.1.337, the last bundle
+      // whose declarations are readable). Present once in 2.1.341, beside the composer
+      // description below. The briefing renders it.
       argumentHint: '[<condition> | clear]',
       // ALLOWED WHERE `/loop` IS REFUSED, and the difference is turn accounting rather than
       // ambition. `/loop` has the seat dispatch its own SUBSEQUENT turns, indefinitely. A goal
@@ -72,23 +103,32 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // This used to say a goal "extends the turn already running", and both #300 runs are
       // what that cost. It cannot: commands are typed between turns, so there is no turn
       // running to extend. Measured on 2.1.270 -- `/goal <condition>` dispatches
-      // `UserPromptSubmit` with its own `prompt_id`, the CLI tells the model to "treat the
-      // condition itself as your directive and immediately start working toward it", and
-      // `Stop` fires when it is met. A goal turn is therefore a WORKING turn the relay did not
+      // `UserPromptSubmit` with its own `prompt_id`, and `Stop` fires when it is met. The CLI
+      // tells the model to "immediately start (or continue) working toward it — treat the
+      // condition itself as your directive and do not pause to ask the user what to do".
+      // That text is verbatim from 2.1.341, where it is stored as UTF-16LE. A goal turn is therefore a WORKING turn the relay did not
       // dispatch: it is not charged to `--max-turns`, and nothing collects its report -- the
       // `/loop` caveat, for one turn. What it costs beyond that is duration, which the run's
       // deadlines already bound.
       reason:
         'Sets a condition the seat keeps working toward before it stops. Typed at a turn boundary, it opens a working turn of its own, which the relay tracks and waits out before its next send (#300); that turn is not charged to `--max-turns` and its report is not collected. The remaining cost is duration, which the run’s deadlines already bound.',
-      // `supportsNonInteractive:!0` in the same declaration: it is built to be dispatched
-      // without a human at the composer, which is how every command here is delivered.
+      // TWO DECLARATIONS, and this used to quote the wrong one. 2.1.337 declares `/goal` twice
+      // in one module. The composer's (`export default`, `local-jsx`) is "Set a goal Claude
+      // checks before stopping", with the argument hint. A separate `goalNonInteractive`
+      // carries `supportsNonInteractive:!0`, `thinClientDispatch:"post-text"` and "Set a goal
+      // — keep working until the condition is met". That second one is the `claude -p` path.
+      // Conclave types into the composer, so the first is the command a seat runs. This entry
+      // cited the second's `supportsNonInteractive` as evidence about the first.
       //
-      // TAKES AN ARGUMENT, unlike every other command declared on either agent:
-      // `argumentHint:"[<condition> | clear]"`. `SLASH_TOKEN` rules on every slash-token in
-      // the line, so a condition carrying a space-preceded slash earns a refusal naming that
-      // token -- the documented over-match, and a safe outcome with a poor message.
-      source:
-        'name:"goal",supportsNonInteractive:!0,thinClientDispatch:"post-text",description:"Set a goal \\u2014 keep working until the condition is met"',
+      // From 2.1.340 the two attributes are pooled identifiers, once each, attached to
+      // nothing a byte search can see. That does not matter here: neither is a claim about the
+      // command we type. The `-p` variant does still work: `claude -p "/goal clear"` on 2.1.341
+      // answers "No goal set" with zero model turns.
+      //
+      // `SLASH_TOKEN` rules on every slash-token in the line, so a condition carrying a
+      // space-preceded slash earns a refusal naming that token -- the documented over-match,
+      // and a safe outcome with a poor message.
+      source: 'Set a goal Claude checks before stopping',
     },
     {
       command: '/loop',
@@ -133,12 +173,16 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // A SKILL rather than a built-in command, which matters twice. It is shipped in the
       // bundle, so it is not an operator install -- but skill availability is per session and
       // nothing here observes it, so "the bundle ships it" is weaker than "this seat has it".
-      source: 'menuDescription:"Repeat a prompt or command on an interval (e.g. /loop 5m /foo)"',
+      //
+      // The source is the skill's `menuDescription` through 2.1.337. The composer shows it,
+      // and the skill's longer `description` ("Run a prompt or slash command on a recurring
+      // interval...") does not appear there.
+      source: 'Repeat a prompt or command on an interval (e.g. /loop 5m /foo)',
     },
     {
       command: '/clear',
       description:
-        'Starts a new session with empty context. The previous one stays on disk and is resumable.',
+        'Starts a new session with empty context. Loops carry over, and the previous session stays resumable in /resume.',
       disposition: 'refused',
       reason:
         'Discards continuity. Its own description says the session is replaced by an empty one; the relay would go on addressing a seat it believes has the run behind it.',
@@ -146,8 +190,18 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // `SessionStart`, and Claude Code dispatches one on a clear. So the parser survives and
       // the RELAY's belief does not, which is the more dangerous half -- an adapter reporting
       // healthy turns against a context that no longer contains the work being discussed.
-      source:
-        'name:"clear",description:"Start a new session with empty context; previous session stays on disk (resumable with /resume)"',
+      //
+      // "LOOPS CARRY OVER" is new since this was first read. It leaves the refusal as it was
+      // and adds a hazard to it: a `/loop` the seat was running would go on firing into the
+      // emptied context, and every turn it starts is charged to the run (#208) as work the
+      // relay believes continues the conversation it was having. READ FROM THE DESCRIPTION,
+      // not observed -- the clause is 2.1.341's own wording and the consequence is inferred
+      // from it. Nobody has run a `/loop` across a `/clear` to watch what happens.
+      //
+      // ALIASES NOT DECLARED HERE: 2.1.337 gives `/clear` `aliases:["reset","new"]`, and the
+      // 2.1.341 composer still resolves `/reset` to it. Undeclared, so refused anyway, under
+      // the "nobody looked" reason rather than this one.
+      source: 'Start a new session with empty context; loops carry over, and the old one stays in /resume',
     },
     {
       command: '/rewind',
@@ -159,7 +213,13 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // Its aliases are the tell: `checkpoint` and `undo`. Worse than `/clear` for
       // attribution rather than better, because the seat afterwards looks continuous and is
       // not, so nothing about it reads as an event worth investigating.
-      source: 'name:"rewind",aliases:["checkpoint","undo"]',
+      //
+      // The aliases have NO BYTE EVIDENCE from 2.1.340 on, and the test below does not check
+      // them. 2.1.337 declares `aliases:["checkpoint","undo"]`. In 2.1.340 and 2.1.341 no form
+      // of either sits near `rewind` or near each other. What establishes them on 2.1.341 is
+      // the live composer: typing `/checkpoint` or `/undo` offers `/rewind` with this
+      // description. Re-check it by hand when this moves.
+      source: 'Restore earlier code, conversation, or both',
     },
     {
       command: '/exit',
@@ -168,7 +228,10 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Ends the seat. Every later instruction the relay routes to it is routed to a process that is gone, and the run finds out through a deadline rather than through the command.',
-      source: 'name:"exit",aliases:["quit"]',
+      // The description is a getter in 2.1.337: "Exit the CLI", or "Detach from this
+      // background session (it keeps running)" when the session is a background one. Both are
+      // present once in 2.1.341. The first is what a seat's composer shows.
+      source: 'Exit the CLI',
     },
     {
       command: '/quit',
@@ -177,10 +240,18 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       // Declared in its own right rather than resolved through `/exit`. An undeclared command
       // is refused anyway, so this entry changes no outcome -- what it adds is that the alias
-      // is CHECKED against the bundle, so the day `/quit` stops being a way to end the seat,
-      // or starts meaning something else, this file has to be looked at.
+      // was CHECKED against the bundle, so the day `/quit` stopped being a way to end the seat
+      // this file would have to be looked at.
+      //
+      // THAT CHECK NO LONGER EXISTS, and this entry is now unverified by the test. 2.1.337
+      // declares `aliases:["quit"]` on `/exit`. From 2.1.340 the alias is a bare pooled word
+      // with nothing tying it to `/exit`: `exitquit`, `quitexit` and every quoted form are
+      // absent, and `quit` alone is too common to mean anything. The source below is `/exit`'s,
+      // so the test proves `/exit` exists and says nothing about the alias. The alias is
+      // established on 2.1.341 by the live composer only: typing `/quit` offers
+      // `/exit (quit) Exit the CLI`.
       reason: 'The alias `/exit` ships, and it ends the seat for the same reason and by the same route.',
-      source: 'name:"exit",aliases:["quit"]',
+      source: 'Exit the CLI',
     },
     {
       command: '/model',
@@ -193,7 +264,12 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // `HOOK_EVENTS` in `src/adapters/claude.ts` registers neither, so today a switch is
       // unobserved as well as unrecorded. Registering them would make the switch VISIBLE; it
       // would not make the launch-model report true, because that report is about launch.
-      source: 'name:"model",supportsNonInteractive:!0,description:"Set the AI model for Claude Code"',
+      //
+      // TWO DECLARATIONS, as with `/goal`, and this used to quote the `claude -p` one: "Set
+      // the AI model for Claude Code", `supportsNonInteractive:!0`. The composer's is a getter,
+      // `Switch model (currently <model>)`. The source is its fixed prefix, because the rest
+      // is whatever model the seat is on.
+      source: 'Switch model (currently ',
     },
     {
       command: '/config',
@@ -203,7 +279,11 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       reason:
         'Alters operator configuration. The settings a seat launched under are the operator’s choices, and an advisor that can rewrite them is deciding how the run is set up rather than how the work is done.',
       // `ConfigChange` is dispatched by 2.1.258 and registered by nothing here either.
-      source: 'name:"config",description:"Open settings"',
+      //
+      // The composer's declaration. 2.1.337 also declares a `claude -p` `/config` ("Set a
+      // setting by key"), and both carry `aliases:["settings"]`, which is not declared here.
+      // An undeclared alias is refused anyway.
+      source: 'Open settings',
     },
     {
       command: '/permissions',
@@ -212,7 +292,11 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Alters operator configuration, and the part of it the operator is most entitled to hold: which tools the seat may use. An advisor that can widen the allow rules can grant itself, through the seat, capabilities the human declined to grant.',
-      source: 'name:"permissions",aliases:["allowed-tools"],description:"Manage allow and deny tool permission rules"',
+      // `aliases:["allowed-tools"]` in 2.1.337. From 2.1.340 there is no byte form tying it to
+      // `/permissions`: every `allowed-tools` in the bundle is skill frontmatter. It is
+      // established on 2.1.341 by the live composer only, where typing `/allowed-tools`
+      // offers `/permissions`. The test checks the command and not the alias.
+      source: 'Manage allow and deny tool permission rules',
     },
     {
       command: '/hooks',
@@ -225,7 +309,7 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // orchestrator rather than merely misdescribe it: with `Stop` unregistered there is no
       // turn-completion signal at all, and #36's symptom is a seat that runs a turn and never
       // reports finishing it until the watchdog says so.
-      source: 'name:"hooks",description:"View hook configurations for tool events"',
+      source: 'View hook configurations for tool events',
     },
   ],
 }
