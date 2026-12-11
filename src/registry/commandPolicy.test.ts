@@ -150,12 +150,12 @@ test('Claude allows exactly the work-mode changes and refuses exactly the rest',
   assert.deepEqual(
     by('allowed'),
     ['/compact', '/goal', '/loop'],
-    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns go uncounted (#208) and it is allowed anyway, because a loop the operator permitted and the advisor chose is delegated work rather than work nobody sanctioned',
+    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns are charged like any other since #208, so the ceilings stay true and what is still lost is their reports, which nothing collects',
   )
   assert.deepEqual(
     by('refused'),
     ['/clear', '/config', '/exit', '/hooks', '/model', '/permissions', '/rewind'],
-    'each of these either ends or discards the continuity the relay believes it has, changes what the operator configured, or -- /loop alone -- leaves the seat taking turns no counter charges',
+    'each of these either ends or discards the continuity the relay believes it has, or changes what the operator configured',
   )
 })
 
