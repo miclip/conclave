@@ -124,25 +124,15 @@ export const CAPABILITY_DESCRIPTORS = [
     term: 'autonomous cross-turn continuation',
     instruction:
       'choose and dispatch a SUBSEQUENT turn of its own, rather than stopping and waiting to ' +
-      'be given the next one',
-    // NOT INSTRUCTABLE HERE, and the reason is structural rather than a policy anyone chose.
-    // `Relay#exchangeTurn` sends once and returns on the FIRST `turn_end` after that send --
-    // one `turn_end` per exchange, by construction -- and it increments `#turnsTaken` exactly
-    // once per dispatch, before the send. A turn the seat gives itself therefore arrives after
-    // the exchange has already returned: it is not the report the relay collected, and it
-    // appears in NEITHER of the two counters that bound a run. `#turnsTaken` is what the turn
-    // ceiling reads (`--max-turns`), and it was incremented for the dispatched turn alone; the
-    // advisor loop's own counter is what `--rounds` bounds, and a turn nobody asked for is not
-    // an iteration of that loop. So the work happens and no allowance is charged for it.
-    //
-    // SAID NARROWLY ON PURPOSE. This is an accounting claim about two integers and nothing
-    // more. It is NOT a claim about `--max-minutes`, which reads `activeMs` -- wall-clock net
-    // of pauses -- and goes on running while a self-dispatched turn does, so nothing here
-    // evades it. The capability is genuine and stays declared; what would be false is telling
-    // an advisor it may instruct a seat to use it here.
-    notInstructable:
-      'the relay takes one `turn_end` per exchange, so a turn the seat gives itself is counted ' +
-      'by neither the turn ceiling nor the advisor loop',
+      'be given the next one. Such a turn is CHARGED against the turn ceiling, but its report ' +
+      'is NOT collected or routed back to you, so the run cannot say what that turn did',
+    // Instructable since #208 made the accounting true: `Relay#chargeUnsolicitedTurn` adds a
+    // non-replayed unsolicited `turn_start` to `#turnsTaken` (enforced at the next turn
+    // boundary). What survives is the reporting gap: `#exchangeTurn` returns on the first
+    // `turn_end` after its send, so a turn the seat gives itself is never a collected report,
+    // and the run record -- built from collected reports -- cannot say what it did. Raw events
+    // reach the stream, but nothing surfaces them to the advisor, so the instruction does not
+    // mention them.
   },
 ] as const satisfies readonly CapabilityDescriptor[]
 
@@ -175,8 +165,8 @@ void _EVERY_TERM_HAS_A_DESCRIPTOR
  * inventing a "cannot" line would report a limit nobody verified.
  *
  * WHICH IS WHY THE CLOSING SENTENCE SAYS WHAT IT SAYS. It once read "anything not listed is
- * simply not claimed for that seat", which `notInstructable` makes FALSE: `autonomousLoop` is
- * claimed by two of the four built-in agents and is listed for none of them. The sentence now
+ * simply not claimed for that seat", which `notInstructable` makes FALSE: a withheld row is
+ * claimed by the CLI and listed for no seat (as `autonomousLoop` was until #432). The sentence now
  * says only that an unlisted capability is not to be instructed here, which holds under every
  * reason a row can be missing, and it does not offer a reason it cannot know.
  *

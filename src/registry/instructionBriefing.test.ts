@@ -25,26 +25,6 @@ import { EVIDENCE_LEVELS } from '../contract/outcome.ts'
 import { CLAUDE_COMMAND_POLICY } from './commandPolicy.ts'
 import type { CommandPolicy, GradedClaim, InstructionCapabilities } from './types.ts'
 
-/**
- * The table as the RENDERER sees it. Read off the `as const` tuple directly, a row without
- * `notInstructable` does not have the property at all and TypeScript refuses to look for it --
- * which is the wrong shape for a test asking which rows carry it.
- */
-const DESCRIPTORS: readonly CapabilityDescriptor[] = CAPABILITY_DESCRIPTORS
-/** The rows that reach the advisor: every descriptor not marked as unusable here. */
-const INSTRUCTABLE = DESCRIPTORS.filter((d) => d.notInstructable === undefined)
-/** The rows that do not, which is the set the test below pins by name. */
-const WITHHELD_ROWS = DESCRIPTORS.filter((d) => d.notInstructable !== undefined)
-/**
- * The withheld row itself, reached by its POSITION in the tuple rather than by a `find`.
- *
- * A `find` returns `T | undefined` and needs an `assert.ok` to narrow, which puts an assertion
- * in the test that pins nothing: no mutation can kill it without killing a real one first. The
- * tuple index is exact at compile time, so the lookup costs no assertion at all -- and which row
- * sits at this index is already pinned, by the key order asserted in the test above.
- */
-const WITHHELD = CAPABILITY_DESCRIPTORS[6]
-
 const claim = (over: Partial<GradedClaim> = {}): GradedClaim => ({
   supported: true,
   evidence: 'inferred_from_documented_event',
@@ -84,10 +64,11 @@ test('the seven canonical terms render in the descriptors’ order, not the decl
     'all seven §4a terms, with the three background rows adjacent and escalating in scope',
   )
   const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED)
-  // The KEYS above are all seven -- order is data and every term keeps its row. What is looked
-  // for in the TEXT is the instructable subset, because a `notInstructable` row is data with no
-  // sentence; the test below owns which rows those are.
-  const at = INSTRUCTABLE.map((d) => {
+  // EVERY production row, not a filtered subset. No row of the shipped table is withheld any
+  // more (#432: `autonomousLoop` became instructable once #208 charged its turns), so marking
+  // one `notInstructable` again has to fail HERE, by name, rather than quietly shrink the set a
+  // filtered loop would iterate. The filter itself is proven from a fixture, below.
+  const at = CAPABILITY_DESCRIPTORS.map((d) => {
     const i = text.indexOf(d.instruction)
     assert.notEqual(i, -1, `${d.key} must be rendered at all`)
     return i
@@ -95,32 +76,67 @@ test('the seven canonical terms render in the descriptors’ order, not the decl
   assert.deepEqual(at, [...at].sort((a, b) => a - b), 'rendered in descriptor order')
 })
 
+/**
+ * A descriptor table no production row is in, so the `notInstructable` filter can be proven on
+ * data this file controls.
+ *
+ * The production table has no withheld row (#432), and inventing one there to have something to
+ * test would be a false claim about a real capability. The renderer takes its descriptors as an
+ * argument, so it can be handed this instead. The keys are borrowed because `key` must name an
+ * `InstructionCapabilities` field; every word a block could print is invented, so a hit in the
+ * text can only have come from this table.
+ *
+ * NO RUN-LEVEL COUNTERPART. `src/relay/capabilityBriefing.test.ts` once proved a withheld claim
+ * costs a whole run nothing, using `autonomousLoop`. The relay passes the fixed production table
+ * (`Relay` imports `CAPABILITY_DESCRIPTORS` and takes no other), so with no withheld production
+ * row there is no honest run to build: the only way to make one would be to mark a real
+ * capability withheld for the test. That test is retired rather than faked; the filter it relied
+ * on is pinned here, and the relay's composition of a block is pinned by that file's others.
+ */
+const FIXTURE_DESCRIPTORS: readonly CapabilityDescriptor[] = [
+  { key: 'subagents', term: 'fixture term that is offered', instruction: 'do the offered fixture thing' },
+  {
+    key: 'boundedIteration',
+    term: 'fixture term that is withheld',
+    instruction: 'do the withheld fixture thing',
+    notInstructable: 'a reason this fixture invented',
+  },
+]
+const [OFFERED, WITHHELD] = FIXTURE_DESCRIPTORS as [CapabilityDescriptor, CapabilityDescriptor]
+
 test('a capability this orchestrator cannot act on stays declared and renders nothing', () => {
-  // `autonomousLoop` is the first row to be data-only, and the reason is structural. The relay
-  // takes ONE `turn_end` per exchange -- `Relay#exchangeTurn` returns on the first one after its
-  // send -- and increments `#turnsTaken` once per dispatch, before the send. A turn the seat
-  // gives itself therefore lands after the exchange has returned, and is counted by neither the
-  // turn ceiling nor the advisor loop. The claim is still true of the CLIs, so it stays in the
-  // data; what would be false is telling an advisor to instruct it here.
-  //
-  // WHAT THIS TEST DOES NOT ASSERT, and why. That the row still exists, that its term is still
-  // spelled the canonical way, that the two CLIs advertising it still declare it, and that a
-  // withheld-only declaration costs a run nothing are all pinned elsewhere -- by the order test
-  // above, the vocabulary test below, `instructionCapabilities.test.ts`, and the run-level test
-  // in `src/relay/capabilityBriefing.test.ts` respectively. Restating any of them bought a
-  // second copy of a guard rather than a guard: every mutation that killed the copy killed the
-  // original too, which is what a redundant assertion looks like from the outside.
-  const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED)
+  const both = { subagents: claim(), boundedIteration: claim() }
+  const text = instructionCapabilityBriefing(FIXTURE_DESCRIPTORS, both)
 
-  // EXACTLY this row, by name. A filter that took a second row with it would read identically
-  // in every other assertion here, and nothing else counts them.
-  assert.deepEqual(WITHHELD_ROWS.map((d) => d.key), ['autonomousLoop'], 'one row is withheld')
-  assert.ok(WITHHELD.notInstructable, 'and the mark carries the reason it is withheld')
-
-  // Absent from the block even with every capability declared supported -- which is the mixed
-  // case: six instructable rows and this one, all declared, in one declaration.
+  // The withheld row is DECLARED SUPPORTED and still absent: the mark, not the claim, drops it.
+  assert.ok(text.includes(`${OFFERED.term} — ${OFFERED.instruction}.`), 'its neighbour renders')
   assert.ok(!text.includes(WITHHELD.instruction), 'its instruction never reaches the advisor')
   assert.ok(!text.includes(WITHHELD.term), 'and neither does its term')
+
+  // THE CONTROL that makes the absence mean something. The same row with the mark removed,
+  // under the same declaration, renders -- so it is the mark doing the dropping, and not a key
+  // the declaration happens to miss or a term the renderer happens not to print.
+  const unmarked: CapabilityDescriptor = { key: WITHHELD.key, term: WITHHELD.term, instruction: WITHHELD.instruction }
+  assert.ok(
+    instructionCapabilityBriefing([OFFERED, unmarked], both).includes(WITHHELD.instruction),
+    'unmarked, the very same row is offered',
+  )
+
+  // INDISTINGUISHABLE IN THE OUTPUT from the two other ways a row is not offered, byte for byte.
+  // Distinct in the data -- a mark on the descriptor, a `false` on the claim, a missing key --
+  // and one rendering, because none of the three is something to tell the advisor.
+  const withheldOnly = instructionCapabilityBriefing(FIXTURE_DESCRIPTORS, { boundedIteration: claim() })
+  assert.equal(withheldOnly, '', 'a seat whose only claim is withheld costs no briefing at all')
+  assert.equal(
+    text,
+    instructionCapabilityBriefing(FIXTURE_DESCRIPTORS, { subagents: claim(), boundedIteration: claim({ supported: false }) }),
+    'withheld reads exactly as declared false',
+  )
+  assert.equal(
+    text,
+    instructionCapabilityBriefing(FIXTURE_DESCRIPTORS, { subagents: claim() }),
+    'and exactly as not declared at all',
+  )
 
   // The closing sentence had to move with it. "Anything not listed is simply not claimed for
   // that seat" is FALSE the moment a claimed capability is withheld, and it is false in the
@@ -391,7 +407,7 @@ test('more than one seat labels every block, even when only one of them declares
     'and claims no more',
   )
 
-  // beta's claim has to be an INSTRUCTABLE one. Given `autonomousLoop`, beta renders nothing,
+  // beta's claim has to be a SUPPORTED one. Given only a false claim, beta renders nothing,
   // `indexOf('SEAT beta')` is -1 and the slice below silently stops asserting anything.
   const both = instructionBriefingForSeats(CAPABILITY_DESCRIPTORS, [
     { id: 'alpha', declared: { subagents: claim() } },
@@ -447,7 +463,7 @@ test('every bullet names the canonical term it is describing', () => {
     'the §4a vocabulary, verbatim',
   )
   const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED)
-  for (const d of INSTRUCTABLE) {
+  for (const d of CAPABILITY_DESCRIPTORS) {
     assert.ok(
       text.includes(`${d.term} — ${d.instruction}.`),
       `${d.key} must be rendered as its term followed by its instruction`,
