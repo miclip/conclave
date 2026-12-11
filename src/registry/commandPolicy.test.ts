@@ -150,7 +150,7 @@ test('Claude allows exactly the work-mode changes and refuses exactly the rest',
   assert.deepEqual(
     by('allowed'),
     ['/compact', '/goal', '/loop'],
-    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns are charged like any other since #208, so the ceilings stay true and what is still lost is their reports, which nothing collects',
+    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns are charged like any other since #208, so the turn ceiling stays true and what is still lost is their reports, which nothing collects',
   )
   assert.deepEqual(
     by('refused'),
@@ -207,10 +207,10 @@ test('/model is refused because the launch-model report is immutable, not merely
 test('/loop names what it still costs, now that the accounting no longer costs anything', () => {
   // THE REVERSAL, TWICE. #200 declared /loop allowed as a work-mode change; it was then refused
   // on a clause that rule did not have -- a looped turn landed after `#exchangeTurn` returned
-  // and was charged to neither `--max-turns` nor `--rounds`. That was written down as a property
-  // of the command. It was a property of the RELAY, and #208 fixed it: an unsolicited
-  // `turn_start` is charged like any other, so the ceilings are true and the refusal lost its
-  // argument.
+  // and was not charged to `--max-turns` (`--rounds` bounds advisor turns and never counted an
+  // implementer turn). That was written down as a property of the command. It was a property of
+  // the RELAY, and #208 fixed it: an unsolicited `turn_start` is charged like any other, so the
+  // turn ceiling is true and the refusal lost its argument.
   //
   // What survives is a real cost of a different kind, and this test exists to keep the entry
   // naming it. `#exchangeTurn` returns on the first `turn_end` after its send, so a looped
@@ -230,16 +230,32 @@ test('/loop names what it still costs, now that the accounting no longer costs a
   )
   assert.ok(
     !/not charged|charged to neither/i.test(reason),
-    'and must not still claim the turns escape the ceilings, which stopped being true at #208',
+    'and must not still claim the turns escape the turn ceiling, which stopped being true at #208',
   )
 
   // The ADVISOR's copy has to carry it too, and that is the half that actually reaches a
   // decision: `reason` is for reviewers and the refusal path, `description` is what the
   // briefing renders (#206). A cost stated only in the reason is a cost the advisor never sees.
+  const description = entry?.description ?? ''
   assert.match(
-    entry?.description ?? '',
+    description,
     /report/i,
     'the description is what the advisor reads, so the cost it is being asked to spend belongs there',
+  )
+  // And stated as the cost it IS. Not "the events are lost" -- they reach the stream -- and not
+  // anything the advisor could take as observability it lacks: what is missing is a collected
+  // report, so the run itself cannot say what those turns did.
+  assert.match(
+    description,
+    /the run cannot say what those turns did/,
+    'the advisor-facing cost is that the run cannot say what those turns did',
+  )
+  // `--rounds` bounds ADVISOR turns (`boundOf`) and has never counted an implementer turn, so
+  // naming it here would tell the advisor a self-started turn spends its budget (#432).
+  assert.doesNotMatch(
+    description,
+    /--rounds/,
+    'the description must not name --rounds, which never counted a seat turn',
   )
 })
 
