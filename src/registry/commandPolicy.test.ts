@@ -41,12 +41,16 @@ function declared(policy: CommandPolicy | undefined, who: string) {
   return policy as Extract<CommandPolicy, { kind: 'declared' }>
 }
 
-const PINNED: ReadonlyArray<readonly [string, string, Extract<CommandPolicy, { kind: 'declared' }>]> = [
-  ['claude', '2.1.258 (Claude Code)', CLAUDE_COMMAND_POLICY as Extract<CommandPolicy, { kind: 'declared' }>],
-  ['codex', 'codex-cli 0.147.0', CODEX_COMMAND_POLICY as Extract<CommandPolicy, { kind: 'declared' }>],
+// NO VERSION COLUMN, deliberately. #201 removed the comparison against a hardcoded copy of
+// each policy's pin, because a copy only proves the file agrees with itself; the literals were
+// left behind and drifted until #425. The pin lives beside the literals it was read from, in
+// `commandPolicy.ts`. Do not reintroduce one here.
+const PINNED: ReadonlyArray<readonly [string, Extract<CommandPolicy, { kind: 'declared' }>]> = [
+  ['claude', CLAUDE_COMMAND_POLICY as Extract<CommandPolicy, { kind: 'declared' }>],
+  ['codex', CODEX_COMMAND_POLICY as Extract<CommandPolicy, { kind: 'declared' }>],
 ]
 
-for (const [command, , policy] of PINNED) {
+for (const [command, policy] of PINNED) {
   test(`every command the ${command} policy considered is one the installed ${command} still has`, (t) => {
     // Asserted BEFORE the skip below, deliberately. Everything after it degrades to a skip on
     // a machine without that CLI installed, and a guard that can be skipped must not be the
@@ -161,7 +165,7 @@ test('Codex allows exactly /compact and /review, and refuses exactly the rest', 
 test('the two pty policies apply one rule, not two: /compact and /model land the same way on both', () => {
   // The rule lives on `CommandPolicy` and is applied per CLI. If the same verb came out
   // differently on two adapters with no reason given, the rule would not be doing the deciding.
-  for (const [agent, policy] of PINNED.map(([a, , p]) => [a, p] as const)) {
+  for (const [agent, policy] of PINNED) {
     const compact = policy.commands.find((c) => c.command === '/compact')
     const model = policy.commands.find((c) => c.command === '/model')
     assert.equal(compact?.disposition, 'allowed', `${agent} /compact is a work-mode change`)
@@ -175,7 +179,7 @@ test('/model is refused because the launch-model report is immutable, not merely
   // launch model is recorded once and never revised, so a mid-run switch does not update that
   // record -- it falsifies it. Asserted on BOTH pty adapters, because the report is the same
   // report either way.
-  for (const [agent, , policy] of PINNED) {
+  for (const [agent, policy] of PINNED) {
     const entry = policy.commands.find((c) => c.command === '/model')
     assert.ok(entry, `${agent} must consider /model rather than leave it undeclared`)
     assert.equal(entry.disposition, 'refused')
@@ -286,7 +290,7 @@ test('Codex /compact is allowed on evidence that compaction stays inside the rol
 })
 
 test('every declaration says why, and quotes what it was read from', () => {
-  for (const [agent, , policy] of PINNED) {
+  for (const [agent, policy] of PINNED) {
     for (const c of policy.commands) {
       assert.ok(c.command.startsWith('/'), `${agent} ${c.command} must be spelled as it would be typed`)
       assert.ok(c.reason.trim().length > 0, `${agent} ${c.command} must say which clause of the rule decides it`)
