@@ -81,6 +81,19 @@ for (const [command, policy] of PINNED) {
       [],
       `these declarations were read from a ${command} that is no longer the installed one, so each must be re-derived against it -- an allowance that permits nothing and a refusal that guards nothing both read as checked`,
     )
+
+    // And every alias that HAS a literal naming its relationship to the primary (#424). The
+    // ones with `null` cannot be searched for, and are listed by name in a test below instead.
+    const missingAliases = policy.commands.flatMap((c) =>
+      (c.aliases ?? [])
+        .filter((a) => a.source !== null && !found.bytes.includes(a.source))
+        .map((a) => `${a.command} -> ${c.command}`),
+    )
+    assert.deepEqual(
+      missingAliases,
+      [],
+      `the literal tying each of these aliases to its command is gone from the installed ${command}, so the alias must be re-checked in the composer and either re-sourced or marked null`,
+    )
   })
 
   test(`the ${command} policy records ONE version its literals were read from`, () => {
@@ -137,12 +150,12 @@ test('Claude allows exactly the work-mode changes and refuses exactly the rest',
   assert.deepEqual(
     by('allowed'),
     ['/compact', '/goal', '/loop'],
-    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns go uncounted (#208) and it is allowed anyway, because a loop the operator permitted and the advisor chose is delegated work rather than work nobody sanctioned',
+    'the seat may be asked to summarise its conversation, to hold a condition before stopping, and to repeat a prompt on an interval; /loop’s turns are charged like any other since #208, so the ceilings stay true and what is still lost is their reports, which nothing collects',
   )
   assert.deepEqual(
     by('refused'),
-    ['/clear', '/config', '/exit', '/hooks', '/model', '/permissions', '/quit', '/rewind'],
-    'each of these either ends or discards the continuity the relay believes it has, changes what the operator configured, or -- /loop alone -- leaves the seat taking turns no counter charges',
+    ['/clear', '/config', '/exit', '/hooks', '/model', '/permissions', '/rewind'],
+    'each of these either ends or discards the continuity the relay believes it has, or changes what the operator configured',
   )
 })
 
@@ -465,4 +478,78 @@ test('a line with no slash command is refused rather than treated as one', () =>
   const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, 'compact')
   assert.equal(ruling.verdict, 'refused')
   assert.match(ruling.reason, /not a slash command/)
+})
+
+/**
+ * Every alias whose only evidence is the live composer, by name (#424). Adding a `null` source
+ * means adding it here too, so an unsourced alias is a visible decision rather than a default.
+ */
+const UNSOURCED_ALIASES = [
+  'claude /allowed-tools -> /permissions',
+  'claude /checkpoint -> /rewind',
+  'claude /quit -> /exit',
+  'claude /settings -> /config',
+  'claude /undo -> /rewind',
+]
+
+test('every alias with no bundle literal is listed by name, so none is added silently', () => {
+  const unsourced = PINNED.flatMap(([agent, policy]) =>
+    policy.commands.flatMap((c) =>
+      (c.aliases ?? []).filter((a) => a.source === null).map((a) => `${agent} ${a.command} -> ${c.command}`),
+    ),
+  ).sort()
+  assert.deepEqual(unsourced, UNSOURCED_ALIASES)
+})
+
+test('an alias source names the alias AND its command, so it cannot be the primary’s literal borrowed', () => {
+  // The /quit failure (#427): a source that names only the primary is found whenever the
+  // primary exists, so its search cannot fail for the alias. A literal that contains neither
+  // slash form, or only one, is not evidence about the relationship.
+  for (const [agent, policy] of PINNED) {
+    for (const c of policy.commands) {
+      for (const a of c.aliases ?? []) {
+        if (a.source === null) continue
+        assert.ok(a.source.includes(a.command), `${agent} ${a.command}: the source must name the alias`)
+        assert.ok(a.source.includes(c.command), `${agent} ${a.command}: the source must name ${c.command}`)
+      }
+    }
+  }
+})
+
+test('no name is declared twice in one policy, as a command or as an alias', () => {
+  // `ruleOnCommand` keys one map by every name, so a duplicate would be ruled by whichever
+  // entry happened to come last, silently.
+  for (const [agent, policy] of PINNED) {
+    const names = policy.commands.flatMap((c) => [c.command, ...(c.aliases ?? []).map((a) => a.command)])
+      .map((n) => n.toLowerCase())
+    assert.deepEqual(names.filter((n, i) => names.indexOf(n) !== i), [], `${agent} declares a name twice`)
+  }
+})
+
+test('an alias of an allowed command is allowed, with the command’s reason (#424)', () => {
+  // `/proactive` was refused as undeclared while `/loop` was allowed: one command, two
+  // contradictory rulings.
+  const loop = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/loop 5m check the build')
+  const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/Proactive 5m check the build')
+  assert.equal(ruling.verdict, 'allowed', 'resolved case-insensitively, as a command is')
+  assert.equal(ruling.reason, loop.reason)
+  assert.equal(ruling.command, '/loop', 'an allowance names the entry that allowed it')
+  assert.equal(ruling.line, '/Proactive 5m check the build', 'and the line is submitted as typed')
+})
+
+test('an alias of a refused command is refused with the command’s reason, not as undeclared', () => {
+  for (const [alias, primary] of [
+    ['/reset', '/clear'],
+    ['/new', '/clear'],
+    ['/settings', '/config'],
+    ['/quit', '/exit'],
+    ['/checkpoint', '/rewind'],
+    ['/undo', '/rewind'],
+    ['/allowed-tools', '/permissions'],
+  ] as const) {
+    const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, alias)
+    assert.equal(ruling.verdict, 'refused', alias)
+    assert.equal(ruling.command, alias, `${alias}: a refusal names the token the advisor typed`)
+    assert.equal(ruling.reason, ruleOnCommand(CLAUDE_COMMAND_POLICY, primary).reason, `${alias} has ${primary}’s reason`)
+  }
 })
