@@ -200,6 +200,10 @@ export const DEFAULT_CAPABILITY_SUBJECT = 'THE IMPLEMENTER SEAT IN THIS RUN'
  * composer and absence is nobody having read the CLI, and neither has a verb to offer. Within
  * `declared`, a REFUSAL is a considered entry and must not be rendered: the block is a list of
  * what may be asked for, and a refusal in it reads as a suggestion.
+ *
+ * Aliases are not listed (#424). Each is the same command under a second name, so listing it
+ * would put one command on the menu twice. The advisor asks by the primary name, and a line
+ * that uses an alias is still ruled as the primary.
  */
 function allowedCommands(policy: CommandPolicy | undefined): readonly CommandDeclaration[] {
   if (!policy || policy.kind !== 'declared') return []

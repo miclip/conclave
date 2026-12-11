@@ -29,7 +29,9 @@
  *
  *     - It is the one part of a declaration that survived the change of bundle form: present
  *       once, as plain text, in 2.1.340 and 2.1.341, as it was inside the object literal
- *       before. Names and aliases did not survive it.
+ *       before. Names and aliases did not survive it as declarations. A few aliases survive in
+ *     PROSE instead, and those are pinned: see `CommandAlias.source` and the entries for
+ *     `/loop` and `/clear` (#424).
  *     - It is the COMPOSER's text, and the composer is the only way conclave delivers a
  *       command. Several commands ship a second, `claude -p` declaration with its own
  *       description (`/goal`, `/model`, `/config`); quoting that one checks a code path no
@@ -178,6 +180,18 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // and the skill's longer `description` ("Run a prompt or slash command on a recurring
       // interval...") does not appear there.
       source: 'Repeat a prompt or command on an interval (e.g. /loop 5m /foo)',
+      // `/proactive` IS `/loop`. On 2.1.345, typing `/proactive` offers
+      // `/loop (proactive)   Repeat a prompt or command on an interval (e.g. /loop 5m /foo)`.
+      // Declared so that it is ruled as `/loop` is. Undeclared, it was refused as unknown while
+      // `/loop` was allowed, so one command got two contradictory rulings (#424).
+      //
+      // The literal pairs the two slash forms, once each in 2.1.340, 2.1.341 and 2.1.345, in
+      // the notice about a project file being left out: "a project file named /loop or
+      // /proactive". It names them as the two names a project file may not take; it does not
+      // say "alias". That is weaker than `/clear`'s literal, but it is a check that can FAIL for
+      // the alias, which #427 said no alias had after 2.1.340. The bare word `proactive` is
+      // common in the bundle and proves nothing.
+      aliases: [{ command: '/proactive', source: 'a project file named /loop or /proactive' }],
     },
     {
       command: '/clear',
@@ -198,10 +212,16 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // not observed -- the clause is 2.1.341's own wording and the consequence is inferred
       // from it. Nobody has run a `/loop` across a `/clear` to watch what happens.
       //
-      // ALIASES NOT DECLARED HERE: 2.1.337 gives `/clear` `aliases:["reset","new"]`, and the
-      // 2.1.341 composer still resolves `/reset` to it. Undeclared, so refused anyway, under
-      // the "nobody looked" reason rather than this one.
+      // ALIASES, refused with this reason (#424). Until then they were undeclared, so they
+      // were refused under the "nobody looked" reason rather than this one. On 2.1.345, typing
+      // `/reset` offers `/clear (reset)` and typing `/new` offers `/clear (new)`, both with the
+      // description above. The literal states the relationship outright, once each in 2.1.340,
+      // 2.1.341 and 2.1.345: "'clear' is the /clear command (or its /reset and /new aliases)".
       source: 'Start a new session with empty context; loops carry over, and the old one stays in /resume',
+      aliases: [
+        { command: '/reset', source: 'the /clear command (or its /reset and /new aliases)' },
+        { command: '/new', source: 'the /clear command (or its /reset and /new aliases)' },
+      ],
     },
     {
       command: '/rewind',
@@ -214,12 +234,17 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // attribution rather than better, because the seat afterwards looks continuous and is
       // not, so nothing about it reads as an event worth investigating.
       //
-      // The aliases have NO BYTE EVIDENCE from 2.1.340 on, and the test below does not check
-      // them. 2.1.337 declares `aliases:["checkpoint","undo"]`. In 2.1.340 and 2.1.341 no form
-      // of either sits near `rewind` or near each other. What establishes them on 2.1.341 is
-      // the live composer: typing `/checkpoint` or `/undo` offers `/rewind` with this
-      // description. Re-check it by hand when this moves.
+      // The aliases have NO BYTE EVIDENCE from 2.1.340 on, so their sources are `null` and the
+      // test checks only that they are listed as unsourced. 2.1.337 declares
+      // `aliases:["checkpoint","undo"]`. In 2.1.340 and 2.1.341 no form of either sits near
+      // `rewind` or near each other. What establishes them is the live composer: on 2.1.345,
+      // typing `/checkpoint` offers `/rewind (checkpoint)` and typing `/undo` offers
+      // `/rewind (undo)`, with this description. Re-check it by hand when this moves.
       source: 'Restore earlier code, conversation, or both',
+      aliases: [
+        { command: '/checkpoint', source: null },
+        { command: '/undo', source: null },
+      ],
     },
     {
       command: '/exit',
@@ -232,26 +257,14 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // background session (it keeps running)" when the session is a background one. Both are
       // present once in 2.1.341. The first is what a seat's composer shows.
       source: 'Exit the CLI',
-    },
-    {
-      command: '/quit',
-      description:
-        'Ends the CLI session. An alias of /exit rather than a command of its own.',
-      disposition: 'refused',
-      // Declared in its own right rather than resolved through `/exit`. An undeclared command
-      // is refused anyway, so this entry changes no outcome -- what it adds is that the alias
-      // was CHECKED against the bundle, so the day `/quit` stopped being a way to end the seat
-      // this file would have to be looked at.
-      //
-      // THAT CHECK NO LONGER EXISTS, and this entry is now unverified by the test. 2.1.337
-      // declares `aliases:["quit"]` on `/exit`. From 2.1.340 the alias is a bare pooled word
-      // with nothing tying it to `/exit`: `exitquit`, `quitexit` and every quoted form are
-      // absent, and `quit` alone is too common to mean anything. The source below is `/exit`'s,
-      // so the test proves `/exit` exists and says nothing about the alias. The alias is
-      // established on 2.1.341 by the live composer only: typing `/quit` offers
-      // `/exit (quit) Exit the CLI`.
-      reason: 'The alias `/exit` ships, and it ends the seat for the same reason and by the same route.',
-      source: 'Exit the CLI',
+      // `/quit` used to be an entry of its own, carrying `/exit`'s `source`, so its bundle check
+      // passed whenever `/exit` existed and could not fail for the alias (#427). It is an alias
+      // here with a `null` source. 2.1.337 declares `aliases:["quit"]` on `/exit`. From 2.1.340
+      // the alias is a bare pooled word with nothing tying it to `/exit`: `exitquit`,
+      // `quitexit` and every quoted form are absent, and `quit` alone is too common to mean
+      // anything. It is established by the live composer only: on 2.1.345, typing `/quit`
+      // offers `/exit (quit)   Exit the CLI`.
+      aliases: [{ command: '/quit', source: null }],
     },
     {
       command: '/model',
@@ -281,9 +294,12 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // `ConfigChange` is dispatched by 2.1.258 and registered by nothing here either.
       //
       // The composer's declaration. 2.1.337 also declares a `claude -p` `/config` ("Set a
-      // setting by key"), and both carry `aliases:["settings"]`, which is not declared here.
-      // An undeclared alias is refused anyway.
+      // setting by key"), and both carry `aliases:["settings"]`. From 2.1.340 there is no
+      // literal tying `settings` to `/config`, so the alias's source is `null`. It is
+      // established by the live composer only: on 2.1.345, typing `/settings` offers
+      // `/config (settings)   Open settings`.
       source: 'Open settings',
+      aliases: [{ command: '/settings', source: null }],
     },
     {
       command: '/permissions',
@@ -293,10 +309,11 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       reason:
         'Alters operator configuration, and the part of it the operator is most entitled to hold: which tools the seat may use. An advisor that can widen the allow rules can grant itself, through the seat, capabilities the human declined to grant.',
       // `aliases:["allowed-tools"]` in 2.1.337. From 2.1.340 there is no byte form tying it to
-      // `/permissions`: every `allowed-tools` in the bundle is skill frontmatter. It is
-      // established on 2.1.341 by the live composer only, where typing `/allowed-tools`
-      // offers `/permissions`. The test checks the command and not the alias.
+      // `/permissions`: every `allowed-tools` in the bundle is skill frontmatter, so its source
+      // is `null`. It is established by the live composer only: on 2.1.345, typing
+      // `/allowed-tools` offers `/permissions (allowed-tools)` with this description.
       source: 'Manage allow and deny tool permission rules',
+      aliases: [{ command: '/allowed-tools', source: null }],
     },
     {
       command: '/hooks',
@@ -493,6 +510,15 @@ export const NO_COMPOSER_COMMAND_POLICY: CommandPolicy = {
  */
 const SLASH_TOKEN = /(?:^|\s)(\/[A-Za-z][\w:-]*)/g
 
+/**
+ * Every name an entry answers to: its own, then its aliases'. One definition, because the
+ * ruling, the operator's denials and the config validator must agree on what counts as this
+ * command, and three copies of the rule would not stay one rule (#424).
+ */
+export function commandNames(entry: CommandDeclaration): readonly string[] {
+  return [entry.command, ...(entry.aliases ?? []).map((a) => a.command)]
+}
+
 /** What the policy says about a line the advisor asked for. */
 export type CommandRuling =
   | { verdict: 'allowed'; command: string; line: string; reason: string }
@@ -531,7 +557,12 @@ export function ruleOnCommand(policy: CommandPolicy | undefined, line: string): 
     }
   }
 
-  const declared = new Map(policy.commands.map((c) => [c.command.toLowerCase(), c] as const))
+  // Keyed by every name, so an alias reaches its primary's entry and is ruled by it: its
+  // disposition and its reason. A refusal still names the token the advisor TYPED, as every
+  // refusal below does, because that is the word the advisor will recognise in the message.
+  const declared = new Map(
+    policy.commands.flatMap((c) => commandNames(c).map((n) => [n.toLowerCase(), c] as const)),
+  )
   const head = tokens[0] as string
   for (const token of tokens) {
     const entry: CommandDeclaration | undefined = declared.get(token.toLowerCase())
@@ -548,6 +579,9 @@ export function ruleOnCommand(policy: CommandPolicy | undefined, line: string): 
     }
   }
 
+  // An allowance names the ENTRY that allowed it, as it always has: the declared spelling of
+  // the primary, so `/PROACTIVE 5m x` is reported as a `/loop`. What is submitted is `line`,
+  // unchanged, and the CLI resolves the alias itself.
   const headEntry = declared.get(head.toLowerCase()) as CommandDeclaration
   return { verdict: 'allowed', command: headEntry.command, line: text, reason: headEntry.reason }
 }

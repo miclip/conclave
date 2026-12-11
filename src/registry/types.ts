@@ -368,14 +368,51 @@ export interface CommandDeclaration {
    * would be a lie. On Claude, a bundled JavaScript program whose strings have been pooled
    * since 2.1.340, names and aliases are no longer searchable. The pinnable literal is the
    * description the composer shows beside the command, and `commandPolicy.ts` argues the
-   * choice. `/quit` is an alias with no description of its own, so it carries `/exit`'s, and
-   * the alias itself is unverified by the search.
+   * choice. An alias has no description of its own and is not pinned here; see `aliases`.
    * On Codex, a Rust binary, the names are interned into a packed table with no separators, so
    * searching for a bare name proves nothing whatsoever and the pinnable literal is the
    * command's DESCRIPTION instead. One search shape over all of that would either miss most of
    * it or match too loosely to prove anything.
    */
   source: string
+  /**
+   * Other names the installed CLI resolves to THIS command, each ruled exactly as the command
+   * is (#424). Absent on most entries.
+   *
+   * DECLARED ON THE PRIMARY, NOT AS ENTRIES OF THEIR OWN, and the reason is a bypass rather
+   * than tidiness. An alias declared as a separate entry carries its own disposition, so the
+   * two names are two commands to every reader of the list. `narrowPolicy` matches an
+   * operator's denial on a name, so denying `/loop` would leave a separately-allowed
+   * `/proactive` allowed. The CLI runs the same command for both names, so the operator would
+   * have withheld nothing. `allowedCommands` would also brief that entry as a second menu item
+   * that does the same thing as the first. Declared here, an alias has no disposition to
+   * disagree with: `ruleOnCommand` resolves it to this entry, a denial of either name
+   * narrows this entry, and the briefing lists only `command`.
+   *
+   * Undeclared aliases are still refused, as any undeclared command is, but with the "not
+   * declared" reason rather than the command's own one. That is why aliases of REFUSED
+   * commands are worth declaring too.
+   */
+  aliases?: readonly CommandAlias[]
+}
+
+/** A second name for a declared command. See `CommandDeclaration.aliases`. */
+export interface CommandAlias {
+  /** Exactly as it would be typed into the composer, leading slash included. */
+  command: string
+  /**
+   * A literal from the installed bundle that names the alias RELATIONSHIP: one in which this
+   * name and the primary's appear together, saying that they are one command. A literal that
+   * names only the primary is not evidence about the alias.
+   *
+   * `null` when no such literal exists. The alias then rests on the live composer alone, read
+   * at the policy's `sourceVersion`, and the entry's comment must say so. `null` is the honest
+   * value because the alternative is borrowing the primary's `source`, which gives a search
+   * that passes whenever the primary exists and so cannot fail for the alias. That is what
+   * #427 found `/quit` doing. `commandPolicy.test.ts` lists every `null` by name, so an
+   * unsourced alias cannot be added without editing that list.
+   */
+  source: string | null
 }
 
 export interface AgentDefinition {

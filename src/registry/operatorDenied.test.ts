@@ -16,7 +16,14 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { narrowCapabilities, narrowPolicy, type OperatorDenials } from './operatorDenied.ts'
+import { CLAUDE_COMMAND_POLICY, ruleOnCommand } from './commandPolicy.ts'
+import {
+  DENIABLE_COMMANDS,
+  narrowCapabilities,
+  narrowPolicy,
+  policyReasonFor,
+  type OperatorDenials,
+} from './operatorDenied.ts'
 import type { CommandPolicy, GradedClaim, InstructionCapabilities } from './types.ts'
 
 const claim = (): GradedClaim => ({
@@ -103,4 +110,49 @@ test('a denial naming no command this policy has returns the policy itself', () 
   // One config file covers a run whose seats may be on different agents, so most denials name
   // a verb some other agent declares. Those must cost that agent's seat nothing at all.
   assert.equal(narrowPolicy(POLICY, deny({ commands: ['/belongs-to-another-agent'] })), POLICY)
+})
+
+/** One allowed command with an alias, invented so the test does not move with a real one. */
+const ALIASED: CommandPolicy = {
+  kind: 'declared',
+  sourceVersion: 'test',
+  commands: [
+    {
+      command: '/primary',
+      disposition: 'allowed',
+      description: 'what this invented command does.',
+      reason: 'allowed in this test.',
+      source: 'test',
+      aliases: [{ command: '/other-name', source: null }],
+    },
+  ],
+}
+
+test('denying a command withholds its alias too, because they are one command (#424)', () => {
+  const out = narrowPolicy(ALIASED, deny({ commands: ['/primary'] }))
+  assert.equal(ruleOnCommand(out, '/other-name').verdict, 'refused', 'the alias is not a way round the denial')
+  assert.match(ruleOnCommand(out, '/other-name').reason, /switched off for this project/)
+})
+
+test('denying an alias withholds the command, because they are one command (#424)', () => {
+  // The other direction, and the one that needs `narrowPolicy` to read alias names: an operator
+  // who wrote the name they know withheld the command the CLI runs under both.
+  const out = narrowPolicy(ALIASED, deny({ commands: ['/other-name'] }))
+  assert.notEqual(out, ALIASED, 'a denial by alias touches the policy')
+  assert.equal(ruleOnCommand(out, '/primary').verdict, 'refused')
+  assert.match(ruleOnCommand(out, '/primary').reason, /switched off for this project/)
+})
+
+test('an alias is a name the project config may deny, and a true against it quotes its command’s reason', () => {
+  assert.ok(DENIABLE_COMMANDS.includes('/proactive'), 'denying /loop by its other name is accepted, not rejected as unknown')
+  assert.ok(DENIABLE_COMMANDS.includes('/reset'))
+  assert.match(policyReasonFor('/reset') ?? '', /Discards continuity/)
+})
+
+test('the case #424 is about: on Claude, /loop and /proactive are withheld together, by either name', () => {
+  for (const denied of ['/loop', '/proactive']) {
+    const out = narrowPolicy(CLAUDE_COMMAND_POLICY, deny({ commands: [denied] }))
+    assert.equal(ruleOnCommand(out, '/loop 5m x').verdict, 'refused', `denying ${denied} withholds /loop`)
+    assert.equal(ruleOnCommand(out, '/proactive 5m x').verdict, 'refused', `denying ${denied} withholds /proactive`)
+  }
 })

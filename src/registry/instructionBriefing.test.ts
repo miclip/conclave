@@ -22,6 +22,7 @@ import {
   type CapabilityDescriptor,
 } from './instructionBriefing.ts'
 import { EVIDENCE_LEVELS } from '../contract/outcome.ts'
+import { CLAUDE_COMMAND_POLICY } from './commandPolicy.ts'
 import type { CommandPolicy, GradedClaim, InstructionCapabilities } from './types.ts'
 
 /**
@@ -192,6 +193,24 @@ test('the block also lists the seat’s allowed commands, and teaches how to ask
     /the submission is recorded, the outcome is not/,
     'and its result is never confirmed, because no adapter reads the composer',
   )
+})
+
+test('an alias is not a menu item: the briefing lists each allowed command once, by its own name', () => {
+  // #424. An alias resolves to its command, so listing it would offer the advisor the same
+  // command twice under two names, with nothing to say they are one.
+  const aliased: CommandPolicy = {
+    kind: 'declared',
+    sourceVersion: 'test',
+    commands: [{ ...POLICY.commands[0]!, aliases: [{ command: '/second-name', source: null }] }],
+  }
+  const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED, undefined, aliased)
+  assert.ok(text.includes('  - /allowed — what the seat gets out of it.'), 'the command is listed')
+  assert.ok(!text.includes('/second-name'), 'its alias is not')
+
+  // And on the real policy, where the duplicate would have been `/proactive` beside `/loop`.
+  const claude = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED, undefined, CLAUDE_COMMAND_POLICY)
+  assert.match(claude, /^ {2}- \/loop /m)
+  assert.ok(!claude.includes('/proactive'), '/proactive is not offered as a second /loop')
 })
 
 test('a command that takes an argument is briefed with it, and one that takes none is not', () => {

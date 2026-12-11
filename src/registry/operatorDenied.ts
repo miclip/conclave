@@ -31,7 +31,7 @@
  * saying it.
  */
 
-import { CLAUDE_COMMAND_POLICY, CODEX_COMMAND_POLICY } from './commandPolicy.ts'
+import { CLAUDE_COMMAND_POLICY, CODEX_COMMAND_POLICY, commandNames } from './commandPolicy.ts'
 import { CAPABILITY_DESCRIPTORS } from './instructionBriefing.ts'
 import type { CommandDeclaration, CommandPolicy, InstructionCapabilities } from './types.ts'
 
@@ -72,7 +72,9 @@ const BUILTIN_DECLARATIONS: readonly CommandDeclaration[] = [
 
 /** Every command any built-in policy CONSIDERED, refusals included, sorted and deduplicated. */
 export const DENIABLE_COMMANDS: readonly string[] = [
-  ...new Set(BUILTIN_DECLARATIONS.map((c) => c.command)),
+  // Aliases included (#424): `"/proactive": false` is the operator withholding `/loop` by the
+  // other name the CLI gives it, and must be accepted rather than rejected as unknown.
+  ...new Set(BUILTIN_DECLARATIONS.flatMap((c) => commandNames(c))),
 ].sort()
 
 /**
@@ -85,7 +87,13 @@ export const DENIABLE_COMMANDS: readonly string[] = [
  * told only that it failed edits the file again; one told why edits their expectations.
  */
 export function policyReasonFor(command: string): string | undefined {
-  const all = BUILTIN_DECLARATIONS.filter((c) => c.command === command)
+  // A command declared under this name comes before an alias of a different one (#424). One
+  // name can be both across agents: `/new` is Codex's own command and also Claude's alias of
+  // `/clear`. Both are refusals and both reasons are true, but an operator who wrote `/new`
+  // means the command of that name, and its reason (the parser one) is the one to quote.
+  const own = BUILTIN_DECLARATIONS.filter((c) => c.command === command)
+  const aliased = BUILTIN_DECLARATIONS.filter((c) => c.command !== command && commandNames(c).includes(command))
+  const all = [...own, ...aliased]
   return (all.find((c) => c.disposition === 'refused') ?? all[0])?.reason
 }
 
@@ -139,16 +147,19 @@ export function narrowPolicy(
   denials: OperatorDenials | undefined,
 ): CommandPolicy | undefined {
   if (!policy || policy.kind !== 'declared' || !denials || denials.commands.length === 0) return policy
-  const touches = policy.commands.some(
-    (c) => c.disposition === 'allowed' && denials.commands.includes(c.command),
-  )
+  // A denial of ANY name an entry answers to is a denial of the entry (#424). Both directions
+  // matter: denying `/loop` must withhold `/proactive`, which falls out of `ruleOnCommand`
+  // resolving the alias to this entry; and denying `/proactive` must withhold `/loop`, which
+  // needs this check to read the alias names, because to the CLI they are one command and an
+  // operator who withheld it by one name has withheld it.
+  const denied = (c: CommandDeclaration) =>
+    c.disposition === 'allowed' && commandNames(c).some((n) => denials.commands.includes(n))
+  const touches = policy.commands.some(denied)
   // Identity when nothing in THIS policy is denied, so a config that names a command belonging
   // to another agent leaves this one exactly as it was -- object and all.
   if (!touches) return policy
   const commands: CommandDeclaration[] = policy.commands.map((c) =>
-    c.disposition === 'allowed' && denials.commands.includes(c.command)
-      ? { ...c, disposition: 'refused' as const, reason: operatorDisabledReason(c.command) }
-      : c,
+    denied(c) ? { ...c, disposition: 'refused' as const, reason: operatorDisabledReason(c.command) } : c,
   )
   return { ...policy, commands }
 }
