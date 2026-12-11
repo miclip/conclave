@@ -94,8 +94,8 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // whose declarations are readable). Present once in 2.1.341, beside the composer
       // description below. The briefing renders it.
       argumentHint: '[<condition> | clear]',
-      // ALLOWED WHERE `/loop` IS REFUSED, and the difference is turn accounting rather than
-      // ambition. `/loop` has the seat dispatch its own SUBSEQUENT turns, indefinitely. A goal
+      // ALLOWED, AS `/loop` IS, and the two cost different things. `/loop` has the seat
+      // dispatch its own SUBSEQUENT turns, indefinitely. A goal
       // opens ONE turn, and the relay knows which: it is typed at a boundary, the seat opens a
       // turn for it, and the relay tracks that turn and waits for it to end before its next
       // send (#300).
