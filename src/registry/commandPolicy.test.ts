@@ -569,3 +569,87 @@ test('an alias of a refused command is refused with the command’s reason, not 
     assert.equal(ruling.reason, ruleOnCommand(CLAUDE_COMMAND_POLICY, primary).reason, `${alias} has ${primary}’s reason`)
   }
 })
+
+test('/goal states its accounting: its own turn is free, the turn after a pause is not, and the usage-limit resume is unknown (#434)', (t) => {
+  // The entry used to say the seat "keeps working toward" the condition and that what a goal
+  // cost beyond its own turn was duration. That told the advisor a goal buys continued work at
+  // no charge. It ordinarily buys one turn: the command's own, which is the raw echo of
+  // `submitRaw` and is never marked `unsolicited` (`hookRedelivery.test.ts`), so nothing charges
+  // it. An unmet goal then PAUSES, and the seat waits for a message; the relay's next send opens
+  // that turn, and a send is an exchange, charged at `#exchangeTurn`.
+  //
+  // NOT AN ABSOLUTE, and the entry must not read as one: a usage-limit pause says it resumes
+  // automatically, and nothing yet shows whether that is the same turn or a new prompt, so
+  // whether it is charged is stated as unmeasured rather than guessed in either direction.
+  //
+  // Asserted on both copies, because the description is what the briefing renders and the
+  // reason is what a refusal path and a reviewer read (#206) -- a cost stated in one is a cost
+  // the other hides.
+  const policy = declared(defaultRegistry().get('claude').commandPolicy, 'claude')
+  const entry = policy.commands.find((c) => c.command === '/goal')
+  assert.ok(entry, 'claude must consider /goal')
+  for (const [field, text] of [
+    ['description', entry.description],
+    ['reason', entry.reason],
+  ] as const) {
+    assert.match(
+      text,
+      /turn is not charged to `--max-turns`/,
+      `${field}: the command's own turn is not charged -- say so, or the advisor prices it as a send`,
+    )
+    assert.match(
+      text,
+      /opens an ordinary turn, charged to `--max-turns` like any other/,
+      `${field}: the turn after an unmet goal is an ordinary charged send, not a free continuation`,
+    )
+    assert.doesNotMatch(
+      text,
+      /keeps working|duration/i,
+      `${field}: must not claim the seat keeps working on its own, or that the remaining cost is duration`,
+    )
+    assert.match(
+      text,
+      /ordinarily/,
+      `${field}: the pause is the ordinary case, not the only one -- say so, or it reads as an absolute`,
+    )
+  }
+
+  // THE ONE POINT WHERE THE TWO FIELDS DIFFER, deliberately. Every assertion above covers both,
+  // because an accounting fact in one field only is a cost the other reader never sees. The
+  // usage-limit resume is the exception: the advisor can do nothing with it -- it cannot cause
+  // or avoid a usage-limit reset, and the resume's charge is unmeasured -- and the description
+  // is rendered into the briefing on every run whose seat allows the command, so it would be
+  // a sentence the advisor pays for on every run and can never act on. "Ordinarily" in the
+  // description already says the pause is not absolute. The exception itself is for the
+  // maintainer and the reviewer, so it lives in the comment and in `reason`.
+  assert.match(
+    entry.reason,
+    /usage.limit[^.]*resumes automatically when the limit resets[^.]*(unmeasured|has not been measured)/,
+    'reason: the usage-limit resume must be named, with its charge stated as unmeasured',
+  )
+  assert.doesNotMatch(
+    entry.description,
+    /usage.limit/i,
+    'description: the usage-limit resume is not something the advisor can act on, so it stays out of the briefing',
+  )
+
+  // The pause is a claim about the installed CLI, so it expires like any other literal here.
+  // ASCII fragments only: the bundle's own separators in these lines are a one-byte Latin-1
+  // middle dot, which a UTF-8 search would never find.
+  const found = installedBundle('claude')
+  if ('why' in found) {
+    t.diagnostic(`bundle half skipped: ${found.why}`)
+    return
+  }
+  for (const literal of [
+    'Send a message to continue, or run /goal clear',
+    'goal checks kept finding it unmet this turn',
+    // The exception's own evidence. If it goes, the entry is naming a resume that no longer exists.
+    'continues automatically when it resets',
+  ]) {
+    assert.ok(
+      found.bytes.includes(literal),
+      `"${literal}" is gone from ${found.at}: re-check when an unmet goal pauses and when it resumes by itself, before trusting the accounting above`,
+    )
+  }
+})

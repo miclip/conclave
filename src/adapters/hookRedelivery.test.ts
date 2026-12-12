@@ -138,3 +138,46 @@ for (const [agent, start] of [
     }
   })
 }
+
+/**
+ * #434: a `/goal` submitted between turns, with nothing sent behind it, opens one turn and that
+ * turn is not `unsolicited`. The #300 test above cannot say this: its command echo lands while
+ * the advisor's send holds the pending claim, and a held claim alone keeps `unsolicited` false
+ * whatever the raw-echo bookkeeping did. Here there is no claim, so the only input standing
+ * between this echo and an `unsolicited` mark -- charged to `--max-turns` as the seat acting on
+ * its own (#208) -- is that it was recognised as the echo of our own `submitRaw`.
+ *
+ * Single delivery, deliberately: the claim is about a sole echo, and a duplicate would test the
+ * dedup instead.
+ */
+test('#434 claude: a /goal echo with no send behind it opens one turn, and it is not unsolicited', async () => {
+  // The child takes its env at spawn, so the flag only has to be off across `start`.
+  const double = process.env['ORCH_FAKE_DOUBLE_HOOKS']
+  delete process.env['ORCH_FAKE_DOUBLE_HOOKS']
+  const session = await ClaudePtyHookAdapter.start({
+    cwd: RUN,
+    role: 'implementer',
+    watchdogMs: 600_000,
+    readyTimeoutMs: 20_000,
+  }).finally(() => {
+    if (double !== undefined) process.env['ORCH_FAKE_DOUBLE_HOOKS'] = double
+  })
+  const seen: AgentEvent[] = []
+  const reading = (async () => {
+    for await (const e of session.events()) seen.push(e)
+  })()
+
+  try {
+    await session.submitRaw(COMMAND, 'advisor command via advisor')
+    await settle(seen)
+    const opened = starts(seen)
+    assert.deepEqual(
+      opened.map((e) => [e.prompt.trim(), e.unsolicited ?? false]),
+      [[COMMAND, false]],
+      `the command's echo is the sole turn_start and is not unsolicited: ${JSON.stringify(opened.map((e) => [e.prompt.slice(0, 24), e.unsolicited]))}`,
+    )
+  } finally {
+    await session.close('graceful')
+    await reading
+  }
+})
