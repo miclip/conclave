@@ -287,9 +287,9 @@ class CommandSession implements AgentSession {
  * A policy shaped like a real one, small enough that a test can state what it expects.
  *
  * The allowed verb is SYNTHETIC. It was `/loop` until that command was refused on Claude for
- * putting the seat's turns beyond `--max-turns` and `--rounds`, and a fixture that went on
- * declaring it allowed would read, to anyone who found this before the policy, as evidence the
- * verb is permitted. What these tests need is an allowance that takes arguments; which word it
+ * putting the seat's turns beyond `--max-turns` (since reversed by #208), and a fixture that
+ * declares a real verb would read, to anyone who found this before the policy, as evidence of
+ * how that verb is ruled. What these tests need is an allowance that takes arguments; which word it
  * is does not matter, so it is now one no CLI has.
  */
 const TEST_POLICY: CommandPolicy = {
@@ -664,7 +664,7 @@ test('the routing log records an orchestrator action on the advisor’s instruct
 })
 
 test('a command is not a turn: it does not count against the turn ceiling', async () => {
-  // `--max-turns` and `--rounds` measure work the seat did. A housekeeping keystroke the
+  // `--max-turns` measures work the seat did. A housekeeping keystroke the
   // orchestrator typed is not work, and charging the operator’s allowance for it would be
   // charging them for the orchestration.
   const withCommand = await run(['COMMAND: /compact\nCarry on.', 'DONE'])
@@ -678,10 +678,10 @@ test('a command is not a turn: it does not count against the turn ceiling', asyn
 
 test('#208 a turn the seat started for itself IS a turn, and is charged', async () => {
   // The mirror of the test above, and the reason that one is not the whole rule. `--max-turns`
-  // and `--rounds` are meant to measure work the seat did. Until #208 they measured turns this
-  // relay DISPATCHED, and the two stopped being the same number when `/loop` was allowed: it
-  // hands the seat its own next prompt, deliberately, with the operator's permission and the
-  // advisor's decision behind it. Uncharged, a looping seat is a run no ceiling can end.
+  // is meant to measure work the seat did. Until #208 it measured turns this relay DISPATCHED,
+  // and the two stopped being the same number when `/loop` was allowed: it hands the seat its
+  // own next prompt, deliberately, with the operator's permission and the advisor's decision
+  // behind it. Uncharged, a looping seat is a run the turn ceiling cannot end.
   const looped = await run(['Carry on.', 'DONE'], {
     // ONCE, on the first turn only. `onSend` fires for every turn the seat is given, so an
     // unguarded call loops as many times as the run has turns and the assertion below stops

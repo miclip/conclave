@@ -2864,13 +2864,14 @@ export class Relay {
    * That is a stray key in a session, against a request that could not be answered at all.
    */
   /**
-   * Charge a turn the seat started for itself against the run's ceilings (#208).
+   * Charge a turn the seat started for itself against the turn ceiling (#208).
    *
    * `#turnsTaken` was incremented in exactly one place -- `#exchangeTurn`, where this relay
-   * DISPATCHES a turn -- so a turn the seat began on its own was work the ceilings could not
-   * see. `--max-turns` and `--rounds` counted instructions sent rather than turns taken, and the
-   * two stopped being the same number the moment `/loop` was allowed: it hands the seat its own
-   * next prompt, by design, with the operator's permission and the advisor's decision behind it.
+   * DISPATCHES a turn -- so a turn the seat began on its own was work the turn ceiling could not
+   * see. `--max-turns` counted instructions sent rather than turns taken, and the two stopped
+   * being the same number the moment `/loop` was allowed: it hands the seat its own next prompt,
+   * by design, with the operator's permission and the advisor's decision behind it. `--rounds`
+   * is a separate budget -- advisor turns, via `boundOf` -- and is not what this charges.
    *
    * The evidence was already arriving. Every adapter event reaches this loop and is recorded;
    * nothing read `turn_start`. So this is a consumer for evidence the run already had, not a new

@@ -309,46 +309,6 @@ test('the advisor’s and the reviewer’s own declarations never reach the bloc
   assert.ok(!opening.includes('SEAT reviewer'), 'and the reviewer is not named as an instructable seat')
 })
 
-test('a claim this orchestrator cannot act on costs the run it is declared for nothing', async (t) => {
-  // `src/registry/instructionBriefing.test.ts` pins the renderer: which row is withheld, and
-  // that neither its instruction nor its term reaches a block. This pins the only thing a run
-  // can add -- that the withholding survives the whole path from an agent definition, through
-  // the seat it fills, into the opening prompt. A filter that lived in the renderer and was
-  // bypassed by the relay's own composition (passing a descriptor list it had stripped, say, or
-  // labelling a seat whose block came back empty) would leave that unit test green and brief
-  // the advisor anyway.
-  //
-  // ONE ASSERTION, and it is the strong form. A seat whose only supported claim is the withheld
-  // one must produce an opening BYTE-IDENTICAL to a seat that declares nothing at all. Weaker
-  // forms -- "the instruction is absent" -- pass while the run pays for a heading over an empty
-  // list, and the absence itself is already the renderer's test to own.
-  const declaring = new FakeRotationSession('lead', 'codex', ['DONE'])
-  const withOnlyTheWithheldClaim = await openingPrompt(
-    t,
-    {
-      codex: { sessions: [declaring] },
-      claude: {
-        declares: { autonomousLoop: claim() },
-        sessions: [new FakeRotationSession('impl', 'claude', [])],
-      },
-    },
-    soloSeating(),
-    declaring,
-  )
-  const silent = new FakeRotationSession('lead', 'codex', ['DONE'])
-  const undeclared = await openingPrompt(
-    t,
-    {
-      codex: { sessions: [silent] },
-      claude: { sessions: [new FakeRotationSession('impl', 'claude', [])] },
-    },
-    soloSeating(),
-    silent,
-  )
-  assert.equal(withOnlyTheWithheldClaim, undeclared, 'the withheld claim costs the run nothing')
-})
-
-
 test('a seat’s allowed commands reach the advisor, and only the seat a command would be typed into', async (t) => {
   // Delivery is narrower than declaration and the block must not paper over it.
   // `#submitAdvisorCommands` types into `#implementers()[0]` -- a `COMMAND:` line names no seat

@@ -260,11 +260,12 @@ export interface InstructionCapabilities {
  *   - A command that MAKES THE SEAT'S WORK UNACCOUNTABLE was REFUSED on that ground alone, and
  *     `/loop` on Claude was the only one ever found. IT IS ALLOWED NOW, and the history is worth
  *     keeping because the reasoning is the point: a looped turn lands after `#exchangeTurn` has
- *     returned, and `#turnsTaken` was incremented once per DISPATCH, so such a turn was charged
- *     to neither `--max-turns` nor `--rounds`. That was written down here as a property of the
- *     command. It was a property of THIS RELAY, and #208 fixed it -- an unsolicited `turn_start`
- *     is charged like any other, so the ceilings are true again and the clause has no command
- *     left to refuse.
+ *     returned, and `#turnsTaken` was incremented once per DISPATCH, so such a turn was not
+ *     charged to `--max-turns`. (`--rounds` was never in question: it bounds advisor turns,
+ *     and no implementer turn has ever counted against it.) That was written down here as a
+ *     property of the command. It was a property of THIS RELAY, and #208 fixed it -- an
+ *     unsolicited `turn_start` is charged like any other, so the turn ceiling is true again and
+ *     the clause has no command left to refuse.
  *
  *     What #208 did not restore is the REPORT. `#exchangeTurn` still returns on the first
  *     `turn_end` after its send, so a looped turn's report is not the report the relay

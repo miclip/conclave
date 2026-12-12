@@ -135,7 +135,7 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
     {
       command: '/loop',
       description:
-        'Repeats a prompt or command on an interval -- `/loop 5m /foo` -- so the seat drives its own subsequent turns rather than waiting to be asked again. Those turns count against `--max-turns` and `--rounds` like any other, but nothing collects their reports, so what they did will not be in the run record.',
+        'Repeats a prompt or command on an interval -- `/loop 5m /foo` -- so the seat drives its own subsequent turns rather than waiting to be asked again. Those turns count against `--max-turns` like any other, but nothing collects their reports, so the run cannot say what those turns did.',
       disposition: 'allowed',
       // DELEGATION, not a loss of control, and the distinction is who chose it: a run reaches
       // this only when the operator permitted the command and the advisor then decided to hand
@@ -143,7 +143,7 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       //
       // The accounting argument this was allowed OVER has since been answered rather than
       // merely accepted. A looped turn used to land after `#exchangeTurn` returned and be
-      // charged to nothing; #208 charges it, so the ceilings are true again. What remains
+      // charged to nothing; #208 charges it, so the turn ceiling is true again. What remains
       // uncollected is the REPORT of such a turn, which is why the description says so.
       //
       // It was refused here first, on the accounting alone. That made conclave's own missing
@@ -151,26 +151,12 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // advisor could not weigh the trade for itself. #208 is the feature; it is worth having
       // and it is not a precondition for this.
       reason:
-        'Hands the seat a prompt to repeat on an interval, so it drives its own subsequent turns. Those turns are now charged like any other (#208), so the ceilings stay true; what is still lost is their reports, which nothing collects.',
+        'Hands the seat a prompt to repeat on an interval, so it drives its own subsequent turns. Those turns are now charged like any other (#208), so the turn ceiling stays true; what is still lost is their reports, which nothing collects.',
       // As the composer renders it: typing `/loop` shows `[interval] [prompt]` beside it.
       argumentHint: '[interval] [prompt]',
-      // ALLOWED HERE UNTIL THE ACCOUNTING WAS WORKED THROUGH, and the reversal is the entry's
-      // most useful fact. #200 read it as a work-mode change and it IS one -- the seat, its
-      // context and its history are all untouched, which is why it passed the rule's first
-      // clause. What it fails is the clause that clause did not have: `Relay#exchangeTurn`
-      // returns on the FIRST `turn_end` after its send and increments `#turnsTaken` once per
-      // dispatch, BEFORE the send, so every turn the seat gives itself is invisible to both
-      // counters that bound a run. The verb is genuinely provided by the installed CLI and the
-      // literal below is still checked against it; what is refused is our asking for it.
-      //
-      // THE SAME FAILURE `autonomousLoop` IS WITHHELD FOR. `CAPABILITY_DESCRIPTORS` in
-      // `src/registry/instructionBriefing.ts` marks that capability `notInstructable` and the
-      // advisor is never told a seat can be instructed to use it. Allowing the command while
-      // withholding the capability would let the advisor reach by verb exactly what the
-      // briefing declines to offer it by name.
-      //
-      // Stated narrowly: this is an accounting claim about two integers. It says nothing about
-      // `--max-minutes`, which reads wall-clock net of pauses and goes on running throughout.
+      // REFUSED FIRST, and on accounting alone. #200 read it as a work-mode change and it is
+      // one, but a turn the seat gave itself then landed after `Relay#exchangeTurn` returned and
+      // was charged to `#turnsTaken` nowhere. #208 charges it; the refusal went with the gap.
       //
       // A SKILL rather than a built-in command, which matters twice. It is shipped in the
       // bundle, so it is not an operator install -- but skill availability is per session and
