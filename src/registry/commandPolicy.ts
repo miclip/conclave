@@ -64,7 +64,7 @@
 import type { CommandDeclaration, CommandPolicy } from './types.ts'
 
 /** Verbatim `claude --version` on the machine every Claude literal below was read from. */
-const CLAUDE_VERSION = '2.1.345 (Claude Code)'
+const CLAUDE_VERSION = '2.1.346 (Claude Code)'
 /** Verbatim `codex --version` on the machine every Codex literal below was read from. */
 const CODEX_VERSION = 'codex-cli 0.147.0'
 
@@ -90,7 +90,7 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
     {
       command: '/goal',
       description:
-        'Sets a condition the seat keeps working toward before it stops. The seat starts a turn of its own on the condition the moment it is typed, and anything else in the same reply is delivered only after that turn ends -- so state the work in the condition, not beside it. Reach for it when the work has a finish line the seat might stop short of.',
+        'Sets a condition the seat checks before it stops. The seat starts a turn of its own on the condition the moment it is typed, and anything else in the same reply is delivered only after that turn ends -- so state the work in the condition, not beside it. That turn is not charged to `--max-turns`. If the condition is still unmet when it ends, the goal ordinarily pauses and the seat does not continue on its own: the next instruction you send opens an ordinary turn, charged to `--max-turns` like any other. Reach for it when the work has a finish line the seat might stop short of.',
       disposition: 'allowed',
       // Verbatim `argumentHint` from the composer's declaration (2.1.337, the last bundle
       // whose declarations are readable). Present once in 2.1.341, beside the composer
@@ -105,15 +105,33 @@ export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
       // This used to say a goal "extends the turn already running", and both #300 runs are
       // what that cost. It cannot: commands are typed between turns, so there is no turn
       // running to extend. Measured on 2.1.270 -- `/goal <condition>` dispatches
-      // `UserPromptSubmit` with its own `prompt_id`, and `Stop` fires when it is met. The CLI
-      // tells the model to "immediately start (or continue) working toward it — treat the
-      // condition itself as your directive and do not pause to ask the user what to do".
-      // That text is verbatim from 2.1.341, where it is stored as UTF-16LE. A goal turn is therefore a WORKING turn the relay did not
-      // dispatch: it is not charged to `--max-turns`, and nothing collects its report -- the
-      // `/loop` caveat, for one turn. What it costs beyond that is duration, which the run's
-      // deadlines already bound.
+      // `UserPromptSubmit` with its own `prompt_id`. The CLI tells the model to "immediately
+      // start (or continue) working toward it — treat the condition itself as your directive
+      // and do not pause to ask the user what to do" -- verbatim, once, in 2.1.341 and 2.1.346,
+      // stored as UTF-16LE. So the command's turn is a WORKING turn the relay did not dispatch:
+      // it is the raw echo of our own `submitRaw`, never marked `unsolicited`
+      // (`hookRedelivery.test.ts`, #434), so it is not charged to `--max-turns`, and nothing
+      // collects its report -- the `/loop` caveat, for one turn.
+      //
+      // ORDINARILY ONE TURN (#434). This used to say the seat "keeps working toward" the
+      // condition and that a goal's remaining cost was duration. Neither holds in general. A goal
+      // still unmet when its turn ends is ordinarily PAUSED, not continued: 2.1.346 says "Send a
+      // message to continue, or run /goal clear" beside "Goal paused", and its pause reasons
+      // include "goal checks kept finding it unmet this turn" -- the goal is re-checked WITHIN
+      // the turn, then the turn ends. The seat then waits, and the next turn is the relay's
+      // following send: an ordinary exchange, charged to `--max-turns` at `#exchangeTurn` like
+      // any other.
+      //
+      // THE EXCEPTION, UNMEASURED. One pause reason says it resumes by itself, after "usage limit
+      // reached": "continues automatically when it resets" (its separators are a one-byte
+      // Latin-1 middle dot, so a UTF-8 search for the whole line finds nothing). The bundle does
+      // not say what that resumption looks like from outside, and the accounting turns on it:
+      // if it keeps the goal's turn open, nothing new is charged; if it dispatches a new
+      // `UserPromptSubmit`, the charge depends on how the adapter classifies that prompt, which
+      // has not been observed. What settles it: hook-log a `/goal` turn through a usage-limit
+      // reset and read what the CLI posts.
       reason:
-        'Sets a condition the seat keeps working toward before it stops. Typed at a turn boundary, it opens a working turn of its own, which the relay tracks and waits out before its next send (#300); that turn is not charged to `--max-turns` and its report is not collected. The remaining cost is duration, which the run’s deadlines already bound.',
+        'Sets a condition the seat checks before it stops. Typed at a turn boundary, it opens a working turn of its own, which the relay tracks and waits out before its next send (#300); that command turn is not charged to `--max-turns` and its report is not collected. An unmet goal ordinarily does not keep the seat working: Claude Code pauses it ("Goal paused", "Send a message to continue"), so the next instruction the relay sends opens an ordinary turn, charged to `--max-turns` like any other (#434). A usage-limit pause is the exception, which Claude Code says resumes automatically when the limit resets; whether that resumption is charged is unmeasured until a `/goal` turn is hook-logged through a reset.',
       // TWO DECLARATIONS, and this used to quote the wrong one. 2.1.337 declares `/goal` twice
       // in one module. The composer's (`export default`, `local-jsx`) is "Set a goal Claude
       // checks before stopping", with the argument hint. A separate `goalNonInteractive`
