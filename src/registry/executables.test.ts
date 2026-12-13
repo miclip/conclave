@@ -41,6 +41,7 @@ import { fakeOpenCode } from '../adapters/opencodeApi/fakeServer.ts'
 import { checkCommandAvailable, commandDependsOnCwd, findExecutable, refuseMissingCommands, type ExecutableRequirement } from './executables.ts'
 import { AgentRegistry } from './registry.ts'
 import { NO_DEADLINE_CLOCKS, type AgentDefinition } from './types.ts'
+import type { TurnEndEvent } from '../contract/session.ts'
 
 /**
  * A command name no machine can have, used wherever "not installed" is the input.
@@ -508,12 +509,29 @@ test('the command the preflight validates is the command the adapter actually sp
     { id: 'implementer', agent: 'opencode', role: 'implementer' },
     { cwd: dir },
   )
+  let end: TurnEndEvent | undefined
   try {
     await session.send('do the thing', { kind: 'orchestrator' })
-    for await (const e of session.events()) if (e.type === 'turn_end') break
+    // The turn is ended the way production ends it: the server says the session went idle. Left
+    // unsaid, the only ending is the transport dying, which is a five-minute wait and a verdict
+    // nobody would accept (#438). The subscription is awaited first, because a push before the
+    // adapter is listening goes nowhere and would put this test back on that path.
+    for (let waited = 0; !fake.posted.includes('GET /event'); waited += 10) {
+      assert.ok(waited < 5_000, `the adapter never subscribed to /event: saw ${JSON.stringify(fake.posted)}`)
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    fake.push({ type: 'session.idle', properties: { sessionID: 'ses_fake' } })
+    for await (const e of session.events()) {
+      if (e.type === 'turn_end') {
+        end = e
+        break
+      }
+    }
   } finally {
     await session.close()
   }
+  assert.equal(end?.verdict.outcome, 'completed', `the server ended the turn: ${JSON.stringify(end?.verdict)}`)
+  assert.equal(end?.verdict.confidence, 'proven')
   assert.equal(readFileSync(ran, 'utf8'), 'ran\n', 'the configured wrapper is what ran, exactly once')
 })
 
