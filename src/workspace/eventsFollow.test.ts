@@ -414,3 +414,50 @@ test('#360 one-shot events with no id still reads the newest session, ended or n
   assert.equal(f.out().trim(), line, 'the newest, though ended, is what a one-shot read describes')
   assert.doesNotMatch(f.err(), /waiting/)
 })
+
+/**
+ * #441: a lone final record reaches the follower with nothing appended after it.
+ *
+ * Reported from a real run: a `pause` reached `events --follow` twenty-five minutes late, in the
+ * same breath as the record after it. A pause is the record most likely to be followed by
+ * silence -- nothing happens until the operator answers -- so the last line before a quiet
+ * stretch is exactly the one a driver waiting on `--follow` needs. The cause was not found;
+ * this pins the property so it cannot quietly stop holding.
+ *
+ * NOTHING is appended after the record under observation, and that is the point of the test
+ * rather than an omission. A second append is what released the held record in the report, so
+ * a test that wrote one would pass against the very defect it is about. The follower is killed
+ * only in cleanup, and the record is never moved to `ended`, because `--follow` drains once
+ * more on the way out and an exit would be a second chance to deliver what a live follow held.
+ *
+ * Two lines of history first, so the follower is attached and has drained before the pause
+ * lands: waiting on the FIRST proves it is following, and the second is the line a follower
+ * that held its last record back would release only when the pause arrived -- the reported
+ * signature, which then fails on the pause rather than on the setup. The pause carries
+ * multi-byte text and is far longer than the history, as a real `RunPause` is.
+ */
+test('#441 a lone final pause reaches events --follow with nothing appended after it', async (t) => {
+  const dir = emptyProject(t)
+  const rec = record(dir, 'paused-run')
+  const first = event(rec, 1)
+  event(rec, 2)
+  const f = events(dir, 'paused-run', '--follow')
+  t.after(() => f.child.kill())
+  await until(() => f.out().includes(first), 'the follower to stream the history')
+
+  const pause = JSON.stringify({
+    seq: 3,
+    at: 1_700_000_000_003,
+    type: 'pause',
+    pause: {
+      reason: 'advisor_escalated',
+      detail: `ESCALATE — the advisor needs a human: “X or Y?” ${'…'.repeat(200)}`,
+      evidence: ['the advisor asked for a human rather than issuing an instruction'],
+      options: ['continue', 'constrain', 'abort'],
+    },
+  })
+  appendFileSync(rec.eventsPath, `${pause}\n`)
+  // Nothing after this line touches the events file.
+  await until(() => f.out().split('\n').includes(pause), 'the lone pause to reach the follower')
+  assert.equal(f.child.exitCode, null, 'delivered by a live follow, not by its final drain on exit')
+})
