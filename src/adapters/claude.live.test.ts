@@ -582,3 +582,93 @@ test('#238 CLAUDE_CODE_CHILD_SESSION suppresses the transcript in PTY mode, and 
       'strips it for a reason that may have expired (#238). Re-measure before removing the guard.',
   )
 })
+
+/**
+ * One line per event, for the diagnostic record: the sequence IS the finding.
+ *
+ * The prompt is cut short and the tool input reduced to its name, because what is being read
+ * is the SHAPE -- which events, in what order, which turn each belongs to, and whether a
+ * `turn_start` called itself unsolicited -- and a full payload would bury that.
+ */
+function describeEvent(e: AgentEvent): string {
+  const key = 'turnKey' in e && e.turnKey ? ` key=${String(e.turnKey)}` : ''
+  switch (e.type) {
+    case 'turn_start':
+      return `turn_start${key} unsolicited=${e.unsolicited === true} prompt=${JSON.stringify(e.prompt.slice(0, 60))}`
+    case 'turn_end':
+      return `turn_end${key} outcome=${e.verdict.outcome} confidence=${e.verdict.confidence} synthesized=${e.synthesized}`
+    case 'tool_use':
+      return `tool_use${key} tool=${e.tool}${e.failed ? ' FAILED' : ''}`
+    case 'message':
+      return `message${key} role=${e.role} text=${JSON.stringify(e.text.slice(0, 60))}`
+    default:
+      return `${e.type}${key}`
+  }
+}
+
+test('#436 a ScheduleWakeup the seat schedules for itself arrives as an unsolicited turn_start', { skip }, async (t) => {
+  // THE QUESTION. `autonomousLoop` claims Claude Code can dispatch its own next turn, on the
+  // evidence of strings in the bundle. Whether that turn reaches THIS adapter, and whether it
+  // is classified `unsolicited` (nothing pending, not a raw echo, not a harness block), had not
+  // been watched. This boots the adapter exactly as a seat does and has the child schedule a
+  // wakeup on itself, then waits for the wakeup to land.
+  //
+  // COMPUTED TOKEN, and computed only at wake time. The wakeup's prompt is written by the child
+  // from this instruction, so if the token were literal here it would sit in the scheduled
+  // prompt and in the first turn's own echo, and seeing it would prove nothing about a second
+  // turn having run.
+  const session = await ClaudePtyHookAdapter.start({ cwd: CWD, role: 'implementer' })
+  t.after(() => session.close('graceful'))
+
+  // Reading stops at the second turn_end. The wakeup turn's ANSWER is not looked for on the
+  // stream: a turn's closing message reaches `events()` only once the next turn restarts the
+  // transcript tail (#447), and a wakeup turn is usually the last one. It is read from
+  // `snapshot()` below instead, which polls the transcript itself.
+  const events: AgentEvent[] = []
+  const done = (): boolean => events.filter((e) => e.type === 'turn_end').length >= 2
+  const reading = (async () => {
+    for await (const e of session.events()) {
+      events.push(e)
+      if (done()) break
+    }
+  })()
+
+  await session.send(
+    'Use your ScheduleWakeup tool (load it with ToolSearch first if it is deferred) to wake this ' +
+      'session again after the minimum delay, 60 seconds. Give it reason "conclave live test" and ' +
+      'this prompt, verbatim: "Woken. Reply with WAKE-N and nothing else, where N is 17 times 3. ' +
+      'No tools." Do not do anything else, and end this turn as soon as the wakeup is scheduled.',
+    { kind: 'orchestrator' },
+  )
+
+  // 60 s minimum delay, plus the first turn, plus slack for the wakeup to be dispatched.
+  const deadline = Date.now() + 360_000
+  while (Date.now() < deadline && !done()) await new Promise((r) => setTimeout(r, 500))
+  const sequence = events.map(describeEvent)
+  for (const line of sequence) t.diagnostic(line)
+
+  const starts = events.filter((e) => e.type === 'turn_start')
+  const scheduled = events.find((e) => e.type === 'tool_use' && e.tool === 'ScheduleWakeup')
+  assert.ok(scheduled, `the child never called ScheduleWakeup -- nothing below means anything:\n${sequence.join('\n')}`)
+  assert.equal(starts[0]?.unsolicited, undefined, 'the turn we sent is not unsolicited')
+  assert.ok(starts.length >= 2, `no second turn_start within 6 minutes of scheduling:\n${sequence.join('\n')}`)
+  const woke = starts[1]!
+  assert.equal(woke.unsolicited, true, `the wakeup turn was not classified unsolicited:\n${sequence.join('\n')}`)
+
+  // The second turn ran the scheduled work: the token is computed, so only a turn that did the
+  // arithmetic can produce it. Matched by the hook's key, which the snapshot carries once a hook
+  // has supplied it, so this is the wakeup's turn and not some other.
+  const snap = await session.snapshot()
+  const wokeRecord = snap.turns.find((r) => r.key === woke.turnKey)
+  t.diagnostic(`snapshot: ${JSON.stringify(snap.turns.map((r) => ({ key: r.key, state: r.state, report: r.report })))}`)
+  assert.ok(
+    wokeRecord?.assistantText?.includes(`WAKE-${17 * 3}`),
+    `the wakeup turn never answered with the computed token: ${JSON.stringify(wokeRecord)}`,
+  )
+  const end = events.filter((e) => e.type === 'turn_end')[1] as TurnEndEvent | undefined
+  assert.equal(end?.turnKey, woke.turnKey)
+  assert.equal(end?.verdict.outcome, 'completed')
+  assert.equal(end?.verdict.confidence, 'proven', 'the wakeup turn is closed by its own Stop')
+
+  void reading
+})
