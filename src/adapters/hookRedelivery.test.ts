@@ -150,11 +150,14 @@ for (const [agent, start] of [
  * Single delivery, deliberately: the claim is about a sole echo, and a duplicate would test the
  * dedup instead.
  */
-test('#434 claude: a /goal echo with no send behind it opens one turn, and it is not unsolicited', async () => {
+for (const [agent, Adapter] of [
+  ['claude', ClaudePtyHookAdapter],
+  ['codex', CodexPtyHookAdapter],
+] as const) test(`#434 ${agent}: a /goal echo with no send behind it opens one turn, and it is not unsolicited`, async () => {
   // The child takes its env at spawn, so the flag only has to be off across `start`.
   const double = process.env['ORCH_FAKE_DOUBLE_HOOKS']
   delete process.env['ORCH_FAKE_DOUBLE_HOOKS']
-  const session = await ClaudePtyHookAdapter.start({
+  const session = await Adapter.start({
     cwd: RUN,
     role: 'implementer',
     watchdogMs: 600_000,

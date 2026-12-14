@@ -52,6 +52,7 @@ import {
   CorruptedPromptError,
   describePromptMismatch,
   isCorruptedPrompt,
+  isHarnessBlock,
   PROMPT_RECOVERY_MS,
   RAW_ECHO_MEMORY,
   PROMPT_SEND_ATTEMPTS,
@@ -771,6 +772,18 @@ export class CodexPtyHookAdapter implements AgentSession {
         // A turn is running: tail the transcript so its narration and tool use exist while
         // they are useful, not in a burst after it ends.
         this.#startTailing()
+        // CLASSIFIED BEFORE IT IS ANNOUNCED (#208), as on the Claude adapter. The raw echo is
+        // consumed unconditionally either way (#216), and nothing between here and the emit
+        // reads the raw submissions or the pending claim, so the move changes nothing except
+        // that `turn_start` can say what kind of turn it is.
+        const rawEcho = this.#takeRawEcho(turn.prompt)
+        const pending = this.#pendingPrompt
+        // For symmetry with Claude's classification, not because Codex has been seen to deliver
+        // harness blocks: if one ever arrives, it is the harness talking, not the seat helping
+        // itself, and must not be charged as an unsolicited turn.
+        const harness = isHarnessBlock(turn.prompt)
+        // Nothing asked for this and it is not housekeeping: the seat dispatched work itself.
+        const unsolicited = pending === undefined && !rawEcho && !harness
         this.#emit({
           type: 'turn_start',
           prompt: turn.prompt,
@@ -778,6 +791,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           seq: this.#next(),
           at: turn.startedAt,
           provisional: false,
+          ...(unsolicited ? { unsolicited: true } : {}),
         })
         // #174: the hook echoes back the prompt the child ACTUALLY took. Comparing it to what
         // was sent is the one end-to-end check of the transport that does not itself depend on
@@ -787,12 +801,10 @@ export class CodexPtyHookAdapter implements AgentSession {
         //
         // An unsolicited hook has no pending send and is not a mismatch: the child is allowed
         // to start turns nobody here asked for, and always was.
-        // #216: taken UNCONDITIONALLY, before the pending claim is read, exactly as on the Claude
-        // adapter (#207). A command's echo is its own turn whether or not a send happens to be in
-        // flight behind it, and leaving the entry because nothing was pending would let it
-        // suppress a later prompt that genuinely was corrupt.
-        const rawEcho = this.#takeRawEcho(turn.prompt)
-        const pending = this.#pendingPrompt
+        // #216: the raw echo was taken UNCONDITIONALLY above, before the pending claim was read,
+        // exactly as on the Claude adapter (#207). A command's echo is its own turn whether or not
+        // a send happens to be in flight behind it, and leaving the entry because nothing was
+        // pending would let it suppress a later prompt that genuinely was corrupt.
         if (pending && !rawEcho) {
           const corrupted = describePromptMismatch(pending.prompt, turn.prompt)
           if (!corrupted) {
