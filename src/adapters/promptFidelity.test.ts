@@ -742,6 +742,7 @@ for (const [name, Adapter] of ADAPTERS) {
       assert.equal(res.ok, true, 'the receiver must accept a hook that answers no send')
       const start = startOf(await events)
       assert.equal(start?.prompt, 'something nobody here typed', 'and the turn opens normally')
+      assert.equal(start?.unsolicited, true, 'and is marked unsolicited: nothing here asked for it')
     } finally {
       await session.close()
     }

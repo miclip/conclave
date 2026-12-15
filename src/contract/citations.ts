@@ -200,7 +200,7 @@ export const CITED: Record<string, string> = {
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
   // though the rest of docs/** is frozen design record.
   'src/adapters/claude.ts:2599-2612': 'containedFallback: true,',
-  'src/adapters/codex.ts:1714-1727': 'containedFallback: true,',
+  'src/adapters/codex.ts:1726-1739': 'containedFallback: true,',
   'src/rotation/rotate.ts:484':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
   'src/relay/relay.ts:5787': 'async #considerRotation(',
@@ -251,7 +251,7 @@ export const CITED: Record<string, string> = {
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:412': 'export async function rotate(',
   'src/adapters/claude.ts:2142': "#state: SessionState = 'running'",
-  'src/adapters/codex.ts:1249': "#state: SessionState = 'running'",
+  'src/adapters/codex.ts:1261': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:79': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1794': 'snap.turns.map(',
   // Re-pinned on #300's spelling: the read moved from the LAST turn to the exchange's OWN
