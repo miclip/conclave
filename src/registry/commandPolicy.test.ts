@@ -454,12 +454,20 @@ test('a command allowed on one adapter is refused on the other when only one dec
   // /review is a Codex command and does not exist on Claude. The policy is per adapter, so the
   // same line must not resolve the same way for both.
   //
-  // ONE DIRECTION ONLY, now that /loop is refused on Claude: every command Claude allows,
-  // Codex allows too, so this is the whole of the asymmetry that is left to demonstrate. It is
-  // deliberately not shored up with /loop, whose disposition belongs to the list test above --
-  // an assertion here would make that list untestable in isolation.
+  // BOTH DIRECTIONS, because the asymmetry runs both ways and a reader told otherwise will not
+  // look. Each adapter allows commands the other does not declare, and the refusal both times
+  // is the undeclared one rather than a rule anybody wrote about that command.
+  //
+  // /goal and not /loop for the Claude-allows-it direction: /loop's disposition belongs to the
+  // list test above, and asserting it here would make that list untestable in isolation. That
+  // constraint is about /loop specifically, not about the direction -- which is what the comment
+  // this replaces had conflated. /goal carries the direction without touching the list.
   assert.equal(ruleOnCommand(CODEX_COMMAND_POLICY, '/review').verdict, 'allowed')
   assert.equal(ruleOnCommand(CLAUDE_COMMAND_POLICY, '/review').verdict, 'refused')
+  assert.equal(ruleOnCommand(CLAUDE_COMMAND_POLICY, '/goal').verdict, 'allowed')
+  const other = ruleOnCommand(CODEX_COMMAND_POLICY, '/goal')
+  assert.equal(other.verdict, 'refused')
+  assert.match(other.reason, /not declared in this agent’s command policy/, 'undeclared, not ruled against')
 })
 
 test('a refused command is refused with its own declared reason, not a generic one', () => {
@@ -479,15 +487,22 @@ test('an undeclared command is refused, and is distinguishable from a declared r
 })
 
 test('a refused command nested in an allowed one is refused', () => {
-  // `/compact then /clear` leads with the policy's one allowance and carries its plainest
-  // refusal in the tail. A check that read only the head would let the second one through.
+  // `/loop 5m /clear` leads with an allowance and carries the policy's plainest refusal in the
+  // tail. A check that read only the head would let the second one through -- and this fixture
+  // says it best, because the refused tail would run once per interval rather than once.
   //
-  // The original fixture was `/loop 5m /clear`, which said this better -- the refusal ran once
-  // per interval -- and cannot be used now that `/loop` is itself refused: the ruling would
-  // stop at the head and prove nothing about the tail.
-  const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/compact then /clear')
+  // It was given up for `/compact then /clear` while `/loop` was itself refused, on the grounds
+  // that the ruling would stop at the head and prove nothing about the tail. #431 and #432 made
+  // `/loop` allowed on Claude again and the weaker fixture outlived the reason for it (#446), so
+  // the original is back. Both are kept, because one leads with a command taking an ARGUMENT and
+  // the other with a bare one -- not because any fault is known to tell them apart: the one
+  // mutation that reads only the head fails both, which is stated here rather than implied.
+  const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/loop 5m /clear')
   assert.equal(ruling.verdict, 'refused')
   assert.equal(ruling.command, '/clear', 'the ruling must name the token that decided it, not the one that led')
+  const bareHead = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/compact then /clear')
+  assert.equal(bareHead.verdict, 'refused')
+  assert.equal(bareHead.command, '/clear')
 })
 
 test('a line with no slash command is refused rather than treated as one', () => {
