@@ -253,6 +253,25 @@ export function parseArgv(argv: readonly string[], surface: FlagSurface): Parsed
   return { flags, positionals, unknown }
 }
 
+/**
+ * `--check-timeout`, seconds in and whole milliseconds out, or the sentence that refuses it.
+ *
+ * Refused rather than passed through, because the value lands on `spawnSync`'s `timeout` and
+ * that has two silent or late failures: `0` means NO limit, and a fraction of a millisecond
+ * throws -- at the first check, which is after the work it was meant to verify. So the result is
+ * a whole number and never below 1.
+ */
+export function parseCheckTimeout(raw: string): { ms: number } | { error: string } {
+  const seconds = raw.trim() === '' ? Number.NaN : Number(raw)
+  const ms = Math.max(1, Math.round(seconds * 1000))
+  if (!(seconds > 0) || !Number.isSafeInteger(ms)) {
+    return {
+      error: `--check-timeout needs a positive, finite number of seconds, not "${raw}". e.g. --check-timeout 1200`,
+    }
+  }
+  return { ms }
+}
+
 /** Edit distance, capped by nothing and needed for words this short. */
 function distance(a: string, b: string): number {
   const rows = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array<number>(b.length).fill(0)])

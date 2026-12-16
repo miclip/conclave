@@ -154,6 +154,9 @@ export interface CaptureOptions {
   checkTimeoutMs?: number
 }
 
+/** What a check gets when nothing configured a limit. Reported at launch by `checkTimeout.ts`. */
+export const DEFAULT_CHECK_TIMEOUT_MS = 600_000
+
 export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): CheckResult {
   const command = checkCommand(spec)
   const started = Date.now()
@@ -177,7 +180,7 @@ export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): Chec
 
 export function capture(opts: CaptureOptions): RepoRecord {
   const { root } = opts
-  const timeout = opts.checkTimeoutMs ?? 600_000
+  const timeout = opts.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS
   return {
     root,
     head: git(root, ['rev-parse', 'HEAD']),

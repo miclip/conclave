@@ -624,6 +624,7 @@ test('each implementer seat reports whether rotation is armed, and tells an unar
     reviewer: true,
     rotation: {
       checks: ['npm test', { command: 'npm run lint', relevance: 'informational' }],
+      checkTimeoutMs: 1_200_000,
       seats: { 'implementer-2': { checks: [] } },
     },
   })
@@ -654,6 +655,7 @@ test('each implementer seat reports whether rotation is armed, and tells an unar
         { command: 'npm run lint', relevance: 'informational' },
       ],
       onDegradation: 'candidate',
+      checkTimeout: { configuredMs: 1_200_000, effectiveMs: 1_200_000 },
     },
     'the lead seat is under the run policy, and says so with the commands themselves',
   )
@@ -661,7 +663,13 @@ test('each implementer seat reports whether rotation is armed, and tells an unar
   const second = byId(armedSession, 'implementer-2')
   assert.deepEqual(
     second?.rotation,
-    { configured: true, armed: false, checks: [], onDegradation: 'candidate' },
+    {
+      configured: true,
+      armed: false,
+      checks: [],
+      onDegradation: 'candidate',
+      checkTimeout: { configuredMs: 1_200_000, effectiveMs: 1_200_000 },
+    },
     'a seat whose policy sets no checks is CONFIGURED and not armed -- the state a run-wide flag cannot express',
   )
 
@@ -696,7 +704,7 @@ test('each implementer seat reports whether rotation is armed, and tells an unar
   assert.ok(plainSession)
   assert.deepEqual(
     byId(plainSession, 'implementer')?.rotation,
-    { configured: false, armed: false, checks: [], onDegradation: null },
+    { configured: false, armed: false, checks: [], onDegradation: null, checkTimeout: null },
     'an unconfigured run reports the block anyway -- a missing key is what #103 read as false',
   )
 

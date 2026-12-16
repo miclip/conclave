@@ -369,3 +369,15 @@ test('a detached run started with a goal ARGUMENT still hands the child that goa
   assert.equal(fields[fields.length - 1], GOAL)
   assert.ok(!fields.includes('--goal-file'), 'and no file form it was never given')
 })
+
+test('a detached run hands its child the --check-timeout it was given (#448)', { timeout: 120_000 }, async (t) => {
+  // Here for the harness: the parent rebuilds the child's argv, and a flag lost there leaves the
+  // run nobody is watching on the default limit.
+  const argvs = await detachedArgvs(repo(t), tempDir(t, 'conclave-check-timeout-detach'), [
+    'relay', 'keep the work moving', '--checks', 'npm test', '--check-timeout', '1200', '--detach',
+  ])
+  const detached = argvs.filter((line) => line.includes('--detached-id'))
+  assert.equal(detached.length, 1, `exactly one recorded process is the detached child:\n${argvs.join('\n')}`)
+  const fields = detached[0]!.split('\t')
+  assert.equal(fields[fields.indexOf('--check-timeout') + 1], '1200')
+})

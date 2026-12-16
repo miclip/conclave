@@ -796,7 +796,7 @@ test('an agent-operated run records every compaction and never stops for one', a
     assert.notEqual(seat!.rotation, undefined, 'and it carries a rotation block even unarmed (#103)')
     assert.deepEqual(
       seat!.rotation,
-      { configured: false, armed: false, checks: [], onDegradation: null },
+      { configured: false, armed: false, checks: [], onDegradation: null, checkTimeout: null },
       'the run configured no rotation, and the block says exactly that rather than going missing',
     )
     // Who was driving, in the same document. It is what makes the block above readable as a
@@ -1382,7 +1382,7 @@ test('a seat DISARMED by its own policy is unarmed for this purpose too, agent-o
       configured: true,
       armed: false,
       checks: [],
-      onDegradation: 'candidate',
+      onDegradation: 'candidate', checkTimeout: { configuredMs: 30_000, effectiveMs: 30_000 },
     })
   } finally {
     // Both awaited HERE rather than from `t.after`. `stop()` and the recorder's final refresh

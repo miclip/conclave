@@ -19,6 +19,7 @@
  */
 
 import { absoluteSummary, silenceSummary, type RunDeadlines } from './deadlines.ts'
+import { checkTimeoutSummary, type RunCheckTimeout } from './checkTimeout.ts'
 import { ceilingSummary, type RunCeilings } from './guardrails.ts'
 import type { CheckSpec } from '../rotation/record.ts'
 
@@ -82,6 +83,8 @@ export interface DryRunPlanInput {
    * operator already knew and silent about the only part they could not have worked out.
    */
   deadlines: RunDeadlines
+  /** How long each check may run, resolved by `resolveCheckTimeout`. Required, as `ceilings` is. */
+  checkTimeout: RunCheckTimeout
 }
 
 /** A check as the plan reports it: relevance is always explicit, never implied by shape. */
@@ -124,6 +127,7 @@ export function dryRunPlan(input: DryRunPlanInput): Record<string, unknown> {
     // that diff a comparison of two serializers.
     ceilings: input.ceilings,
     deadlines: input.deadlines,
+    checkTimeout: input.checkTimeout,
   }
 }
 
@@ -171,6 +175,7 @@ export function dryRunPlanLines(input: DryRunPlanInput): string[] {
   lines.push(`  turn:        ${absoluteSummary(input.deadlines)}`)
   lines.push(`  silence:     ${silenceSummary(input.deadlines)}`)
   const checks = normalizedChecks(input.checks)
+  lines.push(`  check:       ${checkTimeoutSummary(input.checkTimeout, checks.length > 0)}`)
   lines.push(
     `  checks:      ${
       checks.length > 0

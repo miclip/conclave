@@ -350,6 +350,18 @@ silence clock reaches it in minutes where the absolute one would take the better
 hour. Both are resolved once and printed in the launch banner, the run report and
 `status --json`, so a run that ended at a deadline can say which deadline.
 
+`--check-timeout` bounds neither: it is how long one check COMMAND may run, at rotation and
+against the merged tree alike. It has a default, 600 seconds, because a hung check must not hang
+the run. It is a flag because that default is a guess about somebody else's test suite: this
+project's own was measured at 685 seconds, so a multi-seat run here ended `integration_failed`
+on a tree that passed (#448). Raising the default would only move the guess, and lengthen the
+wait on a genuine hang for every project whose suite is quick. One value covers every check in
+the run, and it is per command rather than a total, so adding a second check does not shorten
+the first. An unusable value is refused at launch, because `0` would mean no limit at all and
+anything else would surface only once there was work waiting to be verified. The limit is printed
+at launch whether or not it was set, because the run that needs the flag is the one whose
+operator did not know there was a limit.
+
 Three more flags exist for reproducing a fault rather than for ordinary use. `--settle` widens
 how long a turn's transcript is given to catch up with the hook that ended it, and `--salvage`
 how much longer an empty report buys before it is treated as lost — the transcript lags a long

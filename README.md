@@ -137,6 +137,11 @@ With more than one seat the same checks also run against the merged tree after e
 including the last. A failure mid-run becomes a repair task naming both contributing tasks;
 after the final merge the run ends `integration_failed` and exits non-zero.
 
+`--check-timeout <seconds>` is how long each check command may run before it is killed, which
+counts as not passing. The default is 600; raise it if your suite is slower than that, e.g.
+`--checks "npm test" --check-timeout 1200`. It does nothing without checks.
+Every launch, dry run and `conclave status` says what the limit is.
+
 ### Seats
 
 A run with more than one seat gives each its own agent and launch arguments in one flag:

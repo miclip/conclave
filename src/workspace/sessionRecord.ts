@@ -76,6 +76,7 @@ import type { RelayEvent } from '../relay/observe.ts'
 import type { ArmedCheckpoint, ForceRecord, PauseReason, RunOutcome, RunPause } from '../relay/run.ts'
 import type { ResolutionAuthority } from '../relay/resolution.ts'
 import type { RotationRecord } from '../relay/rotationIntent.ts'
+import { resolveCheckTimeout, type RunCheckTimeout } from '../relay/checkTimeout.ts'
 import { reportedTargeting, type ReportedTargeting, type TargetingWatch } from '../relay/targeting.ts'
 // The two accessors, not a third copy of them. A check is a bare string or a pair, and a
 // reader that re-implemented that fork would eventually disagree with the one the checks are
@@ -289,6 +290,12 @@ export interface SessionRotationStatus {
    * this run does not have.
    */
   onDegradation: 'candidate' | 'automatic' | null
+  /**
+   * How long each of this seat's checks may run, or `null` when nothing is configured.
+   *
+   * The same object the dry-run plan carries, so a plan can be diffed against the run.
+   */
+  checkTimeout: RunCheckTimeout | null
 }
 
 export interface SessionParticipantStatus {
@@ -1331,7 +1338,13 @@ export interface RecordableRelay {
    */
   rotationOf?(
     seatId: string,
-  ): { checks: readonly CheckSpec[]; onDegradation: 'candidate' | 'automatic' } | undefined
+  ):
+    | {
+        checks: readonly CheckSpec[]
+        onDegradation: 'candidate' | 'automatic'
+        checkTimeoutMs?: number | undefined
+      }
+    | undefined
   /**
    * What bounds this run, resolved by the relay because the relay is what obeys them.
    *
@@ -1599,6 +1612,7 @@ export function recordSession(
               relevance: checkRelevance(c),
             })),
             onDegradation: rot?.onDegradation ?? null,
+            checkTimeout: rot ? resolveCheckTimeout(rot.checkTimeoutMs) : null,
           }
         : undefined
       const exec = multi ? execs.find((s) => s.seat === p.id) : undefined
