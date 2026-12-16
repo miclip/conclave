@@ -693,7 +693,7 @@ function renderPause(p: RunPause, width: number): string {
   // block has already been written to a terminal and cannot be taken back.
   if (p.superseded) lines.push('', `  ${yellow('~')} ${p.superseded.note}`)
   // `constrain` is not a command — you constrain by typing. Offering it as one sent people
-  // looking for a slash command that does not exist.
+  // looking for a slash command that does not exist. Typed anyway, `/constrain` says so.
   const commands = p.options.filter((o) => o !== 'constrain').map((o) => `/${o}`)
   // Two lines, and the split is the point (#229).
   //
@@ -728,7 +728,7 @@ function renderPause(p: RunPause, width: number): string {
  *
  * This used to read `pause.verdictOf.participant` instead, and that field is narrower than it
  * looks: it is set at exactly two halt sites, both `turn_incomplete`
-  * (`src/relay/relay.ts:8405` and `src/relay/relay.ts:9151`). So FOUR of the five seat-scoped
+  * (`src/relay/relay.ts:8429` and `src/relay/relay.ts:9175`). So FOUR of the five seat-scoped
  * reasons -- `rotation_candidate`, `implementer_unanswered`, `merge_blocked`, `review_blocked`
  * -- named a seat in their scope and were sampled by rank anyway, because the field the guard
  * read was empty. The scope is the field that is always populated, which is the other half of
@@ -742,16 +742,16 @@ function renderPause(p: RunPause, width: number): string {
  * pause never mentioned. The rank fallback's own comment argued it was right "only because
  * there is one of them", which is an argument for deriving the seat from the pause instead of
  * from a rank. Worse than useless on one of them: resuming an `advisor_escalated` pause sends
-  * to the ADVISOR (`src/relay/relay.ts:8736`), so the fallback measured children that were not
+  * to the ADVISOR (`src/relay/relay.ts:8760`), so the fallback measured children that were not
  * about to be sent to at all.
  *
  * What that gives up, stated rather than discovered: the `advisor_escalated` halt raised when a
-  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9069`) is
+  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9093`) is
  * conclave-scoped by design -- "the reason names who is being asked to take it, and the scope
  * follows the reason" -- yet the thing an operator wants to know there is whether THAT seat's
  * child is still writing. Under the rank fallback that seat was sampled at N=1 by coincidence
  * of being the only implementer. It is not sampled now. The pause still carries its own
-  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9080`), which is what the operator
+  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9104`), which is what the operator
  * reads;
  * what is gone is a refusal derived from a rank scan. Narrowing that halt's scope, if the
  * refusal is wanted back, is a change to the halt site rather than to this guard.
@@ -1625,6 +1625,29 @@ export async function runSession(opts: SessionOptions): Promise<number> {
   const wake = () => {
     const r = resumed.shift()
     if (r) r()
+  }
+  /**
+   * The run `/abort` was accepted for, and whether a pause was open when it was.
+   *
+   * The handle reads `running` from the abort until the last turn in flight is back, so `state`
+   * cannot tell a run that is ending from one that is working (#464). Matched against `run` by
+   * identity, so it lapses with the run it is about and the next run starts without it.
+   *
+   * THAT LAST CLAUSE IS UNTESTED, and stated here rather than left to be discovered: replacing
+   * the identity match below with a bare `ending === undefined` leaves every test green. It is
+   * not reachable from a piped console at all -- one driven from a pipe or a fifo ends with its
+   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3015`), so there is
+   * never a second run for a stale `ending` to describe. A terminal console does outlive its
+   * run, which is where the guard earns its keep and where a test for it would have to live
+   * (`src/repl/session.tty.test.ts`). Found by mutation rather than by review.
+   */
+  let ending: { handle: RunHandle; resolvedPause: boolean } | undefined
+  /** Why a command that needs an open pause cannot act, when the run is not at one. */
+  const noPause = (handle: RunHandle): string => {
+    if (ending?.handle !== handle) return `  no pause is open (${handle.state})`
+    return ending.resolvedPause
+      ? '  that pause was already resolved by /abort, and the run is ending'
+      : '  no pause is open, and the run is ending: /abort was accepted'
   }
   /**
    * The single way out of a pause.
@@ -2729,6 +2752,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     if (word === '/pause') {
       if (!run) return void write(dim('  nothing is running; type a goal to start'))
       if (run.state === 'paused') return void write('  already paused')
+      if (ending?.handle === run) return void write(noPause(run))
       write('  pausing at the next advisor-turn boundary — a turn in flight has to finish first')
       void run.requestPause('the operator asked to pause')
       return
@@ -2736,7 +2760,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
 
     if (word === '/continue') {
       if (!run) return void write(dim('  nothing is running; type a goal to start'))
-      if (run.state !== 'paused') return void write(`  not paused (${run.state})`)
+      if (run.state !== 'paused') return void write(noPause(run))
       // Trailing text is a MESSAGE, delivered at human rank and then resumed on -- the same
       // call a typed reply makes, via `answerPause`. It used to be discarded: `/continue do
       // the smaller one` resumed and the words went nowhere, with nothing said about them.
@@ -2756,7 +2780,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2809`, `src/repl/session.ts:2842`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2833`, `src/repl/session.ts:2868`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -2773,7 +2797,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
 
     if (word === '/wait') {
       if (!run) return void write(dim('  nothing is running; type a goal to start'))
-      if (run.state !== 'paused') return void write(`  not paused (${run.state})`)
+      if (run.state !== 'paused') return void write(noPause(run))
       // Recorded rather than silent, which is the whole point. Declining to answer and
       // choosing to wait were indistinguishable: the status file said `paused` either way,
       // and so did a monitor polling it. Reported by an operator who correctly declined
@@ -2808,7 +2832,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
 
     if (word === '/rotate') {
       if (!run) return void write(dim('  nothing is running; type a goal to start'))
-      if (run.state !== 'paused') return void write('  pause first: /pause, then /rotate')
+      if (run.state !== 'paused') {
+        return void write(ending?.handle === run ? noPause(run) : '  pause first: /pause, then /rotate')
+      }
       // Refused rather than attempted, naming the seat it would have replaced. Rotation targets
       // ONE implementer seat -- since #78 the seat this pause is about, which is why a pause
       // caused by the ADVISOR does not offer it: an operator who picked it from that menu got
@@ -2845,8 +2871,30 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // when nothing was running, which made "abort" mean two different things depending on
       // state the operator could not see.
       if (!run) return void write(dim('  nothing is running — /exit to leave'))
-      await run.abort(rest || 'aborted by the operator')
-      wake()
+      const atPause = run.state === 'paused'
+      // Said before anything is awaited. The abort waits for every turn in flight, which can be
+      // minutes, and a silent wait looks exactly like a line that never arrived (#464).
+      if (ending?.handle === run && !atPause) {
+        write('  already aborting — the run is ending')
+      } else {
+        ending = { handle: run, resolvedPause: atPause }
+        write('  aborting — the run is ending')
+      }
+      write(dim('  any turn already in flight has to finish first, so this may take a while'))
+      const ended = run.abort(rest || 'aborted by the operator')
+      // `abort` has released the pause by the time it returns its promise, so the pause loop goes
+      // now. Left until the run ended, it kept `paused` in the status document throughout.
+      if (atPause) wake()
+      await ended
+      return
+    }
+
+    // Not a command, and answered anyway: `constrain` is on the pause's `options`, so a driver
+    // reading the status document has been told it can be taken. `>both` rather than a bare
+    // message, because at a pause a bare message also resumes the run.
+    if (word === '/constrain') {
+      write('  /constrain is not a command, and nothing was sent. To constrain the run, address a message:')
+      write('  >both <message> queues it for the next exchange and leaves a pause open')
       return
     }
 
