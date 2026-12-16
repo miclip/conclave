@@ -118,7 +118,7 @@ function onComposerSubmit(handler) {
  * what a test needs before it can send it more than MAX_CANON bytes.
  */
 export const FAKE_CLI = `#!/usr/bin/env node
-const { appendFileSync } = require('node:fs')
+const { appendFileSync, readFileSync } = require('node:fs')
 const url = process.env.ORCH_HOOK_URL
 
 /**
@@ -198,8 +198,51 @@ function postPrompt(payload) {
     if (process.env.ORCH_FAKE_DOUBLE_HOOKS) return post('UserPromptSubmit', payload)
   })
 }
+// ORCH_FAKE_SCRIPT: a JSON file saying, turn by turn, what this child writes to its transcript
+// and WHEN relative to its own Stop (#447). Both real CLIs dispatch Stop before they flush the
+// closing assistant record, and that order is the whole defect, so it is scripted rather than
+// timed: the records in "after" are written only once the Stop delivery has been answered.
+//
+//   { "1": { before: [record], during: [{ ms, record }], permission: bool, stopAfter: ms,
+//            closing: text, after: [{ ms, record }], exit: bool } }
+//
+// "before" is written ahead of the prompt hook, "during" at its own delay while the turn runs,
+// and "permission" opens a permission request ahead of the Stop. "exit" makes the child leave as soon as the last of them is written.
+function pause(ms) {
+  return new Promise(function (r) { setTimeout(r, ms) })
+}
+async function playScript(step, id) {
+  const path = process.env.ORCH_FAKE_TRANSCRIPT
+  const write = function (record) { appendFileSync(path, JSON.stringify(record) + '\\n') }
+  for (const w of step.during || []) {
+    await pause(w.ms)
+    write(w.record)
+  }
+  if (step.permission) {
+    await post('PermissionRequest', { prompt_id: id, turn_id: id, tool_name: 'Bash', tool_input: { command: 'ls' } })
+  }
+  await pause(step.stopAfter || 0)
+  const stop = { prompt_id: id, turn_id: id }
+  if (step.closing !== undefined) stop.last_assistant_message = step.closing
+  await post('Stop', stop)
+  for (const w of step.after || []) {
+    await pause(w.ms)
+    write(w.record)
+  }
+  if (step.exit) process.exit(0)
+}
 onComposerSubmit(function (prompt) {
   if (!prompt.trim()) return
+  if (process.env.ORCH_FAKE_SCRIPT) {
+    turns += 1
+    const id = 'fake-turn-' + turns
+    const step = JSON.parse(readFileSync(process.env.ORCH_FAKE_SCRIPT, 'utf8'))[turns] || {}
+    for (const record of step.before || []) {
+      appendFileSync(process.env.ORCH_FAKE_TRANSCRIPT, JSON.stringify(record) + '\\n')
+    }
+    postPrompt({ prompt_id: id, turn_id: id, prompt: prompt }).then(function () { return playScript(step, id) })
+    return
+  }
   // The prompt goes in the transcript too, or the marker below has no turn to close and the
   // record shows a child that never started anything.
   writeTranscript({ type: 'user', message: { content: prompt } })
