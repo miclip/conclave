@@ -486,6 +486,227 @@ test('the advisor cannot end a session out from under an outstanding human instr
   assert.equal(outcome.reason, 'done')
 })
 
+test('#451 a broadcast constraint is not spent as a turn on a seat that was never instructed', async (t) => {
+  // `say()` queues a human message as context for the recipient's next exchange. The DONE
+  // branch read every queued copy as a reason to continue and then spent a turn per seat
+  // delivering it, so a seat that had only ever been briefed was handed a constraint about
+  // work it had never seen -- in the run that found this, "write the final report".
+  //
+  // Injected from `onLog` for the reason given in the test above. On the `report` entry and
+  // not the `instruction` one: `launch` records the instruction BEFORE it drains the seat's
+  // queue, so a message injected there rides along with the instruction and is never
+  // outstanding at DONE. The task is still `running` when its report is recorded, which is
+  // asserted rather than assumed.
+  const dir = repo(t)
+  const CONSTRAINT = 'One more thing before you stop: do the extra thing.'
+  const worked = new FakeRotationSession('impl-1', 'claude', ['ack', 'Did it.', 'Did the extra thing too.', 'NONE'])
+  const idle = new FakeRotationSession('impl-2', 'claude', ['ack', 'NONE', 'NONE'])
+  const advisor = new FakeRotationSession('advisor', 'codex', ['@seat implementer: Do it.', 'DONE', 'DONE'])
+  let relay: Relay
+  const atInjection: [string, string | undefined][] = []
+  relay = await relayOf(dir, advisor, [worked, idle], {
+    implementers: [
+      { id: 'implementer', agent: 'claude', role: 'implementer' },
+      { id: 'implementer-2', agent: 'claude', role: 'implementer' },
+    ],
+    onLog: (m) => {
+      if (m.kind !== 'report' || atInjection.length > 0) return
+      atInjection.push(...relay.tasks().map((e): [string, string | undefined] => [e.runtime.state, e.runtime.seat]))
+      relay.say(CONSTRAINT)
+    },
+  })
+  t.after(() => relay.stop())
+
+  const outcome = await relay.start('Keep the work moving.').result()
+
+  // The setup: one seat instructed, still running when the broadcast landed, the other briefed only.
+  assert.deepEqual(atInjection, [['running', 'implementer']])
+  assert.deepEqual(
+    relay.log.find((m) => m.text === CONSTRAINT)?.to,
+    ['advisor', 'implementer', 'implementer-2'],
+    'the constraint must have been a broadcast',
+  )
+  assert.deepEqual(
+    relay.log.filter((m) => m.kind === 'instruction').map((m) => m.to),
+    [['implementer']],
+    'only the first seat is ever instructed',
+  )
+
+  assert.equal(outcome.reason, 'done')
+  assert.equal(
+    worked.received.filter((m) => m.includes(CONSTRAINT)).length,
+    1,
+    'the seat that did the work is still sent the constraint, once, and answers for itself',
+  )
+  assert.deepEqual(
+    idle.received.filter((m) => m.includes(CONSTRAINT)),
+    [],
+    'a seat that was never instructed must not be sent the constraint as a turn of its own',
+  )
+
+  assert.deepEqual(
+    relay.pending(),
+    [{ id: 'implementer-2', texts: [CONSTRAINT] }],
+    'its copy is held for a later instruction, not discarded',
+  )
+
+  // The operator addressed this seat and it was not told. That has to be readable afterwards.
+  const undelivered = relay.log.filter((m) => m.from === 'orchestrator' && /not delivered/i.test(m.text))
+  assert.equal(undelivered.length, 1, 'the undelivered copy is on the record, once')
+  assert.match(undelivered[0]!.text, /\bimplementer-2\b/, 'naming the seat that was not told')
+  assert.doesNotMatch(undelivered[0]!.text, /\bimplementer\b(?!-2)/, 'and not the seat that was')
+  assert.match(undelivered[0]!.text, /never been given an instruction/i, 'and saying why')
+})
+
+test('#451 a seat the human addressed by name is sent the message at DONE, instructed or not', async (t) => {
+  // The other side of the exemption above, which is for a BROADCAST. Naming a seat is giving it
+  // work, so holding that message back would drop the human's instruction. Once it has answered,
+  // a later broadcast has work to be context to and is delivered as well.
+  const dir = repo(t)
+  const worked = new FakeRotationSession('impl-1', 'claude', ['ack', 'Did it.', 'Noted.', 'NONE'])
+  const named = new FakeRotationSession('impl-2', 'claude', ['ack', 'Swept.', 'Noted.', 'NONE'])
+  const advisor = new FakeRotationSession('advisor', 'codex', ['@seat implementer: Do it.', 'DONE', 'DONE', 'DONE'])
+  let relay: Relay
+  relay = await relayOf(dir, advisor, [worked, named], {
+    implementers: [
+      { id: 'implementer', agent: 'claude', role: 'implementer' },
+      { id: 'implementer-2', agent: 'claude', role: 'implementer' },
+    ],
+    onLog: (m) => {
+      if (m.kind !== 'report') return
+      if (m.text === 'Did it.') relay.say('Sweep the docs.', { only: 'implementer-2' })
+      if (m.text === 'Swept.') relay.say('Stay off the adapters.')
+    },
+  })
+  t.after(() => relay.stop())
+
+  const outcome = await relay.start('Keep the work moving.').result()
+
+  assert.equal(outcome.reason, 'done')
+  assert.deepEqual(
+    relay.log.filter((m) => m.kind === 'instruction').map((m) => m.to),
+    [['implementer']],
+    'the advisor never instructed the named seat',
+  )
+  assert.equal(named.received.filter((m) => m.includes('Sweep the docs.')).length, 1, 'the named seat is told')
+  assert.equal(worked.received.filter((m) => m.includes('Sweep the docs.')).length, 0, 'and only it')
+  for (const seat of [worked, named]) {
+    assert.equal(seat.received.filter((m) => m.includes('Stay off the adapters.')).length, 1, seat.sessionId)
+  }
+  assert.deepEqual(relay.pending(), [], 'nothing the human said is left undelivered')
+})
+
+test('#451 a broadcast before any seat is instructed still reaches the advisor, and its first DONE does not end the run', async (t) => {
+  // The exemption is for SEATS. The advisor is never instructed and a broadcast does not name
+  // it, so it looks exactly like an idle seat to every other term of the condition -- and if it
+  // were exempted too, a run where nobody has worked yet would end on the first DONE with the
+  // human's words having reached no one.
+  const dir = repo(t)
+  const CONSTRAINT = 'Stay off the adapters.'
+  const first = new FakeRotationSession('impl-1', 'claude', ['ack', 'NONE'])
+  const second = new FakeRotationSession('impl-2', 'claude', ['ack', 'NONE'])
+  const advisor = new FakeRotationSession('advisor', 'codex', ['DONE', 'DONE'])
+  let relay: Relay
+  relay = await relayOf(dir, advisor, [first, second], {
+    implementers: [
+      { id: 'implementer', agent: 'claude', role: 'implementer' },
+      { id: 'implementer-2', agent: 'claude', role: 'implementer' },
+    ],
+    onLog: (m) => {
+      if (m.kind === 'goal') relay.say(CONSTRAINT)
+    },
+  })
+  t.after(() => relay.stop())
+
+  const outcome = await relay.start('Keep the work moving.').result()
+
+  assert.equal(relay.log.filter((m) => m.kind === 'instruction').length, 0, 'no seat was ever instructed')
+  // Prompt 0 is the opening one its first DONE answers; prompt 1 exists only if that DONE did
+  // not end the run.
+  assert.deepEqual(
+    advisor.received.map((m) => m.includes(CONSTRAINT)),
+    [false, true],
+    'the first DONE does not end the run: the advisor is asked again, carrying the message',
+  )
+  assert.equal(outcome.reason, 'done', 'and its second DONE does')
+
+  const undelivered = relay.log.filter((m) => m.from === 'orchestrator' && /not delivered/i.test(m.text))
+  assert.equal(undelivered.length, 1)
+  assert.match(undelivered[0]!.text, /not delivered to implementer, implementer-2:/, 'the seats, and not the advisor')
+})
+
+test('#451 a held broadcast is delivered with the first instruction that seat is ever given', async (t) => {
+  // The second half of holding the message rather than draining it: it is HELD FOR something.
+  // The tests above prove it stays in `pending()` and that discarding it is caught, and neither
+  // of those is delivery -- a queue nothing ever reads is the same silence, reached by a longer
+  // route. Delivery itself is the ordinary dispatch aside (`const aside = this.#drain(seat.id)`),
+  // which is why no new machinery appears here: what is asserted is that the exemption leaves
+  // that path able to do its job.
+  //
+  // The sequence is the advisor test's, with the advisor putting the idle seat to work on its
+  // second turn instead of repeating DONE -- so the first DONE is what holds the message and the
+  // instruction after it is what delivers it.
+  const dir = repo(t)
+  const CONSTRAINT = 'Stay off the adapters.'
+  const idle = new FakeRotationSession('impl-1', 'claude', ['ack', 'NONE'])
+  const later = new FakeRotationSession('impl-2', 'claude', ['ack', 'Swept.', 'NONE'])
+  const advisor = new FakeRotationSession('advisor', 'codex', ['DONE', '@seat implementer-2: Sweep the docs.', 'DONE'])
+  let relay: Relay
+  relay = await relayOf(dir, advisor, [idle, later], {
+    implementers: [
+      { id: 'implementer', agent: 'claude', role: 'implementer' },
+      { id: 'implementer-2', agent: 'claude', role: 'implementer' },
+    ],
+    onLog: (m) => {
+      if (m.kind === 'goal') relay.say(CONSTRAINT)
+    },
+  })
+  t.after(() => relay.stop())
+
+  const outcome = await relay.start('Keep the work moving.').result()
+  assert.equal(outcome.reason, 'done')
+
+  // Not merely "it arrived": it arrived WITH the instruction, in one prompt, which is what
+  // "queued as context the next exchange carries" means and what spending a turn on it is not.
+  const withWork = later.received.filter((m) => m.includes('Sweep the docs.'))
+  assert.equal(withWork.length, 1, `the seat was instructed exactly once:\n${later.received.join('\n---\n')}`)
+  assert.ok(
+    withWork[0]!.includes(CONSTRAINT),
+    `the held message rides along with the instruction rather than arriving as a turn of its own:\n${withWork[0]}`,
+  )
+  // And it was never a turn of its own: the briefing, the instruction, the closing question.
+  assert.equal(later.received.length, 3, later.received.map((m) => m.slice(0, 40)).join(' | '))
+
+  // The other seat was never instructed, so its copy is still held -- and the note at the end
+  // names it alone. Both halves of the behaviour, in the one run that exercises both.
+  assert.deepEqual(relay.pending(), [{ id: 'implementer', texts: [CONSTRAINT] }])
+  const undelivered = relay.log.filter((m) => m.from === 'orchestrator' && /not delivered/i.test(m.text))
+  assert.equal(undelivered.length, 1)
+  assert.match(undelivered[0]!.text, /not delivered to implementer:/, 'only the seat that never worked')
+})
+
+test('#451 a lone seat is still sent a broadcast when the advisor says DONE before instructing it', async (t) => {
+  // The exemption above is for a seat with a sibling. With one seat there is nobody else who
+  // could have done the work, and holding the message back would drop the human's words. A
+  // broadcast, because a message naming the seat is delivered whether or not it has a sibling.
+  const dir = repo(t)
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did the extra thing.', 'NONE'])
+  const advisor = new FakeRotationSession('advisor', 'codex', ['DONE', 'DONE'])
+  let relay: Relay
+  relay = await relayOf(dir, advisor, [impl], {
+    onLog: (m) => {
+      if (m.kind === 'goal') relay.say('Do the extra thing.')
+    },
+  })
+  t.after(() => relay.stop())
+  // The briefing does not drain the queue, so the message is still outstanding at DONE.
+  const outcome = await relay.start('Keep the work moving.').result()
+
+  assert.equal(outcome.reason, 'done')
+  assert.equal(relay.log.filter((m) => m.kind === 'instruction').length, 0, 'the seat was never instructed')
+  assert.equal(impl.received.filter((m) => m.includes('Do the extra thing.')).length, 1)
+})
+
 test('an advisor DONE with nothing outstanding ends the session as before', async (t) => {
   const dir = repo(t)
   const relay = await relayOf(

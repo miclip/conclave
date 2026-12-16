@@ -4898,6 +4898,14 @@ export class Relay {
    * must receive and not what a human wants read back to them.
    */
   #pendingRaw = new Map<string, string[]>()
+  /**
+   * Seats the human has addressed BY NAME, at any point in the run.
+   *
+   * Naming a seat is giving it work, whether or not the advisor ever does, so the DONE branch
+   * may not treat it as one that was only briefed (#451). Never cleared: once it has answered
+   * the human it has context, and a later broadcast means something to it.
+   */
+  #namedByHuman = new Set<string>()
 
   /** What is queued for delivery at the next exchange, per participant. */
   pending(): { id: string; texts: string[] }[] {
@@ -4930,6 +4938,7 @@ export class Relay {
 
   say(text: string, audience: Audience = 'all', kind: MessageKind = 'constraint'): RelayMessage {
     const to = this.#resolve(audience)
+    if (audience !== 'all') this.#namedByHuman.add(audience.only)
     const m = this.#record({ from: 'human', fromRank: 'human', to, kind, text })
     if (m.visibility === 'restricted') {
       this.restrictedOrigins.push(originOf(m))
@@ -8600,7 +8609,19 @@ export class Relay {
           //
           // Found by the first live pause run: the drift probe was injected at the pause and
           // never delivered, because the advisor considered the task finished.
-          const outstanding = this.participants.filter((p) => (this.#pending.get(p.id) ?? []).length > 0)
+          //
+          // Except a BROADCAST queued for a seat nobody has given work (#451). `say()` queues a
+          // message as context for the next exchange, and such a seat has no work for it to be
+          // context to: draining it here spent a turn asking a seat that had only been briefed to
+          // answer for work it never saw. Its copy stays QUEUED, so an instruction sent to it later
+          // carries it as an aside. A seat the human addressed by name HAS been given work, by the
+          // one participant that outranks the advisor, and is drained like any other. Asked live
+          // rather than once, because the human can speak during the exchanges below. Only at N>1:
+          // one seat has nobody else to have done the work, so its path is left exactly as it was.
+          const onlyBriefed = (p: RelayParticipant): boolean =>
+            seats.length > 1 && seats.includes(p) && !lastInstructionBySeat.has(p.id) && !this.#namedByHuman.has(p.id)
+          const holding = this.participants.filter((p) => (this.#pending.get(p.id) ?? []).length > 0)
+          const outstanding = holding.filter((p) => !onlyBriefed(p))
           if (outstanding.length > 0) {
             this.#record({
               from: 'orchestrator',
@@ -8612,13 +8633,13 @@ export class Relay {
                 `${outstanding.map((p) => p.id).join(', ')} — the human outranks the advisor, so the ` +
                 `session continues rather than ending`,
             })
-            // Every seat holding a human message, not just one. `outstanding` above already
+            // Every seat with work holding a human message, not just one. `outstanding` above already
             // counts them all -- it is what decided the session continues -- so draining a
             // single seat would name several in the note and then answer for one, leaving the
             // rest queued behind an advisor that has been told the work is done.
             const answers: string[] = []
             for (const seat of seats) {
-              if ((this.#pending.get(seat.id) ?? []).length === 0) continue
+              if (onlyBriefed(seat) || (this.#pending.get(seat.id) ?? []).length === 0) continue
               const extra = await this.#exchange(seat, this.#drain(seat.id))
               this.#record({ from: seat.id, fromRank: 'implementer', to: [lead.id], kind: 'report', text: extra.prose })
               // Same provenance contract as the ordinary report path (#218): a report that was
@@ -8645,6 +8666,20 @@ export class Relay {
             // Bounded by the advisor-turn budget like everything else, so a human who keeps talking
             // extends the session rather than making it unstoppable.
             continue
+          }
+          // Recorded here, where the run is certain to end, and not at the DONE that first skipped
+          // these seats: until now an instruction could still have delivered the message.
+          if (holding.length > 0) {
+            this.#record({
+              from: 'orchestrator',
+              fromRank: 'human',
+              to: [],
+              kind: 'note',
+              text:
+                `human message not delivered to ${holding.map((p) => p.id).join(', ')}: never been given an ` +
+                `instruction in this run, so there was no work for the message to apply to. It was held for ` +
+                `the next instruction rather than sent as a turn of its own, and the run ended before one came`,
+            })
           }
           this.#record({ from: lead.id, fromRank: 'advisor', to: [], kind: 'note', text: `advisor reports the work complete: ${instruction}` })
           // Asked of every seat, in join order. The guarantee is "the implementer's last word",
