@@ -10,6 +10,7 @@
  * field is a caller that will parse the prose for all of them.
  */
 
+import { checkTimeoutSummary } from '../relay/checkTimeout.ts'
 import { ceilingSummary } from '../relay/guardrails.ts'
 import { silenceSummary } from '../relay/deadlines.ts'
 import { targetingStatusLine } from '../relay/targeting.ts'
@@ -114,6 +115,8 @@ export function formatSession(s: ReadSession, now: number): string {
           .map((c) => (c.relevance === 'required' ? c.command : `${c.command} [${c.relevance}]`))
           .join(', ')
         lines.push(`    rotation:  ARMED${how} — ${checks}`)
+        // Absent from a record written before the field existed, which this view still reads.
+        if (r.checkTimeout) lines.push(`    check:     ${checkTimeoutSummary(r.checkTimeout, true)}`)
       } else if (r.configured) {
         // Not the same sentence as the line below it, and the difference is the whole point:
         // this seat was named and given no checks, which is a policy saying it cannot be

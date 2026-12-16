@@ -614,6 +614,8 @@ test('both front-ends describe the same plan, line for line, from one invocation
     '900',
     '--silence-timeout',
     '300',
+    '--check-timeout',
+    '1200',
     '--dry-run',
   ]
 
@@ -683,6 +685,7 @@ test('both front-ends describe the same plan, line for line, from one invocation
     '  ceilings:    --rounds 6 · --max-turns 40 · --max-minutes none · --max-queue-depth none · --max-concurrent-seats none',
     '  turn:        --turn-timeout 900s — advisor unsupported · implementer unsupported · implementer-2 unsupported · reviewer unsupported',
     '  silence:     --silence-timeout 300s — advisor unsupported · implementer unsupported · implementer-2 unsupported · reviewer unsupported',
+    '  check:       --check-timeout 1200s — 1200s per check',
     '  checks:      npm test [required], npm run lint [informational]',
     '  goal:        a goal both front-ends resolve identically',
   ])

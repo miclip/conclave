@@ -403,7 +403,7 @@ test('a relay dry run states each bound exactly once, and it is the plan that st
 
     // Counted over EVERY sink in write order, not over stdout. A fix that moved one copy to
     // stderr would leave stdout clean and the operator still reading it twice.
-    for (const label of ['ceilings:', 'turn:', 'silence:'] as const) {
+    for (const label of ['ceilings:', 'turn:', 'silence:', 'check:'] as const) {
       const hits = said.filter((l) => l.trimStart().startsWith(label))
       assert.equal(
         hits.length,
@@ -416,7 +416,7 @@ test('a relay dry run states each bound exactly once, and it is the plan that st
     // satisfy the count above and lose the console its only report of any of this -- `session`
     // has no `--json` and no preamble, so the plan is all it has.
     const plan = planFrom(said)
-    for (const label of ['ceilings:', 'turn:', 'silence:'] as const) {
+    for (const label of ['ceilings:', 'turn:', 'silence:', 'check:'] as const) {
       assert.ok(
         plan.some((l) => l.trimStart().startsWith(label)),
         `${label} must survive inside the plan; the plan was:\n${plan.join('\n')}`,
@@ -510,4 +510,16 @@ test('suppressing relay’s preamble left the plan itself identical on both fron
       ],
     )
   }
+})
+
+test('the JSON plan reports the check limit, and whether anybody asked for it', async (t) => {
+  // `null` beside the effective number rather than the number alone: 600 typed and 600 defaulted
+  // bound the run identically and answer "did my flag take effect" differently.
+  const dir = repo(t)
+  const argv = ['relay', 'a goal with checks', ...SEATS, '--checks', 'exit 0']
+  assert.deepEqual((await planJson(dir, argv)).checkTimeout, { configuredMs: null, effectiveMs: 600_000 })
+  assert.deepEqual((await planJson(dir, [...argv, '--check-timeout', '1200.5'])).checkTimeout, {
+    configuredMs: 1_200_500,
+    effectiveMs: 1_200_500,
+  })
 })

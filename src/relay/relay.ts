@@ -44,9 +44,14 @@ import {
 } from '../workspace/worktrees.ts'
 import { CheckLane } from './checkLane.ts'
 import {
+  checkPassed,
+  describeCheck,
+  describeCheckWithOutput,
   failedRequired,
   integrateSeat,
   integrationHead,
+  lastOutputLine,
+  reachedVerdict,
   uncertainSnapshotNote,
   type IntegrationCheckResult,
 } from './integrate.ts'
@@ -691,7 +696,7 @@ export interface RelayOptions {
    * this seam the whole of #101 -- the measurement, its timestamp, and the re-measurement that
    * makes the timestamp move -- is unreachable from any test that does not spawn a real CLI.
    * The console already carries the identical seam for its `/continue` guard
-   * (`src/repl/session.ts:378`), and the two are deliberately the same shape.
+   * (`src/repl/session.ts:381`), and the two are deliberately the same shape.
    */
   liveness?: ((pid: number) => Promise<ChildLiveness>) | undefined
   /**
@@ -712,7 +717,7 @@ export interface RelayOptions {
    * every pause and latch test as a SEQUENCE -- "raised on this reading, refreshed to that one,
    * then gone" -- and a second reader drawing from the same script would shift every entry in
    * it by however many turn boundaries preceded the pause, silently. One seam per consumer is
-   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:378`),
+   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:381`),
    * and a test that scripts the pause's readings should not have to know how many turns ended
    * before it.
    */
@@ -3399,9 +3404,13 @@ export class Relay {
     const red = this.#integrationRed
     if (!red) return undefined
     const tasks = red.contributors.map((c) => `${c.taskId} (${c.seatId})`).join(' + ')
-    const failing = red.failures
-      .map((f) => `\`${f.command}\` exited ${f.exitCode ?? 'without a status'}`)
-      .join(', ')
+    const failing = red.failures.map((f) => `${describeCheck(f)} (${lastOutputLine(f)})`).join(', ')
+    if (!red.failures.some(reachedVerdict)) {
+      return (
+        `the integration checkout did not pass its configured checks — ${failing} — after merging ${tasks}; ` +
+        `no failing check reached a verdict, so this is not evidence of a defect in the merged work`
+      )
+    }
     return (
       `the integration checkout fails its configured checks — ${failing} — after merging ${tasks}; ` +
       `each seat's own work was green in its own tree and no merge conflicted`
@@ -3982,10 +3991,14 @@ export class Relay {
     const commands = checks.map((c) => `\`${checkCommand(c)}\``).join(', ')
     if (this.#worktrees) {
       const measured = this.#merges.length
+      const red = this.#integrationRed
       return measured === 0
         ? `integration: ${commands} armed, but nothing merged, so the tree was never measured`
         : `integration: ${commands} measured after each of ${measured} merge${measured === 1 ? '' : 's'}` +
-          `${this.#integrationRed ? ' — the tree is RED' : ''}`
+          (red === undefined
+            ? ''
+            : ` — the ${red.failures.some(reachedVerdict) ? 'tree' : 'gate'} is RED: ` +
+              red.failures.map(describeCheck).join(', '))
     }
     return (
       `integration: NOT MEASURED — ${commands} armed rotation only. One implementer works in ` +
@@ -5618,7 +5631,7 @@ export class Relay {
       else if (!shouldWait && offered !== -1) pause.options.splice(offered, 1)
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2774`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2787`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -7099,11 +7112,9 @@ export class Relay {
 
     // Reported whatever their relevance, because an operator reading the log is entitled to
     // see a check that did not pass even when it was declared not to decide anything.
-    for (const c of checks.filter((c) => c.exitCode !== 0)) {
-      note(
-        `integration check \`${c.command}\` exited ${c.exitCode ?? 'without a status'} ` +
-          `[${c.relevance}] after ${task.id} merged at ${integrationSha.slice(0, 12)}`,
-      )
+    for (const c of checks.filter((c) => !checkPassed(c))) {
+      const where = ` [${c.relevance}] after ${task.id} merged at ${integrationSha.slice(0, 12)}`
+      note(`integration check ${describeCheckWithOutput(c, where)}`)
     }
 
     const failures = failedRequired(checks)
@@ -7141,9 +7152,26 @@ export class Relay {
    */
   #tellLeadIntegrationRed(red: { contributors: MergeContribution[]; failures: IntegrationCheckResult[] }): void {
     const tasks = red.contributors.map((c) => `${c.taskId} (${c.seatId})`).join(' + ')
-    const failing = red.failures
-      .map((f) => `\`${f.command}\` exited ${f.exitCode ?? 'without a status'}:\n${f.output || '(no output)'}`)
-      .join('\n\n')
+    const failing = red.failures.map((f) => describeCheckWithOutput(f)).join('\n\n')
+    // The notice below asserts a defect in the combination, and only a check that ran to a
+    // verdict supports that. Sent for a timeout, it dispatched a seat to repair a tree that
+    // passed (#448). Still red, still the advisor's to act on; what is asked for is a cause.
+    if (!red.failures.some(reachedVerdict)) {
+      const limit = red.failures.some((f) => f.ending.kind === 'timed_out')
+        ? ` If a check is merely slower than its time limit, no change to the tree is the repair: ` +
+          `the limit is the operator's to raise, with \`--check-timeout <seconds>\` at launch, so say that to them.`
+        : ''
+      this.#tellLead(
+        `The integration checkout did not pass its configured checks after merging ${tasks}, and the ` +
+          `gate stays red until they pass. But no failing check reached a verdict — how each one ended ` +
+          `is below — so this is NOT evidence of a defect in that work, and does not rule one out. ` +
+          `Every merge was clean, no seat is blocked and no seat is at fault. Establish why the check ` +
+          `did not finish before dispatching any repair; running the same command on the tree from ` +
+          `before these merges tells a problem they introduced from one that was already there.${limit}` +
+          `\n\n${failing}`,
+      )
+      return
+    }
     this.#tellLead(
       `The integration checkout now fails its configured checks. Every merge was clean and every ` +
         `seat's own work was green in its own tree; what is red is the COMBINATION of ${tasks}. ` +
@@ -7853,7 +7881,7 @@ export class Relay {
             to: [],
             kind: 'note',
             text:
-              `the integration checkout is red after the final merge (${boundary.contributors
+              `the integration gate is red after the final merge (${boundary.contributors
                 .map((c) => c.taskId)
                 .join(' + ')}) and no seat remains to repair it; the run reports it as its outcome`,
           })

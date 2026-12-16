@@ -55,8 +55,16 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
+import { constants } from 'node:os'
+import { stripVTControlCharacters } from 'node:util'
 import type { Verdict } from '../contract/outcome.ts'
-import { checkCommand, checkRelevance, type CheckRelevance, type CheckSpec } from '../rotation/record.ts'
+import {
+  checkCommand,
+  checkRelevance,
+  DEFAULT_CHECK_TIMEOUT_MS,
+  type CheckRelevance,
+  type CheckSpec,
+} from '../rotation/record.ts'
 import {
   renderTreeState,
   treeState,
@@ -134,6 +142,27 @@ export function uncertainSnapshotNote(verdict: Verdict | undefined): string {
   )
 }
 
+/**
+ * How a check ended, which is not always an exit status.
+ *
+ * A union rather than `exitCode: number | null`, because `null` was four different facts and
+ * each sends the reader somewhere else (#448): a suite that outlived its limit was reported as
+ * having "exited without a status", read as a defect in the merged tree, and a repair was
+ * dispatched for a defect that did not exist.
+ *
+ * It also closes the opposite hole. A command that handles SIGTERM and exits 0 comes back from
+ * `spawnSync` with status 0 AND `ETIMEDOUT`, so a gate reading the status alone passed a check
+ * that never finished.
+ */
+export type CheckEnding =
+  | { kind: 'exited'; code: number }
+  | { kind: 'timed_out'; limitMs: number }
+  | { kind: 'signalled'; signal: string }
+  /** Stopped by us for printing more than the capture buffer holds. */
+  | { kind: 'output_overflow'; limitBytes: number }
+  /** The SHELL could not be started. A missing command is an exit of 127; see `shellStatus`. */
+  | { kind: 'not_launched'; message: string }
+
 /** One configured integration check, as it actually ran against the integration checkout. */
 export interface IntegrationCheckResult {
   command: string
@@ -143,8 +172,9 @@ export interface IntegrationCheckResult {
    * the orchestrator, never by a participant -- see `CheckRelevance`.
    */
   relevance: CheckRelevance
-  /** `null` when the command could not be launched, or was killed by the timeout. */
-  exitCode: number | null
+  ending: CheckEnding
+  /** Wall time the check took, whatever ended it. */
+  durationMs: number
   /** Combined stdout and stderr, tail-trimmed. What a repair instruction has to carry. */
   output: string
 }
@@ -152,9 +182,93 @@ export interface IntegrationCheckResult {
 /** How much output travels with a failure. Enough to name the failing test, not a log file. */
 const MAX_CHECK_OUTPUT = 4000
 
+/** How much a check may print before `spawnSync` stops it. */
+const MAX_CHECK_BUFFER = 32 * 1024 * 1024
+
+/** Ran to completion and exited 0. Nothing else is a pass, including a timeout that exited 0. */
+export function checkPassed(c: IntegrationCheckResult): boolean {
+  return c.ending.kind === 'exited' && c.ending.code === 0
+}
+
 /** A red check is one that is BOTH a gate and did not pass. Everything else is reported. */
 export function failedRequired(checks: IntegrationCheckResult[]): IntegrationCheckResult[] {
-  return checks.filter((c) => c.relevance === 'required' && c.exitCode !== 0)
+  return checks.filter((c) => c.relevance === 'required' && !checkPassed(c))
+}
+
+/**
+ * What an exit status means when it is the shell's own rather than the check's.
+ *
+ * Checks run through a shell, so a command that does not exist is not a launch error here: the
+ * shell launches, fails to find it and exits 127. Likewise a child killed by signal N inside a
+ * compound command arrives as 128+N. These are conventions a program can also use for itself,
+ * so the number is always printed beside the reading of it.
+ */
+function shellStatus(code: number): string | undefined {
+  if (code === 127) return 'the status a shell gives for a command it could not find'
+  if (code === 126) return 'the status a shell gives for a command it could not execute'
+  const signal = Object.entries(constants.signals).find(([, n]) => n === code - 128)?.[0]
+  return signal && `the status a shell gives for a child killed by ${signal}`
+}
+
+/**
+ * Whether this failure is the check's own verdict on the tree.
+ *
+ * Every other failure is still a red gate, but it is not evidence that the merged work is
+ * defective, and a notice that says so sends a seat after a defect nobody has observed.
+ */
+export function reachedVerdict(c: IntegrationCheckResult): boolean {
+  return c.ending.kind === 'exited' && shellStatus(c.ending.code) === undefined
+}
+
+/**
+ * How one check ended, in the words every surface uses: the routing log, the advisor's notice,
+ * the run's outcome and its closing summary. One function so they cannot come to differ.
+ */
+export function describeCheck(c: IntegrationCheckResult): string {
+  const e = c.ending
+  const command = `\`${c.command}\``
+  switch (e.kind) {
+    case 'exited': {
+      const meaning = shellStatus(e.code)
+      return `${command} exited ${e.code}${meaning ? ` (${meaning})` : ''} after ${c.durationMs} ms`
+    }
+    case 'timed_out':
+      return `${command} timed out: killed at its ${e.limitMs} ms time limit after ${c.durationMs} ms, before it finished`
+    case 'signalled':
+      return `${command} was killed by ${e.signal} after ${c.durationMs} ms, not by its time limit`
+    case 'output_overflow':
+      return `${command} was stopped after ${c.durationMs} ms for printing more than ${e.limitBytes} bytes`
+    case 'not_launched':
+      return `${command} could not be launched after ${c.durationMs} ms: ${e.message}`
+  }
+}
+
+/** `describeCheck` with the captured output beneath it, for surfaces that can carry a block. */
+export function describeCheckWithOutput(c: IntegrationCheckResult, suffix = ''): string {
+  return `${describeCheck(c)}${suffix}:\n${c.output || '(no output)'}`
+}
+
+/** The last thing a check printed, on one line, for an outcome that is itself one line. */
+export function lastOutputLine(c: IntegrationCheckResult): string {
+  const last = stripVTControlCharacters(c.output).trimEnd().split(/[\r\n]+/).at(-1)?.trim() ?? ''
+  if (last === '') return 'no output'
+  return `last output: ${last.length > 200 ? `${last.slice(0, 200)}…` : last}`
+}
+
+/** `error` is read before `status` and `signal`: both are also set on a timeout we caused. */
+function endingOf(
+  r: { status: number | null; signal: string | null; error?: Error | undefined },
+  limitMs: number,
+): CheckEnding {
+  if (r.error) {
+    const code = (r.error as NodeJS.ErrnoException).code
+    if (code === 'ETIMEDOUT') return { kind: 'timed_out', limitMs }
+    if (code === 'ENOBUFS') return { kind: 'output_overflow', limitBytes: MAX_CHECK_BUFFER }
+    return { kind: 'not_launched', message: r.error.message }
+  }
+  if (r.signal) return { kind: 'signalled', signal: r.signal }
+  if (r.status === null) return { kind: 'not_launched', message: 'no status, signal or error was reported' }
+  return { kind: 'exited', code: r.status }
 }
 
 /**
@@ -169,25 +283,25 @@ export function failedRequired(checks: IntegrationCheckResult[]): IntegrationChe
 export function runIntegrationChecks(
   root: string,
   checks: CheckSpec[],
-  timeoutMs = 600_000,
+  timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
 ): IntegrationCheckResult[] {
   return checks.map((spec) => {
     const command = checkCommand(spec)
+    const started = performance.now()
     const r = spawnSync(command, {
       cwd: root,
       shell: true,
       encoding: 'utf8',
       timeout: timeoutMs,
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: MAX_CHECK_BUFFER,
     })
+    const durationMs = Math.round(performance.now() - started)
     const output = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()
     return {
       command,
       relevance: checkRelevance(spec),
-      // A signalled or un-launchable command has no exit code, and recording 0 for it would
-      // report a check that never ran as a check that passed -- which is the failure this
-      // whole station exists to stop happening silently.
-      exitCode: r.status,
+      ending: endingOf(r, timeoutMs),
+      durationMs,
       output: output.length > MAX_CHECK_OUTPUT ? `…${output.slice(-MAX_CHECK_OUTPUT)}` : output,
     }
   })

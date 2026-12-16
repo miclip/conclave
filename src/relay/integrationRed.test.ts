@@ -22,7 +22,7 @@
 
 import { strict as assert } from 'node:assert'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
@@ -31,6 +31,9 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { Relay } from './relay.ts'
+import { runReport } from './report.ts'
+import { RunLogWriter, readRunLog } from './resume.ts'
+import { readSession, recordSession } from '../workspace/sessionRecord.ts'
 
 /** The check the merged tree is measured against, and it lives IN the tree. */
 const CHECKS = ['sh check.sh']
@@ -394,3 +397,134 @@ test('a green integration tree changes nothing about the run', async (t) => {
     }
   }
 })
+
+/**
+ * The cause of a red gate, read back from everything that outlives the run (#448).
+ *
+ * A check killed at its time limit was recorded as "exited without a status" in the outcome,
+ * the session record and the run log alike, and the advisor was told the COMBINATION was
+ * broken. Read from disk rather than from the relay: the files are what is left when somebody
+ * asks afterwards why a run ended `integration_failed`.
+ */
+const RED_GATES = [
+  {
+    name: 'nonzero exit',
+    check: 'echo evidence-line; exit 3',
+    limitMs: 30_000,
+    says: /`echo evidence-line; exit 3` exited 3 after \d+ ms/,
+    verdict: true,
+  },
+  {
+    name: 'timeout',
+    check: 'echo evidence-line; exec sleep 60',
+    limitMs: 1_500,
+    says: /timed out: killed at its 1500 ms time limit after \d+ ms, before it finished/,
+    verdict: false,
+  },
+  {
+    name: 'signal',
+    check: 'echo evidence-line; kill -TERM $$',
+    limitMs: 30_000,
+    says: /was killed by SIGTERM after \d+ ms, not by its time limit/,
+    verdict: false,
+  },
+  {
+    name: 'nonexistent command',
+    check: 'echo evidence-line; conclave-no-such-command 2>/dev/null',
+    limitMs: 30_000,
+    says: /exited 127 \(the status a shell gives for a command it could not find\) after \d+ ms/,
+    verdict: false,
+  },
+  {
+    // The shell itself refused by the kernel, through nothing but configuration: a command longer
+    // than any supported system lets one argument be. A missing checkout would do it too, but the
+    // merge that precedes every check needs that directory to exist.
+    name: 'launch error',
+    check: `: ${'x'.repeat(2 * 1024 * 1024)}`,
+    limitMs: 30_000,
+    says: /could not be launched after \d+ ms: spawnSync \S+ E2BIG/,
+    verdict: false,
+    silent: true,
+  },
+]
+
+for (const c of RED_GATES) {
+  test(`a gate red from a ${c.name} says so in the outcome, the session record, the run log and the report`, async (t) => {
+    const repo = tempRepo(t)
+    const advisor = new FakeRotationSession('advisor', 'codex', ['Do a thing.', 'DONE', 'DONE', 'DONE'])
+    const seats = [1, 2].map((n) => new FakeRotationSession(`impl-${n}`, 'claude', ['ack', 'Did it.', 'NONE', 'NONE']))
+    const log = new RunLogWriter(join(repo, '.conclave', 'runs', 'run.ndjson'))
+    const relay = await Relay.start({
+      registry: registryOf(advisor, seats),
+      cwd: repo,
+      lead: { id: 'advisor', agent: 'codex', role: 'advisor' },
+      implementer: { id: 'implementer', agent: 'claude', role: 'implementer' },
+      implementers: [
+        { id: 'implementer', agent: 'claude', role: 'implementer' },
+        { id: 'implementer-2', agent: 'claude', role: 'implementer' },
+      ],
+      maxAdvisorTurns: 4,
+      rotation: { checks: [c.check], checkTimeoutMs: c.limitMs },
+      onLog: (m) => log.write(m),
+    })
+    const startedAt = Date.now()
+    const recording = recordSession(relay, {
+      repoRoot: repo,
+      id: 'red',
+      goal: 'g',
+      front: 'relay',
+      startedAt,
+      build: 'test-build',
+    })
+    seats.forEach((s, i) => {
+      const tree = relay.worktrees!.seats[i]!.worktreePath
+      s.onSend = () => writeFileSync(join(tree, `from-${i}.txt`), 'work\n')
+    })
+    try {
+      const outcome = await relay.run('g')
+      recording.set('ended', { outcome })
+      const report = await runReport(relay, { goal: 'g', outcome, startedAt, build: 'test-build' })
+      await recording.close()
+
+      const status = readSession(repo, 'red')!.status
+      const runEnd = readFileSync(status.eventsPath, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string; reason?: string; detail?: string })
+        .find((e) => e.type === 'run_end')
+      for (const [where, o] of Object.entries({ outcome, status: status.outcome, runEnd, report: report.outcome })) {
+        assert.equal(o?.reason, 'integration_failed', `${where}: a required check that did not pass stays red`)
+        assert.match(o?.detail ?? '', c.says, where)
+        assert.match(o?.detail ?? '', c.silent ? /\(no output\)/ : /last output: evidence-line/, where)
+        assert.doesNotMatch(o?.detail ?? '', /\n/, `${where}: an outcome is one line`)
+        // Blaming the work is a claim only a verdict supports.
+        assert.equal(/fails its configured checks/.test(o?.detail ?? ''), c.verdict, where)
+        assert.equal(/not evidence of a defect/.test(o?.detail ?? ''), !c.verdict, where)
+      }
+
+      const logged = readRunLog(log.path).filter((m) => m.kind === 'note' && m.text.startsWith('integration check '))
+      assert.equal(logged.length, 1, 'one merge, one check, one note')
+      assert.match(logged[0]!.text, c.says)
+      const [, where, output] = /(\[required\] after t-1 merged at [0-9a-f]{12}):\n(.*)$/.exec(logged[0]!.text) ?? []
+      assert.ok(where, 'the note must say which merge the check followed')
+      assert.equal(output, c.silent ? '(no output)' : 'evidence-line')
+
+      const notices = orchestratorNotices(advisor)
+      assert.match(notices, c.says)
+      assert.match(notices, c.silent ? /:\n\(no output\)/ : /:\nevidence-line/, 'the advisor needs the output as well as the cause')
+      assert.equal(/what is red is the COMBINATION/.test(notices), c.verdict)
+      assert.equal(/NOT evidence of a defect/.test(notices), !c.verdict)
+      // The flag by name, because "raise the limit" is not something anyone can type. Only for a
+      // timeout: offered for a crash or a missing command it would be advice that cannot help.
+      assert.equal(
+        /limit is the operator's to raise, with `--check-timeout <seconds>` at launch/.test(notices),
+        c.name === 'timeout',
+      )
+
+      assert.match(relay.integrationSummary() ?? '', c.says)
+      assert.match(relay.integrationSummary() ?? '', c.verdict ? /the tree is RED/ : /the gate is RED/)
+    } finally {
+      await relay.stop()
+    }
+  })
+}

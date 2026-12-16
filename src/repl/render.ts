@@ -11,6 +11,7 @@
  * a log because that check was missing.
  */
 
+import { checkTimeoutSummary, type RunCheckTimeout } from '../relay/checkTimeout.ts'
 import { ceilingSummary, type RunCeilings } from '../relay/guardrails.ts'
 import { absoluteSummary, silenceSummary, type RunDeadlines } from '../relay/deadlines.ts'
 import type { CheckSpec } from '../rotation/record.ts'
@@ -240,6 +241,8 @@ export function banner(opts: {
    * per seat, with `unsupported` printed rather than omitted.
    */
   deadlines: RunDeadlines
+  /** How long each check may run. Resolved and passed in, as the two above are. */
+  checkTimeout: RunCheckTimeout
 }): string {
   const legend = `${magenta('●')} ${cyan('●')} ${green('●')}`
   // Relevance is shown, because a banner listing three checks when only one can block the
@@ -263,6 +266,7 @@ export function banner(opts: {
     // would stop reading as one.
     `        ${dim('turn:')}     ${absoluteSummary(opts.deadlines)}`,
     `        ${dim('silence:')}  ${silenceSummary(opts.deadlines)}`,
+    `        ${dim('check:')}    ${checkTimeoutSummary(opts.checkTimeout, opts.checks.length > 0)}`,
     `        ${dim('rotation:')} ${rotation}`,
     '',
   ].join('\n')

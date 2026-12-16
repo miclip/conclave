@@ -20,9 +20,13 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { createSeatWorktrees, readManifest, type SeatWorktree, type WorktreeManifest } from '../workspace/worktrees.ts'
 import {
   commitSeatWork,
+  describeCheck,
+  describeCheckWithOutput,
   failedRequired,
   integrateSeat,
+  lastOutputLine,
   mergeIntoIntegration,
+  reachedVerdict,
   runIntegrationChecks,
 } from './integrate.ts'
 
@@ -272,7 +276,7 @@ test('two individually green trees merge cleanly into a tree that fails its chec
     const red = failedRequired(second.status === 'merged' ? second.checks : [])
     assert.equal(red.length, 1, 'the integrated tree must be measured, and it must be red')
     assert.equal(red[0]!.command, 'sh check.sh')
-    assert.notEqual(red[0]!.exitCode, 0)
+    assert.deepEqual(red[0]!.ending, { kind: 'exited', code: 1 })
     // Both seats are `merged` and neither is blocked. The failure belongs to the pair, and a
     // boundary that marked one of them would be blaming a seat for work it could not see.
     assert.equal(seats.a!.mergeState, 'merged')
@@ -293,16 +297,122 @@ test('an unconfigured boundary reports no checks, and an unchecked tree is not a
   })
 })
 
-test('a check that cannot be launched is not a check that passed', (t) => {
+test('a nonzero exit is red when required and only reported when informational', (t) => {
   withSeats(t, ['a'], (repo) => {
     const [result] = runIntegrationChecks(repo, ['exit 3'])
-    assert.equal(result!.exitCode, 3)
+    assert.deepEqual(result!.ending, { kind: 'exited', code: 3 })
     assert.equal(failedRequired([result!]).length, 1)
     // Relevance decides what a failure is allowed to decide, here as in a rotation.
     const reported = runIntegrationChecks(repo, [{ command: 'exit 3', relevance: 'informational' }])
-    assert.equal(reported[0]!.exitCode, 3)
+    assert.deepEqual(reported[0]!.ending, { kind: 'exited', code: 3 })
     assert.deepEqual(failedRequired(reported), [], 'a check declared not to gate must not gate')
   })
+})
+
+/**
+ * Every way a check can fail to pass, each provoked for real (#448).
+ *
+ * All but the first used to arrive as `exitCode: null` or as a bare number, and the null ones
+ * printed one sentence between them. `exec` in the sleeping check makes the sleep the process
+ * the limit kills, so the test leaves nothing running behind it.
+ */
+const ENDINGS = [
+  {
+    name: 'nonzero exit',
+    command: 'echo broke; exit 3',
+    limitMs: 30_000,
+    ending: { kind: 'exited', code: 3 },
+    says: /^`echo broke; exit 3` exited 3 after \d+ ms$/,
+    output: 'broke',
+    verdict: true,
+  },
+  {
+    name: 'timeout',
+    command: 'echo still passing; exec sleep 60',
+    limitMs: 1_500,
+    ending: { kind: 'timed_out', limitMs: 1_500 },
+    says: /timed out: killed at its 1500 ms time limit after \d+ ms, before it finished$/,
+    output: 'still passing',
+    verdict: false,
+  },
+  {
+    name: 'timeout whose command handles the signal and exits 0',
+    command: "trap 'exit 0' TERM; echo tidy; while :; do sleep 0.05; done",
+    limitMs: 1_500,
+    ending: { kind: 'timed_out', limitMs: 1_500 },
+    says: /timed out: killed at its 1500 ms time limit/,
+    output: 'tidy',
+    verdict: false,
+  },
+  {
+    name: 'signal',
+    command: 'echo dying; kill -KILL $$',
+    limitMs: 30_000,
+    ending: { kind: 'signalled', signal: 'SIGKILL' },
+    says: /was killed by SIGKILL after \d+ ms, not by its time limit$/,
+    output: 'dying',
+    verdict: false,
+  },
+  {
+    name: 'signal reported by the shell as a status',
+    command: 'echo dying; exit 137',
+    limitMs: 30_000,
+    ending: { kind: 'exited', code: 137 },
+    says: /exited 137 \(the status a shell gives for a child killed by SIGKILL\) after/,
+    output: 'dying',
+    verdict: false,
+  },
+  {
+    name: 'nonexistent command',
+    command: 'conclave-no-such-command',
+    limitMs: 30_000,
+    ending: { kind: 'exited', code: 127 },
+    says: /exited 127 \(the status a shell gives for a command it could not find\) after/,
+    output: 'conclave-no-such-command',
+    verdict: false,
+  },
+  {
+    name: 'output overflow',
+    command: 'exec yes',
+    limitMs: 30_000,
+    ending: { kind: 'output_overflow', limitBytes: 32 * 1024 * 1024 },
+    says: /was stopped after \d+ ms for printing more than 33554432 bytes$/,
+    output: 'y',
+    verdict: false,
+  },
+] as const
+
+for (const c of ENDINGS) {
+  test(`a check ending in a ${c.name} keeps its cause, its time and its output, and is red`, (t) => {
+    const [result] = runIntegrationChecks(tempRepo(t), [c.command], c.limitMs)
+    assert.deepEqual(result!.ending, c.ending)
+    assert.match(describeCheck(result!), c.says)
+    assert.ok(result!.output.includes(c.output), `the output must survive: ${result!.output.slice(0, 200)}`)
+    assert.ok(describeCheckWithOutput(result!).endsWith(`:\n${result!.output}`))
+    assert.ok(Number.isInteger(result!.durationMs) && result!.durationMs >= 0)
+    if (c.ending.kind === 'timed_out') {
+      assert.ok(result!.durationMs >= c.limitMs - 5, `${result!.durationMs} ms is shorter than the limit it hit`)
+    }
+    assert.equal(failedRequired([result!]).length, 1, 'a required check that did not pass is red, however it ended')
+    assert.equal(reachedVerdict(result!), c.verdict)
+  })
+}
+
+test('a shell that cannot be started is a launch error carrying the system’s reason', (t) => {
+  // Not the nonexistent-command case: that one launches a shell, which then exits 127.
+  const [result] = runIntegrationChecks(join(tempRepo(t), 'gone'), ['exit 0'])
+  assert.equal(result!.ending.kind, 'not_launched')
+  assert.match(describeCheck(result!), /could not be launched after \d+ ms: .*ENOENT/)
+  assert.equal(failedRequired([result!]).length, 1)
+  assert.equal(reachedVerdict(result!), false)
+})
+
+test('the one-line output excerpt is the last line, without terminal control and bounded', () => {
+  const of = (output: string) =>
+    lastOutputLine({ command: 'x', relevance: 'required', ending: { kind: 'exited', code: 1 }, durationMs: 1, output })
+  assert.equal(of('first\n\u001b[31mlast\u001b[0m\n'), 'last output: last')
+  assert.equal(of(''), 'no output')
+  assert.equal(of('z'.repeat(500)), `last output: ${'z'.repeat(200)}…`)
 })
 
 test('mergeIntoIntegration on its own reports the merge without touching the manifest', (t) => {

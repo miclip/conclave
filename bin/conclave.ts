@@ -40,6 +40,7 @@ import {
   flagReader,
   missingValueMessage,
   parseArgv,
+  parseCheckTimeout,
   unknownFlagMessage,
 } from '../src/config/cliFlags.ts'
 import type { FlagSurface } from '../src/config/cliFlags.ts'
@@ -47,6 +48,7 @@ import type { CheckSpec } from '../src/rotation/record.ts'
 import type { ProjectConfig } from '../src/config/project.ts'
 import { runReport } from '../src/relay/report.ts'
 import { reportedTargeting } from '../src/relay/targeting.ts'
+import { checkTimeoutSummary, resolveCheckTimeout } from '../src/relay/checkTimeout.ts'
 import { dryRunPlan, dryRunPlanLines, type DryRunPlanInput } from '../src/relay/dryRunPlan.ts'
 import { RunLogWriter, readRunLog, runLogExists } from '../src/relay/resume.ts'
 import {
@@ -301,7 +303,8 @@ Commands:
                  [--reviewer claude] [--reviewer-args "..."]
                  [--rounds N] [--settle SECONDS]
                  [--checks "npm test"] [--checks-informational "..."]
-                 [--checks-unrelated "..."] [--advisor-args "..."] [--implementer-args "..."]
+                 [--checks-unrelated "..."] [--check-timeout SECONDS]
+                 [--advisor-args "..."] [--implementer-args "..."]
                  [--salvage SECONDS] [--json] [--resume <log>] [--record <path>] [--dry-run]
                  [--force]
                  [--max-turns N] [--max-minutes N] [--max-queue-depth N]
@@ -344,6 +347,9 @@ Commands:
                                    no seat left to repair it, so the run ends
                                    integration_failed and exits non-zero. One seat has no
                                    merge, so nothing about it changes.
+                                   --check-timeout is how long EACH check command may run,
+                                   in seconds, before it is killed and does not pass; 600
+                                   unless set. Raise it when the suite is slower than that.
                                    --reviewer names an opt-in seat that reads a diff and
                                    tree the orchestrator builds from a completed seat's own
                                    worktree -- never that seat's report -- and accepts or
@@ -506,7 +512,8 @@ Commands:
                    [--reviewer claude] [--reviewer-args "..."]
                    [--rounds N]
                    [--checks "npm test"] [--checks-informational "..."]
-                   [--checks-unrelated "..."] [--advisor-args "..."] [--implementer-args "..."]
+                   [--checks-unrelated "..."] [--check-timeout SECONDS]
+                   [--advisor-args "..."] [--implementer-args "..."]
                    [--bypass [agent]] [--operator agent] [--settle SECONDS]
                    [--salvage SECONDS] [--record <path>] [--resume <log>] [--force]
                    [--turn-timeout SECONDS] [--silence-timeout SECONDS]
@@ -560,6 +567,8 @@ Commands:
                                    With more than one seat they also run against the MERGED
                                    tree after every merge, as in relay: a clean merge is not
                                    a correct merge.
+                                   --check-timeout SECONDS bounds each check command, as in
+                                   relay; 600 unless set.
                                    --operator agent as in relay. Prefer THIS command for an
                                    agent driver: a pause here is held open as a decision
                                    point, where relay ends the run at every one of them.
@@ -683,6 +692,7 @@ function unreadableMarker(err: unknown): 1 {
 const RELAY_VALUED_FLAGS: readonly string[] = [
   'advisor',
   'advisor-args',
+  'check-timeout',
   'checks',
   'checks-informational',
   'checks-unrelated',
@@ -2106,6 +2116,15 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       console.error(`conclave: ${seatPlan.reason}`)
       return 1
     }
+    // Refused on both front-ends at the same point: after the seat plan, and before the goal file
+    // is read or anything is written.
+    const checkTimeout = flagArgv.includes('--check-timeout')
+      ? parseCheckTimeout(flag('check-timeout', ''))
+      : undefined
+    if (checkTimeout && 'error' in checkTimeout) {
+      console.error(`conclave: ${checkTimeout.error}`)
+      return 1
+    }
     // The goal, from whichever form it was given in, and the first thing here that reads a
     // file. Everything above answers the argv out of the argv; see `resolveGoal`.
     const resolvedGoal = resolveGoal(positionalGoal, goalFile, 'relay')
@@ -2483,9 +2502,11 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
     // Suppressed on a dry run with the ceilings line above, and for the reason given there.
     // The RESOLUTION is not suppressed -- `runDeadlines` is built either way, because the plan
     // is handed this object rather than resolving its own.
+    const runCheckTimeout = resolveCheckTimeout(checkTimeout?.ms)
     if (!isDryRun) {
       say(`  turn:     ${absoluteSummary(runDeadlines)}`)
       say(`  silence:  ${silenceSummary(runDeadlines)}`)
+      say(`  check:    ${checkTimeoutSummary(runCheckTimeout, checks.length > 0)}`)
     }
 
     say(
@@ -2522,6 +2543,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
         // making that claim about numbers nothing else in this block had seen.
         ceilings: runCeilings,
         deadlines: runDeadlines,
+        checkTimeout: runCheckTimeout,
       }
       if (asJson) {
         console.log(JSON.stringify(dryRunPlan(plan), null, 2))
@@ -2624,7 +2646,12 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       // Without these, degradation has nothing to verify a replacement against, so the run
       // ESCALATES and ends rather than rotating. An unattended form that cannot rotate
       // cannot exercise the mechanism it exists to run unattended.
-      ...(checks.length > 0 ? { rotation: { checks } } : {}),
+      //
+      // The time limit travels with the checks because it bounds nothing else, and is absent
+      // unless typed: the default belongs to the runners, not to this command.
+      ...(checks.length > 0
+        ? { rotation: { checks, ...(checkTimeout ? { checkTimeoutMs: checkTimeout.ms } : {}) } }
+        : {}),
       // A fixed window cannot serve both a chat-sized turn and one running a full test
       // suite plus a review. It existed on RelayOptions and was reachable from nowhere.
       ...(flag('settle', '') ? { transcriptSettleMs: Number(flag('settle', '')) * 1000 } : {}),
@@ -2895,6 +2922,15 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       console.error(`conclave: ${seatPlan.reason}`)
       return 1
     }
+    // Refused on both front-ends at the same point: after the seat plan, and before the goal file
+    // is read or anything is written.
+    const checkTimeout = flagArgv.includes('--check-timeout')
+      ? parseCheckTimeout(flag('check-timeout', ''))
+      : undefined
+    if (checkTimeout && 'error' in checkTimeout) {
+      console.error(`conclave: ${checkTimeout.error}`)
+      return 1
+    }
     // The goal, in whichever form it came, through the one resolver both front-ends use --
     // above `applyBypassFlag`, which is this block's point of no return, so a `--goal-file`
     // that does not exist does not leave a permission mode written into the project on its
@@ -2967,6 +3003,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       ...(seatPlan.kind === 'listed' ? { implementers: seatPlan.seats } : {}),
       rounds: Number(rounds),
       checks,
+      ...(checkTimeout ? { checkTimeoutMs: checkTimeout.ms } : {}),
       ...(leadArgs.length > 0 ? { leadArgs } : {}),
       ...(implementerArgs.length > 0 ? { implementerArgs } : {}),
       ...(reviewer ? { reviewer } : {}),
