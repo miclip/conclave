@@ -620,10 +620,10 @@ test('#436 a ScheduleWakeup the seat schedules for itself arrives as an unsolici
   const session = await ClaudePtyHookAdapter.start({ cwd: CWD, role: 'implementer' })
   t.after(() => session.close('graceful'))
 
-  // Reading stops at the second turn_end. The wakeup turn's ANSWER is not looked for on the
-  // stream: a turn's closing message reaches `events()` only once the next turn restarts the
-  // transcript tail (#447), and a wakeup turn is usually the last one. It is read from
-  // `snapshot()` below instead, which polls the transcript itself.
+  // Reading stops at the second turn_end, and the wakeup turn's ANSWER has to be on the stream by
+  // then: a closing message precedes the `turn_end` of the turn it closes (#447). Nothing after
+  // that event is collected, and `snapshot()` is deliberately not consulted, so a report that
+  // arrives a turn late fails here rather than being found by another road.
   const events: AgentEvent[] = []
   const done = (): boolean => events.filter((e) => e.type === 'turn_end').length >= 2
   const reading = (async () => {
@@ -655,20 +655,25 @@ test('#436 a ScheduleWakeup the seat schedules for itself arrives as an unsolici
   const woke = starts[1]!
   assert.equal(woke.unsolicited, true, `the wakeup turn was not classified unsolicited:\n${sequence.join('\n')}`)
 
-  // The second turn ran the scheduled work: the token is computed, so only a turn that did the
-  // arithmetic can produce it. Matched by the hook's key, which the snapshot carries once a hook
-  // has supplied it, so this is the wakeup's turn and not some other.
-  const snap = await session.snapshot()
-  const wokeRecord = snap.turns.find((r) => r.key === woke.turnKey)
-  t.diagnostic(`snapshot: ${JSON.stringify(snap.turns.map((r) => ({ key: r.key, state: r.state, report: r.report })))}`)
+  // Matched by key to the wakeup's own start, so this is its ending and not some other turn's.
+  const endIndex = events.findIndex((e) => e.type === 'turn_end' && e.turnKey === woke.turnKey)
+  assert.ok(endIndex >= 0, `the wakeup turn never ended on the stream:\n${sequence.join('\n')}`)
+  const end = events[endIndex] as TurnEndEvent
+  assert.equal(end.verdict.outcome, 'completed')
+  assert.equal(end.verdict.confidence, 'proven', 'the wakeup turn is closed by its own Stop')
+
+  // The turn ran the scheduled work: the token is computed, so only a turn that did the arithmetic
+  // can produce it. Placed between the two lifecycle events that carry the wakeup's key, because a
+  // `message` cannot be matched by that key itself: it comes from the transcript, which holds no
+  // `prompt_id`, and carries the transcript's positional key instead.
+  const said = events
+    .slice(events.indexOf(woke) + 1, endIndex)
+    .flatMap((e) => (e.type === 'message' && e.role === 'assistant' ? [e.text] : []))
+  t.diagnostic(`messages within the wakeup turn: ${JSON.stringify(said)}`)
   assert.ok(
-    wokeRecord?.assistantText?.includes(`WAKE-${17 * 3}`),
-    `the wakeup turn never answered with the computed token: ${JSON.stringify(wokeRecord)}`,
+    said.some((text) => text.includes(`WAKE-${17 * 3}`)),
+    `the computed token was not on the stream before the wakeup turn's turn_end:\n${sequence.join('\n')}`,
   )
-  const end = events.filter((e) => e.type === 'turn_end')[1] as TurnEndEvent | undefined
-  assert.equal(end?.turnKey, woke.turnKey)
-  assert.equal(end?.verdict.outcome, 'completed')
-  assert.equal(end?.verdict.confidence, 'proven', 'the wakeup turn is closed by its own Stop')
 
   void reading
 })

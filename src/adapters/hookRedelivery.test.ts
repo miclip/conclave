@@ -33,6 +33,7 @@ import test from 'node:test'
 import type { AgentEvent, TurnStartEvent } from '../contract/session.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
+import { CLOSING_DRAIN_MS } from './closingDrain.ts'
 import { installFakeClis } from './fakeCli.ts'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 
@@ -121,7 +122,9 @@ for (const [agent, start] of [
 
     try {
       const key = await session.send('Carry on with the failing test.', { kind: 'peer_relay' })
-      await settle(seen)
+      // This stand-in writes no transcript, so its ending is held for the whole bound (#447), and
+      // the quiet before it is not the stream having settled.
+      await settle(seen, CLOSING_DRAIN_MS + 400)
       const opened = starts(seen)
       assert.deepEqual(
         opened.map((e) => [String(e.turnKey), e.unsolicited ?? false]),

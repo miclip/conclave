@@ -27,13 +27,14 @@ import { sendHookTimeoutDiagnostic } from './sendHookTimeout.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnKey, TurnRecord } from '../contract/session.ts'
+import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
 import { TurnVerdictTracker, type VerdictUpdate } from '../outcomes/tracker.ts'
 import type { Verdict } from '../contract/outcome.ts'
 
 import { DEFAULT_WATCHDOG_MS, TAIL_INTERVAL_MS, TurnWatchdog } from '../outcomes/watchdog.ts'
+import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // The same function the run record reads, rather than a second parse of the same argv: what the
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
@@ -1299,6 +1300,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
    */
   #tailTimer: NodeJS.Timeout | undefined
   #polling: Promise<void> | undefined
+  /** A `turn_end` waiting for its closing message to be read (#447). */
+  readonly #closingDrain = new ClosingDrain()
 
   async #pollTranscript(): Promise<void> {
     if (!this.#view) return
@@ -1568,6 +1571,9 @@ export class ClaudePtyHookAdapter implements AgentSession {
           if (known.endSeq === undefined) known.tracker.observeHook('UserPromptSubmit', d.payload)
           return
         }
+        // The previous turn's ending goes out first, and its `#stopTailing` with it: announced
+        // any later it would follow this `turn_start` and cancel this turn's tail.
+        this.#closingDrain.flush()
         const tracker = new TurnVerdictTracker({
           agent: this.agent,
           orchestrator: {
@@ -1763,7 +1769,10 @@ export class ClaudePtyHookAdapter implements AgentSession {
         this.#closeTransport(String(turn.key))
         // And it is the child's, which is what a #174 retry needs before it re-types anything.
         turn.childClosure ??= 'the child sent Stop for it'
-        this.#apply(turn, turn.tracker.observeHook('Stop', d.payload), false)
+        const closing = d.payload.last_assistant_message
+        this.#apply(turn, turn.tracker.observeHook('Stop', d.payload), false, {
+          closing: closing ? String(closing) : undefined,
+        })
         return
       }
       case 'SessionEnd': {
@@ -1874,8 +1883,18 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * This is the whole point of the migration. A verdict already reported to consumers is
    * withdrawn by number rather than left standing beside its own contradiction.
    */
-  #apply(turn: TurnState, update: VerdictUpdate | undefined, synthesized: boolean): void {
+  #apply(
+    turn: TurnState,
+    update: VerdictUpdate | undefined,
+    synthesized: boolean,
+    /** Set by `Stop` alone: hold the `turn_end` for the closing message it announced (#447). */
+    drain?: { closing: string | undefined },
+  ): void {
     if (!update) return
+
+    // An ending still being held was decided before this one, and a revision may only withdraw
+    // a `turn_end` that consumers have been given.
+    this.#closingDrain.flush()
 
     // A settled turn releases its watchdog target. `disarm` keeps the target on purpose so
     // `touch` can re-arm a live turn, so something has to let go or every TurnState ever
@@ -1908,11 +1927,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
 
     const seq = this.#next()
     turn.endSeq = seq
-    // One last read before standing down, so the closing message is not left for the next
-    // turn's tail to discover.
-    this.#stopTailing()
-    void this.#pollTranscript()
-    this.#emit({
+    const end: TurnEndEvent = {
       type: 'turn_end',
       verdict: update.verdict,
       synthesized,
@@ -1926,7 +1941,47 @@ export class ClaudePtyHookAdapter implements AgentSession {
       seq,
       at: Date.now(),
       provisional: false,
+    }
+    const announce = (): void => {
+      this.#stopTailing()
+      this.#endedOver = { turn: turn.key, record: this.#view?.lastBuilt()?.turns.at(-1)?.key }
+      this.#emit(end)
+    }
+    if (!drain) {
+      announce()
+      void this.#pollTranscript()
+      return
+    }
+    // Re-read until the message is there, and only then stand the tail down: cancelling the
+    // retries first is what made a single missed read permanent.
+    this.#closingDrain.hold({
+      poll: () => this.#pollTranscript(),
+      landed: () => closingRecordLanded(this.#recordOf(turn), drain.closing),
+      announce,
     })
+  }
+
+  /** The last turn announced as ended, and the transcript's newest record then. See `#recordOf`. */
+  #endedOver: { turn: TurnKey; record: TurnKey | undefined } | undefined
+
+  /**
+   * This turn's own transcript record as last read, or `undefined` if it has not been written.
+   *
+   * Claude Code puts no turn id in its transcript, so it is the newest record, and two things
+   * must hold for that to be this turn's rather than the previous one's, which is already
+   * complete and would end the drain at once. The prompt must match, which rules out history
+   * from a resumed session; and it must not be the record ANOTHER turn's ending was announced
+   * over, which rules out the same prompt sent twice. Another turn's, because a turn the
+   * watchdog already gave up on is announced again when its `Stop` arrives, over the same
+   * record. A prompt the transcript words differently is never matched, and costs that turn the
+   * bound.
+   */
+  #recordOf(turn: TurnState): TurnRecord | undefined {
+    const newest = this.#view?.lastBuilt()?.turns.at(-1)
+    if (newest?.prompt !== turn.prompt) return undefined
+    const ended = this.#endedOver
+    if (ended && ended.turn !== turn.key && ended.record === newest.key) return undefined
+    return newest
   }
 
   /**
@@ -2037,6 +2092,11 @@ export class ClaudePtyHookAdapter implements AgentSession {
       return
     }
 
+    // That read may have committed the closing message a held ending is waiting for, and it banks
+    // its events rather than emitting them. Emit them now: an update applied below announces the
+    // ending, and the message would follow it out (#447).
+    if (this.#closingDrain.holding) await this.#pollTranscript()
+
     // The bound expired while that read was outstanding, so this run is observationally
     // abandoned. The view above is updated and stays updated -- that work is done and discarding
     // it would only make the next poll redo it -- but nothing past this line may be observed by
@@ -2115,6 +2175,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
     this.#watchdog.disarmAll()
 
     await this.#reconcileFromTranscript()
+    // A dead child writes nothing more, so the read above settled it, and the stream ends below.
+    this.#closingDrain.flush()
     for (const turn of this.#liveTurns()) {
       this.#apply(
         turn,
@@ -2675,6 +2737,9 @@ export class ClaudePtyHookAdapter implements AgentSession {
       // armed it could fire during the awaits below and race the verdict each branch is
       // deliberately choosing.
       this.#watchdog.disarmAll()
+
+      // Nobody is waiting on a closing message any more, and the stream is about to end.
+      this.#closingDrain.flush()
 
       // Stop reading before deciding what to read. The tailer is on an interval and would
       // otherwise be free to start the view's next read between here and the reconcile below.
