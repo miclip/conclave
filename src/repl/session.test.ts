@@ -5786,14 +5786,15 @@ test('a well-formed id naming no seat in THIS run is refused, and the refusal na
   assert.match(text, /no restricted messages/)
 })
 
-test('#229 the pause menu separates what resolves it from what merely queues', async (t) => {
+test('#229 #468 the pause menu says which forms resolve it, and typing each does what it says', async (t) => {
   // An operator agent read "or type a message", sitting in the same list as three verbs that
-  // all resolve the pause, as a fourth way to answer. It is not: a bare message is queued for
-  // the next exchange and the run stays paused. They wrote two long answers into a void, lost
-  // 3.5 hours, then found a second session stalled the same way with four queued messages.
-  //
-  // The consequence now appears where the reader is choosing, rather than by implication in a
-  // trailing clause about the combined form.
+  // all resolve the pause, as a fourth way to answer, and wrote two long answers into a void
+  // (#229). Those runs were on another repo's older conclave. Here a reply at a pause had
+  // already resumed the run for four weeks (e6ea619), yet #229 wrote "a message on its own is
+  // QUEUED ... and the run stays paused" into this menu, and its test asserted that sentence
+  // without sending a message. Mutating the sentence killed that test, which proves only that
+  // the test reads the sentence. So this one TYPES both forms and reads the run's state after
+  // each (#468).
   const dir = repo(t)
   const impl = slow('impl', 'claude', ['ack', 'Did it, slowly.'])
   impl.endTurn = { index: 1, verdict: TIMED_OUT }
@@ -5810,16 +5811,71 @@ test('#229 the pause menu separates what resolves it from what merely queues', a
     input,
     output: out.stream,
   })
+  const state = (): string | undefined => {
+    const f = resolveSession(dir)
+    return 'session' in f ? f.session.status.state : undefined
+  }
 
   await untilText('the pause menu to be printed', out.text, /these resolve the pause/)
-  const text = out.text()
+  const menu = out.text()
   // Not `/rotate`: the offered verbs depend on the pause, and rotation is off with no checks.
-  assert.match(text, /\/continue\s+\/abort\s+— these resolve the pause/, 'the verbs, named as resolving')
-  assert.match(text, /a message on its own is QUEUED for the next exchange and the run stays paused/)
-  assert.match(text, /\/continue <message> does both/, 'the combined form is still offered')
-  // The failure mode, pinned: a message must never be listed as though it were a fourth verb.
-  assert.doesNotMatch(text, /\/abort\s+or type a message/, 'not a fourth item in the same list')
+  assert.match(menu, /\/continue\s+\/abort\s+— these resolve the pause/, 'the verbs, named as resolving')
+  // The failure mode #229 pinned: a message must never be listed as though it were a fourth verb.
+  assert.doesNotMatch(menu, /\/abort\s+or type a message/, 'not a fourth item in the same list')
+  assert.match(
+    menu,
+    /a message with no prefix, or \/continue <message>, is delivered and RESUMES the run/,
+    'the bare form and the combined form, named together as resolving',
+  )
+  assert.match(
+    menu,
+    />both <message> or >seat <message> is QUEUED for the next exchange and the run stays paused/,
+    'the addressed forms, named as the ones that leave the pause open',
+  )
+  // This pause is not a checkpoint, so there is nothing to spend and nothing is warned about.
+  assert.doesNotMatch(menu, /spends the checkpoint/, 'no checkpoint warning without a checkpoint')
+  assert.equal(state(), 'paused')
 
+  // `>both` QUEUES. Read after the console has acknowledged it, and after a margin long enough
+  // for a resume to have reached the status document had one been started.
+  input.write('>both a note while I look\n')
+  await untilText('the >both message to be queued', out.text, /queued for everyone at the next exchange/)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(state(), 'paused', '>both must leave the pause open')
+  assert.doesNotMatch(out.text(), /delivered, and resuming/, '>both is not an answer')
+
+  // A bare message RESUMES, as the menu now says.
+  input.write('go on\n')
+  await untilText('the bare message to answer the pause', out.text, /delivered, and resuming — the run was paused/)
+  await waitFor(() => state() !== 'paused', { within: 5000, describe: 'the run to leave the pause' })
+
+  input.write('/abort\n')
+  await running
+})
+
+test('#468 a checkpoint pause warns that resuming spends the checkpoint', async (t) => {
+  // The case #468 was measured at: an operator who leaves a note at their own checkpoint and
+  // releases it. The resolving line is where they are choosing, so the cost is said there.
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: [],
+    checkpoint: 'the parser lands',
+    registry: registryOf({
+      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE'])],
+      claude: [slow('impl', 'claude', ['ack'])],
+    }),
+    input,
+    output: out.stream,
+  })
+  await untilText('the checkpoint pause menu', out.text, /these resolve the pause/)
+  assert.match(out.text(), /resuming spends the checkpoint you armed: the parser lands/)
   input.write('/abort\n')
   await running
 })

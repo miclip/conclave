@@ -225,7 +225,8 @@ function pauseLine(repoRoot: string, pid: number): string | undefined {
   const waited = mins < 1 ? 'less than a minute' : mins === 1 ? '1 minute' : `${mins} minutes`
   return (
     `PAUSED, not working: waiting for an operator answer for ${waited} (${pause.reason}). ` +
-    `Answer it with \`/continue\` -- a message on its own is queued and leaves the run paused.`
+    `Answer it by typing the answer, or \`/continue [message]\` -- either resumes the run; ` +
+    `\`>both <message>\` only queues a note and leaves it paused.`
   )
 }
 

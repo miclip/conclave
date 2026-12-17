@@ -190,7 +190,8 @@ records that you looked and chose to wait.
 
 `/checkpoint <milestone>` stops the run where you say rather than where it goes wrong. The
 advisor is told what to watch for and how to report it, the run pauses when it does, and until
-then `DONE` will not end the run. One shot: `/continue` past that pause spends it, and a second
+then `DONE` will not end the run. One shot: answering that pause spends it — `/continue` or a
+plain message alike; `>both <message>` leaves a note without spending it — and a second
 `/checkpoint` replaces the first. `--checkpoint "<milestone>"` arms one at launch, before the
 first turn. Console only — `relay` ends the run at every pause, so a checkpoint there would stop
 it dead with nobody able to release it.

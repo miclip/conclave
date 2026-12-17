@@ -558,7 +558,9 @@ export const HELP = `
                          implementer names them implementer, implementer-2, ...;
                          /state lists them and tab completes them. A name no seat
                          has is refused, not sent to everyone.
-  >both <text>           the same as no prefix; spelled out so the menu can offer it
+  >both <text>           to BOTH, like no prefix -- except at a pause, where no prefix
+                         answers it and resumes the run and >both only queues, leaving
+                         the pause open
   @src/relay/relay.ts    a path, anywhere in the line. Tab completes both sigils.
 
   They compose:  >advisor read @src/relay/relay.ts and tell me what it settles
@@ -695,24 +697,49 @@ function renderPause(p: RunPause, width: number): string {
   // `constrain` is not a command — you constrain by typing. Offering it as one sent people
   // looking for a slash command that does not exist. Typed anyway, `/constrain` says so.
   const commands = p.options.filter((o) => o !== 'constrain').map((o) => `/${o}`)
-  // Two lines, and the split is the point (#229).
+  // Resolving and non-resolving forms on separate lines, and the split is the point (#229).
   //
-  // The first line is what RESOLVES the pause. The second is what a bare message does, said as
-  // a consequence rather than as a fourth item in the same list -- because as one list it read
-  // as a fourth way to proceed, and an operator agent answered two pauses that way, into a
-  // void, losing 3.5 hours and then finding a second session stalled the same way with four
-  // queued messages behind it. Their words: "I would not have written two long answers into a
-  // void if it had said the message queues without resuming."
+  // The verbs come first, then what a MESSAGE does, said as a consequence rather than as a
+  // fourth item in the same list. As one list it read as a fourth way to proceed: an operator
+  // agent running detached sessions answered two pauses with messages that queued and did not
+  // resume, losing 3.5 hours and finding a second session stalled with four queued messages.
+  // Their words: "I would not have written two long answers into a void if it had said the
+  // message queues without resuming." That is evidence that a menu must say which forms
+  // resolve the pause and which do not. It was never evidence of what THIS code does.
+  //
+  // The history, because it is the lesson (#468). A reply typed at a pause has resumed the run
+  // since e6ea619 (2026-08-08). #229 (e9070b9, 2026-09-04) came four weeks later, from runs on
+  // ANOTHER repo -- an older, released conclave -- and wrote that report's behaviour into this
+  // menu as "a message on its own is QUEUED ... and the run stays paused" without checking this
+  // repo's. So the menu was wrong on the day it shipped; it did not drift. The sentence is true
+  // of a message typed MID-RUN, where `queued()` does hold it for the next turn boundary, and
+  // false at a pause, the only place this menu renders. Worst at a checkpoint: an operator who
+  // believed it and left a note while they looked released the checkpoint they armed.
+  //
+  // #229's evidence was "three mutations, each killing only its own test", and they did. They
+  // could not have done otherwise: mutating a sentence kills a test that asserts the sentence,
+  // and proves nothing about whether the sentence is true. So the test pinning this menu now
+  // TYPES a bare message and a `>both` message at a pause and reads the run's state after each.
+  //
+  // What each form does: a bare message and `/continue <message>` are delivered and resolve,
+  // through `answerPause`; `>both` and a seat address queue and leave the pause open.
   //
   // The combined form is still named where the menu is, for the reason it always was: a menu
   // that offers `/continue` and a message as separate choices makes an operator with something
-  // to say pick one and lose the other. `/continue <message>` is both, so the line that offers
-  // them separately is the line that has to admit they compose.
+  // to say pick one and lose the other. `/continue <message>` is both, said beside the bare
+  // form so it reads as the same act.
   lines.push(
     '',
     `  ${dim(commands.join('   '))}   ${dim('— these resolve the pause')}`,
-    `  ${dim('a message on its own is QUEUED for the next exchange and the run stays paused')}`,
-    `  ${dim('/continue <message> does both')}`,
+    `  ${dim('a message with no prefix, or /continue <message>, is delivered and RESUMES the run')}`,
+  )
+  // Named, because spending it is the one consequence of a resume the operator cannot undo:
+  // the checkpoint is one-shot and the resume that answers it disarms it.
+  if (p.checkpoint) {
+    lines.push(`  ${yellow('!')} ${dim(`resuming spends the checkpoint you armed: ${p.checkpoint.milestone}`)}`)
+  }
+  lines.push(
+    `  ${dim('>both <message> or >seat <message> is QUEUED for the next exchange and the run stays paused')}`,
     '',
   )
   return lines.join('\n')
@@ -1636,7 +1663,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * THAT LAST CLAUSE IS UNTESTED, and stated here rather than left to be discovered: replacing
    * the identity match below with a bare `ending === undefined` leaves every test green. It is
    * not reachable from a piped console at all -- one driven from a pipe or a fifo ends with its
-   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3015`), so there is
+   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3044`), so there is
    * never a second run for a stale `ending` to describe. A terminal console does outlive its
    * run, which is where the guard earns its keep and where a test for it would have to live
    * (`src/repl/session.tty.test.ts`). Found by mutation rather than by review.
@@ -2780,7 +2807,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2833`, `src/repl/session.ts:2868`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2860`, `src/repl/session.ts:2895`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -2912,7 +2939,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // Plain text. Addressed, at human rank, and NOT delivered mid-turn: it is queued as
     // context the next exchange carries. Saying so beats letting the operator believe the
     // participant is reading over their shoulder.
-    // `>both` is spelled out for discoverability and means exactly what plain text means.
+    // `>both` is spelled out for discoverability and reaches who plain text reaches. It differs
+    // at a pause: plain text answers the pause and resumes (below), `>both` only queues and
+    // leaves it open -- which is what makes it the way to leave a note without deciding.
     if (word === '>both') {
       if (!rest) return void write('  >both needs something to say')
       if (!run) {

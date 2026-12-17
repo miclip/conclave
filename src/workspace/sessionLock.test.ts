@@ -276,8 +276,13 @@ test('#228 guard says a run is PAUSED, not merely that its participants are live
   assert.match(said, /PAUSED, not working/)
   assert.match(said, /125 minutes/, 'how long it has been waiting, which is the actionable part')
   assert.match(said, /implementer_unanswered/, 'and what it is waiting on')
-  // The advice that would have saved 3.5 hours: a bare message does not resolve a pause.
-  assert.match(said, /a message on its own is queued/)
+  // How to get it moving, stated the way the console behaves (#468). This line used to say a bare
+  // message is queued and leaves the run paused, which was never true: since e6ea619 a bare message
+  // at a pause goes through `answerPause` and resumes, and at a checkpoint spends it. Only the
+  // addressed forms queue and leave the pause open.
+  assert.match(said, /typing the answer, or `\/continue \[message\]` -- either resumes the run/)
+  assert.match(said, /`>both <message>` only queues a note and leaves it paused/)
+  assert.doesNotMatch(said, /a message on its own is queued/, 'the claim #468 found false')
 })
 
 test('#228 a working run is not described as paused', (t) => {
