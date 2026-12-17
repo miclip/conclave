@@ -148,10 +148,10 @@ Driving conclave from an agent
     /wait [minutes]                 keep waiting, when the child still has CPU. Records
                                     the decision, sends nothing, leaves the run paused
     /allow /deny                    answer a permission prompt
-    /checkpoint <milestone>         stop the run when the ADVISOR reports reaching it, and
-                                    refuse its DONE until then. One shot: /continue past
-                                    that pause spends it. --checkpoint "<milestone>" arms
-                                    one at launch, before the first turn
+    /checkpoint <milestone>         stop the run when the ADVISOR reports it, and refuse
+                                    its DONE until then. One shot: /continue or a message
+                                    at that pause spends it (>both does not). --checkpoint
+                                    "<milestone>" arms one at launch, before the first turn
     /pause /state /log /exit        drive and inspect
     >advisor ... / >implementer ... send a message to one seat. ANY seat, by the id it
     >implementer-2 ...              answers to -- /state names them; an id no seat has is
@@ -530,7 +530,7 @@ Commands:
                                    --checkpoint arms a ONE-SHOT stop: the advisor is briefed
                                    to reply "MILESTONE: ..." when it judges that milestone
                                    reached, the run pauses there for you, and until it does
-                                   DONE will not end the run. /continue past that pause
+                                   DONE will not end the run. A /continue or message there
                                    spends it; /checkpoint arms another. Console only --
                                    relay ends the run at every pause, so a checkpoint there
                                    would stop it dead with nobody able to release it.

@@ -53,7 +53,9 @@ advisor is told why, and it is asked again. That is the whole value: a run that 
 before the checkpoint fired would be a checkpoint that silently was not there, and its record
 would read exactly like a run whose milestone was genuinely reached.
 
-**One shot.** `/continue` past the pause spends it and the run carries on with nothing armed.
+**One shot.** Answering the pause spends it — `/continue` or a plain message alike, since a plain
+message at a pause resumes — and the run carries on with nothing armed. `>both <message>` leaves a
+note without spending it.
 `/abort` there does not spend it — ending a run is not the same decision as accepting the
 milestone. Arming a second checkpoint replaces the first and says which it replaced; if you arm
 one while another is paused, continuing answers the one you were shown and the new one stays
