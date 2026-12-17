@@ -36,6 +36,7 @@ import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { main } from '../../bin/conclave.ts'
 import { HELP, runSession } from './session.ts'
@@ -632,4 +633,261 @@ test('the help describes the checkpoint as one-shot and as refusing DONE', async
   assert.match(HELP, /DONE will not end the run/)
   assert.match(HELP, /One shot/)
   void t
+})
+
+// ---------------------------------------------------------------------------
+// What the console does WHILE an answer to the checkpoint pause is taking effect (#464).
+//
+// 'an aborted checkpoint pause keeps the signal' above reads the record after the run is over,
+// with participants that finish at once. Both halves hid #464: the operator's trouble was what
+// the console said, and what the status document said, between the abort and the end.
+// ---------------------------------------------------------------------------
+
+const DRAINED_REPORT = 'The docs are rewritten.'
+
+/**
+ * A two-seat run stopped at its checkpoint with the second seat still inside a turn.
+ *
+ * Two seats because that is what makes this teardown slow: an abort waits for turns in flight,
+ * and at one seat nothing is in flight when the advisor signals. `holdTurn` rather than a large
+ * `delayMs`, so teardown lasts exactly until `releaseTurn()` and no assertion races a timer.
+ */
+async function pausedWithASeatInFlight(t: TestContext) {
+  const dir = repo(t)
+  // Seat worktrees are cut from a commit, so the hook files the console installs must not read
+  // as uncommitted work.
+  execFileSync('sh', ['-c', 'printf ".conclave/\\n.claude/\\n.codex/\\n" > .gitignore'], { cwd: dir })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'ignore hooks'], { cwd: dir })
+  const out = collect()
+  const input = new PassThrough()
+  const held = slow('beta', 'beta', ['ack', DRAINED_REPORT, 'NONE'])
+  // Turn 0 is the briefing, so 1 is the first turn that does work.
+  held.holdTurn = 1
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'alpha',
+    implementers: [
+      { agent: 'alpha', args: [] },
+      { agent: 'beta', args: [] },
+    ],
+    rounds: 6,
+    checks: [],
+    checkpoint: 'the parser lands',
+    registry: registryOf({
+      codex: [
+        slow('advisor', 'codex', [
+          '@seat implementer: Write the parser.\n@seat implementer-2: Rewrite the docs.',
+          'MILESTONE: the parser lands.',
+          'DONE',
+          'DONE',
+        ]),
+      ],
+      alpha: [slow('alpha', 'alpha', ['ack', 'Wrote it.', 'NONE'])],
+      beta: [held],
+    }),
+    input,
+    output: out.stream,
+  })
+  // A failed assertion must not leave the run parked behind the gate, which would hang the suite
+  // in place of reporting the failure.
+  t.after(async () => {
+    if (held.holding) held.releaseTurn()
+    input.end()
+    await running
+  })
+  await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
+  assert.ok(held.holding, 'the second seat must still be in its turn, or teardown is not slow')
+  return { dir, out, input, held, running }
+}
+
+/**
+ * Write one command and return what the console said in answer to it.
+ *
+ * `/help` is the barrier. Lines are handled in order and `/help` always prints, so once it has,
+ * the command before it was read and has run as far as its first real wait. That makes "it said
+ * nothing" an observation; a timeout could only say that nothing had been said yet.
+ */
+async function answerTo(command: string, out: { text: () => string }, input: PassThrough): Promise<string> {
+  const from = out.text().length
+  input.write(`${command}\n/help\n`)
+  await untilText(`/help to answer after ${command}`, () => out.text().slice(from), /\/checkpoint <milestone>/)
+  const said = out.text().slice(from)
+  return said.slice(0, said.indexOf(HELP))
+}
+
+test('/abort at a checkpoint is acknowledged before its teardown finishes (#464)', async (t) => {
+  const { out, input, held } = await pausedWithASeatInFlight(t)
+  const said = await answerTo('/abort', out, input)
+  assert.ok(held.holding, 'teardown must still be waiting, or this says nothing about when')
+  assert.match(said, /abort|ending|stopping/i, `/abort must say it was accepted; it said ${JSON.stringify(said)}`)
+  assert.match(said, /may take a while/, 'and that the wait can be long, so it does not read as a hang')
+})
+
+test('/abort does not give the prompt back to a piped operator until teardown is over (#464)', async (t) => {
+  const { out, input, held } = await pausedWithASeatInFlight(t)
+  // The prompt is written when a command's handler returns, so on a pipe it is what says the
+  // command is finished. Counted over the command and the `/help` that follows it.
+  const promptsAfter = async (command: string): Promise<number> => {
+    const from = out.text().length
+    await answerTo(command, out, input)
+    return out.text().slice(from).replace(HELP, '').split('›').length - 1
+  }
+  // The control: a command that finishes at once gives one prompt, and `/help` gives the other.
+  assert.equal(await promptsAfter('/queue'), 2, 'a finished command must be visible as a prompt')
+  assert.equal(await promptsAfter('/abort'), 1, 'only /help has finished; /abort is still waiting')
+  assert.ok(held.holding, 'teardown must still be waiting, or the prompt was due')
+})
+
+test('after /abort, the pause commands say the pause was resolved and the run is ending (#464)', async (t) => {
+  const { out, input, held } = await pausedWithASeatInFlight(t)
+  await answerTo('/abort', out, input)
+  for (const command of ['/continue', '/wait', '/rotate', '/pause']) {
+    const said = await answerTo(command, out, input)
+    assert.match(said, /that pause was already resolved by \/abort, and the run is ending/, command)
+  }
+  assert.match(await answerTo('/abort', out, input), /already aborting/)
+  assert.ok(held.holding, 'the run must still be ending throughout')
+})
+
+test('with no pause open, the pause commands do not claim one was resolved (#464)', async (t) => {
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'NONE'])
+  impl.holdTurn = 1
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: [],
+    registry: registryOf({
+      codex: [slow('advisor', 'codex', ['Write the parser.', 'DONE', 'DONE'])],
+      claude: [impl],
+    }),
+    input,
+    output: out.stream,
+  })
+  t.after(async () => {
+    if (impl.holding) impl.releaseTurn()
+    input.end()
+    await running
+  })
+  await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its turn' })
+  for (const command of ['/continue', '/wait']) {
+    const said = await answerTo(command, out, input)
+    assert.match(said, /no pause is open \(running\)/, command)
+    assert.doesNotMatch(said, /ending/, command)
+  }
+  // Aborted with no pause in front of the operator: the run IS ending, and there was no pause.
+  await answerTo('/abort', out, input)
+  const said = await answerTo('/continue', out, input)
+  assert.match(said, /no pause is open, and the run is ending/)
+})
+
+test('the status document leaves paused once /abort is accepted, not once the run ends (#464)', async (t) => {
+  const { dir, out, input, held } = await pausedWithASeatInFlight(t)
+  assert.equal(status(dir)['state'], 'paused', 'the document must say paused first, or leaving it proves nothing')
+  await answerTo('/abort', out, input)
+  assert.ok(held.holding, 'teardown must still be waiting, or the run has simply ended')
+  assert.notEqual(status(dir)['state'], 'paused', 'the pause was resolved, so a poller must not be told it is open')
+})
+
+test('a report that arrives during an abort teardown is rendered before the run ends (#464)', async (t) => {
+  const { out, input, held, running } = await pausedWithASeatInFlight(t)
+  await answerTo('/abort', out, input)
+  assert.ok(!out.text().includes(DRAINED_REPORT), 'the report must not have arrived yet')
+  held.releaseTurn()
+  assert.equal(await running, 0)
+  const text = out.text()
+  const report = text.indexOf(DRAINED_REPORT)
+  const ended = text.indexOf('run ended:')
+  assert.ok(report >= 0, `the drained report must reach the screen: ${text}`)
+  assert.ok(ended > report, `and before the run is reported over: ${text}`)
+})
+
+test('an event that arrives during an abort teardown is rendered before the run ends (#464)', async (t) => {
+  const { out, input, held, running } = await pausedWithASeatInFlight(t)
+  await answerTo('/abort', out, input)
+  // The seat's `turn_end`, which the console renders as this line from the EVENT stream. The
+  // report above travels by the routing log, so neither test covers the other's path. Only text
+  // from here on counts: the seat's briefing turn printed the same line before the pause.
+  const from = out.text().length
+  held.releaseTurn()
+  assert.equal(await running, 0)
+  const text = out.text().slice(from)
+  const finished = text.indexOf('implementer-2 finished in')
+  const ended = text.indexOf('run ended:')
+  assert.ok(finished >= 0, `the draining seat's turn_end must reach the screen: ${text}`)
+  assert.ok(ended > finished, `and before the run is reported over: ${text}`)
+})
+
+/** A one-seat run at its checkpoint pause, for the options that do not end the run. */
+async function pausedAtCheckpoint(t: TestContext, checks: string[]) {
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks,
+    checkpoint: 'the parser lands',
+    registry: registryOf({
+      // The second reply is the handoff when a test rotates. It has no headings, so the rotation
+      // rolls back: what is covered here is that the command acts, not `rotate.ts`.
+      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'no headings here', 'DONE'])],
+      claude: [slow('impl', 'claude', ['ack', 'NONE']), slow('fresh', 'claude', [])],
+    }),
+    input,
+    output: out.stream,
+  })
+  t.after(async () => {
+    input.write('/abort\n')
+    input.end()
+    await running
+  })
+  await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
+  return { dir, out, input }
+}
+
+function offered(dir: string): string[] {
+  return (status(dir)['pause'] as { options: string[] }).options
+}
+
+test('/rotate at a checkpoint that offers it asks for a reason, then rotates (#464)', async (t) => {
+  const { dir, out, input } = await pausedAtCheckpoint(t, ['true'])
+  assert.ok(offered(dir).includes('rotate'), 'checks arm rotation, so this pause must offer it')
+  input.write('/rotate\n')
+  await untilText('the prompt for a reason', out.text, /why are you rotating this seat/)
+  input.write('a fresh reader for the next phase\n')
+  await untilText('the rotation to be reported', out.text, /(rolled back \(|rotated into ).*[\s\S]*still paused/)
+  assert.equal(status(dir)['state'], 'paused', 'rotating does not answer the checkpoint')
+})
+
+test('/rotate at a checkpoint that does not offer it says why not (#464)', async (t) => {
+  const { dir, out, input } = await pausedAtCheckpoint(t, [])
+  assert.ok(!offered(dir).includes('rotate'), 'nothing arms rotation, so this pause must not offer it')
+  const said = await answerTo('/rotate', out, input)
+  assert.match(said, /rotation is not available at this pause/)
+  assert.match(said, /needs --checks/)
+})
+
+test('/constrain at a checkpoint acts, or says how to constrain (#464)', async (t) => {
+  const { dir, out, input } = await pausedAtCheckpoint(t, [])
+  // On the pause's own `options`, so a driver reading the document has been told it can be taken.
+  assert.ok(offered(dir).includes('constrain'), 'the pause must offer constrain')
+  const said = await answerTo('/constrain keep the public API as it is', out, input)
+  assert.notEqual(said.trim(), '', '/constrain must not be silent')
+  // `unknown command` denies that an option on this very pause exists, which is not a reason.
+  assert.doesNotMatch(said, /unknown command/, `/constrain must act or say why not; it said ${JSON.stringify(said)}`)
+  // And what it says to do instead has to work, including the part about the pause.
+  assert.match(said, />both <message> queues it .* leaves a pause open/)
+  assert.match(await answerTo('>both keep the public API as it is', out, input), /queued for everyone/)
+  assert.equal(status(dir)['state'], 'paused', 'constraining does not answer the checkpoint')
 })

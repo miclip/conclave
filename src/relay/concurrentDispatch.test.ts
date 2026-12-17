@@ -32,6 +32,7 @@ import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { listSessions, recordSession } from '../workspace/sessionRecord.ts'
 import { advisorTurnsLeftNotice, type Ceilings } from './guardrails.ts'
+import type { RelayEvent } from './observe.ts'
 import { Relay } from './relay.ts'
 
 /** One agent per fake session, so a seat's id and the child behind it stay distinguishable. */
@@ -91,7 +92,7 @@ async function twoSeatRun(
   repo: string,
   advisorReplies: string[],
   maxAdvisorTurns = 8,
-  extra: { ceilings?: Ceilings; seatReplies?: { alpha?: string[]; beta?: string[] } } = {},
+  extra: { ceilings?: Ceilings; checks?: string[]; seatReplies?: { alpha?: string[]; beta?: string[] } } = {},
 ): Promise<{ relay: Relay; lead: FakeRotationSession; alpha: FakeRotationSession; beta: FakeRotationSession }> {
   const lead = new FakeRotationSession('lead-1', 'lead', advisorReplies)
   const alpha = new FakeRotationSession('alpha-1', 'alpha', extra.seatReplies?.alpha ?? [...SEAT_REPLIES])
@@ -104,6 +105,7 @@ async function twoSeatRun(
     implementers: [...SEATS],
     maxAdvisorTurns,
     ...(extra.ceilings ? { ceilings: extra.ceilings } : {}),
+    ...(extra.checks ? { rotation: { checks: extra.checks } } : {}),
   })
   return { relay, lead, alpha, beta }
 }
@@ -806,4 +808,117 @@ test('a seat-scoped halt does not discard an unrelated seat that is still workin
   } finally {
     await relay.stop()
   }
+})
+
+// ---------------------------------------------------------------------------
+// The event stream while a halted run drains (#464).
+//
+// `#halt` settles the ending while other seats may still be in a turn. It used to finish the
+// stream there too, so their `turn_end` was refused and every subscriber was left believing the
+// seat was still working. `holdTurn` keeps the drain open for exactly as long as a test needs.
+// ---------------------------------------------------------------------------
+
+async function waitFor(what: string, done: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
+/** Everything a live subscriber is given, and whether its iteration has completed. */
+function follow(relay: Relay): { events: RelayEvent[]; finished: () => boolean } {
+  const events: RelayEvent[] = []
+  let finished = false
+  void (async () => {
+    for await (const e of relay.observe()) events.push(e)
+    finished = true
+  })()
+  return { events, finished: () => finished }
+}
+
+/** Alpha held in its turn while beta's question halts the run. */
+async function haltWithAlphaHeld(t: TestContext, checks?: string[]) {
+  const made = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Slow work.\n@seat seat-beta: Ask something.', 'DONE'], 8, {
+    ...(checks ? { checks } : {}),
+    seatReplies: {
+      alpha: ['ack', 'ALPHA FINISHED', 'NONE', 'NONE'],
+      beta: ['ack', 'UNANSWERED: which storage should this use?', 'NONE', 'NONE'],
+    },
+  })
+  // Turn 0 is the briefing.
+  made.alpha.holdTurn = 1
+  t.after(() => made.relay.stop())
+  return { ...made, seen: follow(made.relay) }
+}
+
+/** The stream carried alpha's drained `turn_end`, then exactly one `run_end`, then nothing. */
+function assertDrainedThenEnded(events: RelayEvent[], from: number): Extract<RelayEvent, { type: 'run_end' }> {
+  const ended = events.slice(from).findIndex((e) => e.type === 'activity' && e.participant === 'seat-alpha' && e.event.type === 'turn_end')
+  assert.ok(ended >= 0, 'the draining seat\'s turn_end must reach a live subscriber')
+  assert.equal(events.filter((e) => e.type === 'run_end').length, 1, 'the run ends once')
+  const last = events.at(-1)
+  assert.ok(last?.type === 'run_end', `run_end must be the last event; it was ${last?.type}`)
+  return last
+}
+
+test('an aborted run keeps its stream open until the seat still working has finished (#464)', async (t) => {
+  const { relay, alpha, seen } = await haltWithAlphaHeld(t)
+  const run = relay.start('Keep the work moving.')
+  assert.equal((await run.untilPause())?.reason, 'implementer_unanswered')
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+
+  let returned = false
+  const aborting = run.abort('enough').then((o) => ((returned = true), o))
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+  // No further wait is needed to prove an absence: a premature `run_end` would be emitted in the
+  // same step that set the outcome, and `waitFor` looks again only after a timer, by which time
+  // the subscriber has been handed it.
+  assert.equal(returned, false, 'abort still waits for the drain')
+  assert.equal(seen.events.some((e) => e.type === 'run_end'), false, 'the run is not over while a seat is working')
+  const from = seen.events.length
+
+  alpha.releaseTurn()
+  assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' })
+  await waitFor('the subscription to end', seen.finished)
+  const end = assertDrainedThenEnded(seen.events, from)
+  assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
+  assert.equal(seen.events.some((e) => e.type === 'resume'), false, 'an abort is not a resume')
+  assert.equal(relay.droppedAfterEnd, 0, 'nothing the draining seat said was refused')
+})
+
+test('stopping a relay while an abort drains still ends the stream, once, with the abort (#464)', async (t) => {
+  const { relay, alpha, seen } = await haltWithAlphaHeld(t)
+  const run = relay.start('Keep the work moving.')
+  await run.untilPause()
+  const aborting = run.abort('enough')
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+  assert.ok(alpha.holding, 'alpha never finishes here: stop() takes its session away')
+
+  await relay.stop()
+  assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' })
+  await waitFor('the subscription to end', seen.finished)
+  const ends = seen.events.filter((e) => e.type === 'run_end')
+  assert.deepEqual(ends.map((e) => [e.reason, e.detail]), [['stopped', 'enough']])
+  assert.equal(seen.events.at(-1)?.type, 'run_end')
+})
+
+test('an unattended halt that drains into a red tree says so in its run_end too (#464)', async (t) => {
+  // No handle, so the halt ends the run itself. Alpha's merge happens after that, which is why
+  // the ending has to be amended on the stream and not only in what the caller is handed.
+  const { relay, alpha, seen } = await haltWithAlphaHeld(t, ['false'])
+  alpha.onSend = () => writeFileSync(join(relay.worktrees!.seats[0]!.worktreePath, 'alpha.txt'), 'work\n')
+  const running = relay.run('Keep the work moving.')
+  await waitFor('the halt to settle the outcome', () => relay.outcome !== undefined)
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or the tree was already red')
+  const from = seen.events.length
+
+  alpha.releaseTurn()
+  const outcome = await running
+  await waitFor('the subscription to end', seen.finished)
+  const end = assertDrainedThenEnded(seen.events, from)
+  assert.equal(outcome.reason, 'escalated')
+  assert.match(outcome.detail ?? '', /fails its configured checks/)
+  assert.deepEqual({ reason: end.reason, detail: end.detail }, outcome, 'the stream and the caller are told one ending')
+  assert.deepEqual(relay.outcome, outcome)
 })

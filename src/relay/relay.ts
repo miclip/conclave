@@ -3314,8 +3314,14 @@ export class Relay {
    * failure with an extra step. `done` and `budget` are the two endings that claim the work
    * finished, so those are REPLACED; every other reason already says something went wrong and
    * keeps saying it, with the tree's state appended so nothing is lost either way.
+   *
+   * `draining` is for `#halt`, the one caller that decides the ending while seats may still be in
+   * a turn. The outcome is fixed and the clock stops here as always, but the stream stays open
+   * for what those seats have yet to say, and `#loop` finishes it when they are done (#464). Any
+   * later call without it finishes the stream at once, which is how a `stop()` or a throw during
+   * the drain still ends every subscription.
    */
-  #end(reason: RunReason, detail?: string): { reason: RunReason; detail?: string } {
+  #end(reason: RunReason, detail?: string, draining = false): { reason: RunReason; detail?: string } {
     const note = this.#integrationRedNote()
     if (note) {
       if (reason === 'done' || reason === 'budget') reason = 'integration_failed'
@@ -3347,10 +3353,24 @@ export class Relay {
       // place a run ends, however it ends, and `#ended` already makes it exactly once.
       this.#stopClock()
       this.#firstEnd = detail === undefined ? { reason } : { reason, detail }
-      this.#stream.emit({ type: 'run_end', reason, detail })
-      this.#stream.close()
     }
+    if (!draining) this.#finishStream()
     return detail === undefined ? { reason } : { reason, detail }
+  }
+
+  /**
+   * Put the run's one ending on the stream and close it. Does nothing if that already happened.
+   *
+   * The two are one step because `run_end` is terminal: closing late but emitting early would put
+   * a draining seat's `turn_end` after the event that promises nothing follows it.
+   *
+   * Amended for a red tree here, because a seat can merge during the drain and turn it red.
+   */
+  #finishStream(): void {
+    if (!this.#firstEnd || this.#stream.closed) return
+    this.#firstEnd = this.#redAware(this.#firstEnd)
+    this.#stream.emit({ type: 'run_end', reason: this.#firstEnd.reason, detail: this.#firstEnd.detail })
+    this.#stream.close()
   }
 
   /**
@@ -3428,12 +3448,12 @@ export class Relay {
   }
 
   /**
-   * An outcome `#halt` already emitted, amended if the drain that followed it left a red tree.
+   * An outcome `#halt` already settled, amended if the drain that followed it left a red tree.
    *
-   * The ordering here is the honest limitation recorded on `Closing`: a halt calls `#end`
-   * itself, so `run_end` is on the stream before the seats still in flight have merged. What
-   * the CALLER gets back can still be true, and a run that ends holding a tree that does not
-   * build must say so in every place it says anything.
+   * A halt fixes the outcome before the seats still in flight have merged, so it can go out of
+   * date during the drain. Applied both to what the caller gets back and to the `run_end` that
+   * `#finishStream` emits: a run that ends holding a tree that does not build must say so in
+   * every place it says anything.
    */
   #redAware(outcome: RunOutcome): RunOutcome {
     // THE RED NOTE ONLY, and the checkpoint note is deliberately not re-applied here.
@@ -5350,6 +5370,7 @@ export class Relay {
         'escalated',
         `${p.detail} Nobody is attending this run, so it ends here — use relay.start(goal) ` +
           `to pause at this point and decide instead.`,
+        true,
       )
     }
     const evidence = measured ? [...p.evidence, measured.line] : p.evidence
@@ -5462,7 +5483,7 @@ export class Relay {
     if (decision === undefined) return handle.outcome ?? this.#end('stopped')
     // No `resume` on an abort. The run does not continue, and `run_end` is what says so --
     // a resume followed immediately by the end would read as a session that carried on.
-    if (decision.kind === 'abort') return this.#end('stopped', decision.detail)
+    if (decision.kind === 'abort') return this.#end('stopped', decision.detail, true)
     // Before the note, so the two events bracket the suspension itself as tightly as the
     // loop can see it; the note is the log's account of the same moment.
     this.#stream.emit({ type: 'resume', pause })
@@ -5631,7 +5652,7 @@ export class Relay {
       else if (!shouldWait && offered !== -1) pause.options.splice(offered, 1)
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2787`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2811`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -6494,7 +6515,11 @@ export class Relay {
     }
     this.#looping = true
     try {
-      return await this.#runLoop(goal, handle)
+      const outcome = await this.#runLoop(goal, handle)
+      // Drained: every turn sent has come back, so nothing more belongs to this run. A no-op
+      // unless a halt ended it, since every other ending has finished the stream already.
+      this.#finishStream()
+      return outcome
     } catch (err) {
       // A transport failure ENDS the run; it does not escape it.
       //
@@ -7844,10 +7869,9 @@ export class Relay {
      *
      * Two arms because two kinds of ending arrive differently. `end` is a reason this loop
      * decides for itself and `#end` is deferred until the drain finishes, so `run_end` is the
-     * last thing on the stream. `outcome` is an ending `#halt` already performed — it calls
-     * `#end` itself, so `run_end` is emitted at the halt and the drain's messages follow it on
-     * the routing log. That ordering is imperfect and it is the honest trade: the alternative is
-     * predicting inside the dispatcher whether a halt will end the run.
+     * last thing on the stream. `outcome` is an ending `#halt` already settled through `#end`,
+     * with the stream left open: `#loop` emits `run_end` once the drain is over, so it is last
+     * there too (#464).
      */
     type Closing =
       | { kind: 'end'; reason: RunReason; detail?: string }
