@@ -1276,6 +1276,24 @@ const REPAIR = /repair it with: scripts\/release\.sh --install-only/
 function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
   const git = (...a: string[]) =>
     execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: m.repo })
+  // IN THE REPOSITORY'S OWN CONFIG, not as `-c` on this helper's own commits. The commit that
+  // matters is the version bump `release.sh` makes itself, with plain `git commit` and whatever
+  // identity the machine offers. git SYNTHESISES one from the passwd entry when `user.email` is
+  // unset, so a developer machine commits happily and a CI runner -- whose `runner` user cannot
+  // be resolved into a name -- fails with "Author identity unknown". That is exactly what the
+  // four tests below did: green on both macOS legs, red on both Linux legs, first time out.
+  // An operator cutting a release has an identity, so the fixture has one too.
+  //
+  // Reproducible without a CI runner, which is how this was confirmed rather than assumed --
+  // `user.useConfigOnly` is the switch that makes git refuse the synthesised identity:
+  //
+  //   printf '[user]\n\tuseConfigOnly = true\n' > /tmp/gitconfig-ci
+  //   GIT_CONFIG_GLOBAL=/tmp/gitconfig-ci node --test --test-name-pattern='#474' src/release.test.ts
+  //
+  // Without these two lines that is 4 failed and 1 passed -- the `--install-only` test, which
+  // commits nothing -- which is exactly the shape Linux CI reported.
+  git('config', 'user.email', 't@t')
+  git('config', 'user.name', 't')
   const pkg = JSON.parse(readFileSync(join(m.repo, 'package.json'), 'utf8'))
   pkg.scripts = { test: 'true', typecheck: 'true', conformance: 'true' }
   writeFileSync(join(m.repo, 'package.json'), JSON.stringify(pkg, null, 2))

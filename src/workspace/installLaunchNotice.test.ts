@@ -407,8 +407,13 @@ for (const front of ['relay', 'session'] as const) {
     const behind = plain(r.lines).filter((l) => /install behind:/.test(l))
     assert.equal(behind.length, 1, `exactly one line:\n${plain(r.lines).join('\n')}`)
     // `version()`'s own package version, not a literal: this asserts the launch read the build
-    // it is really running, and v9999.0.0 can only have come from the shimmed query.
-    assert.match(behind[0]!, new RegExp(`${version().split(' ')[0]!.replace(/\./g, '\\.')} is installed, v9999\\.0\\.0 is released`))
+    // it is really running, and v9999.0.0 can only have come from the shimmed query. A plain
+    // substring rather than a built RegExp -- a version is full of dots, and escaping them by
+    // hand is the kind of half-escaping CodeQL is right to flag (it flagged this line).
+    assert.ok(
+      behind[0]!.includes(`${version().split(' ')[0]!} is installed, v9999.0.0 is released`),
+      behind[0],
+    )
     assert.match(behind[0]!, /scripts\/release\.sh --install-only/)
   })
 
