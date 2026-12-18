@@ -95,6 +95,24 @@ done
 say() { echo "release: $*"; }
 run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else eval "$@"; fi; }
 
+# The EXIT trap armed once a release tag is public (#474). Set to the tag at the push and
+# cleared by `update_install` the moment PATH answers with it, so an exit with it still set is a
+# release the operator's CLI never reached -- whatever status the script was about to return.
+RELEASE_UNVERIFIED=""
+release_unverified_exit() {
+  # Not `status`: zsh reserves that name as a read-only alias of `$?`, and the handler would die
+  # on the very exit it exists to report under `zsh scripts/release.sh`.
+  exit_status="$1"
+  [ -n "$RELEASE_UNVERIFIED" ] || exit "$exit_status"
+  {
+    echo "release: $RELEASE_UNVERIFIED IS PUBLIC — the tag is on origin and the release workflow is packaging it"
+    echo "release: but the install was NOT moved: \`conclave --version\` on PATH was never verified on $RELEASE_UNVERIFIED"
+    echo "release: repair it with: scripts/release.sh --install-only"
+  } >&2
+  [ "$exit_status" = 0 ] && exit_status=1
+  exit "$exit_status"
+}
+
 # ---------------------------------------------------------------------------------------
 # Where the installed CLI lives, resolved rather than assumed.
 #
@@ -693,6 +711,11 @@ update_install() {
       *"${tag#v}"*) say "install is on $tag" ;;
       *) say "MISMATCH: expected $tag, got '$got'"; exit 1 ;;
     esac
+    # DISARMED HERE, and nowhere earlier (#474): this is the first line at which PATH has
+    # answered with the tag a release just made public. Before the migration cleanup, because a
+    # cleanup that fails leaves a stale checkout behind, not a stale CLI. A no-op under
+    # `--install-only`, which never arms it.
+    RELEASE_UNVERIFIED=""
   fi
 
   # LAST, and only for a migration. Everything above had to succeed first: the worktree built,
@@ -945,6 +968,38 @@ run "git commit -q -m '$TAG'"
 run "git tag '$TAG'"
 run "git push origin main"
 run "git push origin '$TAG'"
+
+# FROM HERE THE RELEASE IS PUBLIC AND THE INSTALL IS NOT (#474). The tag is on origin, the
+# workflow is packaging it, and everything an outsider can see says the release succeeded. The
+# one step that serves the operator is still ahead, and under `set -eu` any way of leaving early
+# -- an `exit 1` inside `update_install`, a failing command, an interrupted terminal, or a
+# `return 0` from one of its "nothing to update" branches -- used to finish exactly like a
+# release. v0.5.76 did that and the CLI stayed on v0.5.75 for eight days.
+#
+# So the exit itself is guarded until `update_install` has read the new tag back through PATH.
+# Only a real release arms it: a dry run pushed nothing, and `--install-only` IS the repair, whose
+# own exit codes already mean what they say.
+if [ "$DRY" = 0 ]; then
+  RELEASE_UNVERIFIED="$TAG"
+  trap 'release_unverified_exit $?' EXIT
+  # Each signal is turned into an exit, and it is load-bearing on BOTH shells -- for two
+  # different reasons, each measured rather than reasoned (#474). Removing these three lines and
+  # running the interrupt test below:
+  #
+  #   dash (Linux /bin/sh)   runs NO exit trap on a signal at all, so an interrupted release
+  #                          prints no warning: the tag reaches origin and the script dies mute
+  #   bash (macOS /bin/sh)   DEFERS a SIGINT that arrives while it waits on a foreground child,
+  #                          so the release runs to completion and the interrupt never lands --
+  #                          754ms and green with the trap, 7144ms and red without it
+  #
+  # So neither shell is the one that "already worked". The bare EXIT trap alone is enough only
+  # when the script exits of its own accord; every signal path needs these. Deliberately no
+  # dash-if-present test here -- Linux CI's `sh` IS dash and runs the test below on every push,
+  # and a test the machine has to cooperate to produce is worth less than that (#460).
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+fi
 say "pushed $TAG — the release workflow packages the archives"
 say "notes are written by hand: gh release edit $TAG --notes-file <file>"
 

@@ -83,6 +83,11 @@ const ANSWERS: Record<InstallLaunch['kind'], InstallLaunch> = {
   changed: { kind: 'changed', build: BUILD, previous: PREVIOUS, recorded: true },
 }
 
+/** #474: the install is older than the newest release its repository knows of. */
+const BEHIND = { installed: '0.5.75', newest: 'v0.5.76' }
+const UNCHANGED_BEHIND: InstallLaunch = { ...ANSWERS.unchanged, behind: BEHIND } as InstallLaunch
+const CHANGED_BEHIND: InstallLaunch = { ...ANSWERS.changed, behind: BEHIND } as InstallLaunch
+
 interface Ran {
   code: number
   /** Every human-readable line the front-end printed, in order. */
@@ -202,6 +207,44 @@ for (const front of ['relay', 'session'] as const) {
   })
 }
 
+for (const front of ['relay', 'session'] as const) {
+  test(`${front}: an install behind the newest release says so in one line, with the repair, above the launch lines (#474)`, async (t) => {
+    const r = await run(front, repo(t), UNCHANGED_BEHIND)
+    assert.equal(r.code, 0)
+    const lines = plain(r.lines)
+    const behind = lines.filter((l) => /install behind:/.test(l))
+    assert.equal(behind.length, 1, `exactly one line:\n${lines.join('\n')}`)
+    assert.match(behind[0]!, /0\.5\.75 is installed, v0\.5\.76 is released/)
+    assert.match(behind[0]!, /scripts\/release\.sh --install-only/)
+    assert.deepEqual(noticeLines(r.lines), [], 'an unchanged install still says nothing about moving')
+    const at = lines.findIndex((l) => /install behind:/.test(l))
+    const ceilings = lines.findIndex((l) => /ceilings:/.test(l))
+    assert.ok(at < ceilings, `above the ceilings line (${at} < ${ceilings})`)
+  })
+
+  test(`${front}: a moved install that is also behind prints the move, then the behind line (#474)`, async (t) => {
+    const r = await run(front, repo(t), CHANGED_BEHIND)
+    assert.equal(r.code, 0)
+    const lines = plain(r.lines).filter((l) => /install(: | moved:| behind:)|install is shared/.test(l))
+    assert.equal(lines.length, 3, lines.join('\n'))
+    assert.match(lines[0]!, /install moved:/)
+    assert.match(lines[2]!, /install behind:/)
+  })
+}
+
+test('session: the behind line is painted as a warning, not as context (#474)', async (t) => {
+  const before = process.env['FORCE_COLOR']
+  process.env['FORCE_COLOR'] = '1'
+  t.after(() => {
+    if (before === undefined) delete process.env['FORCE_COLOR']
+    else process.env['FORCE_COLOR'] = before
+  })
+  const r = await run('session', repo(t), UNCHANGED_BEHIND)
+  const raw = r.lines.find((l) => /install behind:/.test(l))
+  assert.ok(raw !== undefined, r.lines.join('\n'))
+  assert.ok(raw.includes('\x1b[33m'), `yellow, as \`changed\` is: ${JSON.stringify(raw)}`)
+})
+
 test('the console refuses a live session before it consults the record', async (t) => {
   // The console's own refusal, below the CLI block and inside `runSession`: the lock. This is
   // the case the thunk exists for -- a result computed in the CLI block would already have
@@ -277,10 +320,28 @@ test('a detached relay: the parent does not consult the record; the child is the
  * test makes resolves to `development` and is silent, so without this the wiring from the
  * front-ends to the real record would be tested only by the stand-in agreeing with itself.
  */
-async function realRun(t: TestContext, front: 'relay' | 'session', state: string): Promise<{ code: number; lines: string[] }> {
+async function realRun(
+  t: TestContext,
+  front: 'relay' | 'session',
+  state: string,
+  opts: { newestTag?: string } = {},
+): Promise<{ code: number; lines: string[] }> {
   const bin = tempDir(t, 'conclave-install-notice-bin')
   const { symlinkSync } = await import('node:fs')
   symlinkSync(join(BIN, '..', 'conclave'), join(bin, 'conclave'))
+  // #474: the install root is forced to be THIS repository -- `installedRoot` compares the entry
+  // this process is running against the `conclave` on PATH, so a fixture root would make the
+  // launch `development` and silent. The one input still free is what git ANSWERS, so a real
+  // "behind" reading is produced by shimming the single query and passing everything else
+  // through. Resolved before the shim goes on PATH, or the shim would exec itself.
+  if (opts.newestTag !== undefined) {
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh\nfor a in "$@"; do [ "$a" = '--sort=-v:refname' ] && { echo '${opts.newestTag}'; exit 0; }; done\nexec '${realGit}' "$@"\n`,
+      { mode: 0o755 },
+    )
+  }
   const env = { PATH: process.env['PATH'], XDG_STATE_HOME: process.env['XDG_STATE_HOME'] }
   // Prepended, not substituted: the first `conclave` on PATH decides, and git stays reachable.
   process.env['PATH'] = `${bin}:${process.env['PATH'] ?? ''}`
@@ -333,6 +394,27 @@ for (const front of ['relay', 'session'] as const) {
     const record = JSON.parse(readFileSync(join(state, 'conclave', 'install-launch.json'), 'utf8'))
     assert.equal(record.build, BUILD)
     assert.equal(record.root, join(BIN, '..', '..'))
+  })
+
+  test(`${front}: a real run reads a real git answer and says the install is behind (#474)`, async (t) => {
+    // The one composition the stand-in cannot prove: the REAL noter asking a REAL git, through
+    // the REAL front-end, to the line an operator reads. Everything else about `behind` is
+    // proved against real repositories in installLaunch.test.ts and against every front-end
+    // with a stand-in above; without this the two halves would only agree with each other.
+    const state = tempDir(t, 'conclave-install-notice-state')
+    const r = await realRun(t, front, state, { newestTag: 'v9999.0.0' })
+    assert.equal(r.code, 0, `the run must succeed:\n${plain(r.lines).join('\n')}`)
+    const behind = plain(r.lines).filter((l) => /install behind:/.test(l))
+    assert.equal(behind.length, 1, `exactly one line:\n${plain(r.lines).join('\n')}`)
+    // `version()`'s own package version, not a literal: this asserts the launch read the build
+    // it is really running, and v9999.0.0 can only have come from the shimmed query. A plain
+    // substring rather than a built RegExp -- a version is full of dots, and escaping them by
+    // hand is the kind of half-escaping CodeQL is right to flag (it flagged this line).
+    assert.ok(
+      behind[0]!.includes(`${version().split(' ')[0]!} is installed, v9999.0.0 is released`),
+      behind[0],
+    )
+    assert.match(behind[0]!, /scripts\/release\.sh --install-only/)
   })
 
   test(`${front}: a record of another install makes a real run say the install moved`, async (t) => {

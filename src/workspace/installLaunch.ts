@@ -62,8 +62,30 @@
  * every filesystem operation here is fail-soft: a missing, unreadable or garbage record
  * reads as "no previous record", and a write that fails is reported in the result, never
  * thrown. Nothing here throws on any input.
+ *
+ * ## Behind the newest release (#474)
+ *
+ * The move notice fires on CHANGE, so it is silent about the one failure it most needed to
+ * report: a release that published and never reached the install. v0.5.76 did that and for
+ * eight days every launch was a correct, unchanged reading of a stale install. So an installed
+ * launch also asks the repository behind its install root for its newest RELEASE tag, and says
+ * so in one line when the install's package version is lower.
+ *
+ * Asked of git, of the install root itself, the way `scripts/release.sh --install-only` asks it:
+ * `git tag --sort=-v:refname` filtered through the script's exact release rule, because
+ * `-v:refname` sorts `v0.6.0-rc1` above `v0.5.29`. Three bounds keep it a notice:
+ *
+ *   - ONLY FOR AN INSTALLED LAUNCH. A checkout's main is always ahead of the newest tag, and a
+ *     development launch does not run git at all.
+ *   - ONLY THE INSTALL ROOT'S OWN REPOSITORY. `GIT_CEILING_DIRECTORIES` stops git walking up
+ *     out of an npm install into whatever repository happens to contain it, and inherited
+ *     `GIT_*` variables (a hook's `GIT_DIR`) are dropped so they cannot name another one.
+ *   - SILENT ON ANY DOUBT. No git, not a repository, a non-zero exit, a timeout, no release
+ *     tag in the output, or a build whose version is not a plain `major.minor.patch`: all of
+ *     them are "nothing to say". Equal and ahead are nothing to say too.
  */
 
+import { spawnSync } from 'node:child_process'
 import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
@@ -90,9 +112,20 @@ export type InstallLaunchRecord = {
  */
 export type InstallLaunch =
   | { kind: 'development'; build: string }
-  | { kind: 'first'; build: string; recorded: boolean }
-  | { kind: 'unchanged'; build: string; previous: InstallLaunchRecord; recorded: boolean }
-  | { kind: 'changed'; build: string; previous: InstallLaunchRecord; recorded: boolean }
+  | { kind: 'first'; build: string; recorded: boolean; behind?: InstallBehind }
+  | { kind: 'unchanged'; build: string; previous: InstallLaunchRecord; recorded: boolean; behind?: InstallBehind }
+  | { kind: 'changed'; build: string; previous: InstallLaunchRecord; recorded: boolean; behind?: InstallBehind }
+
+/**
+ * Present only when the install is provably older than the newest release its repository
+ * knows of (#474). Absent for equal, ahead, and every case that could not be answered.
+ */
+export type InstallBehind = {
+  /** The installed package version: `0.5.75`. */
+  installed: string
+  /** The newest release tag in the install's repository: `v0.5.76`. */
+  newest: string
+}
 
 export type InstallLaunchInputs = {
   /** This build, from `version()`. Named in the notice and stored for the next one. */
@@ -103,7 +136,12 @@ export type InstallLaunchInputs = {
   env: Record<string, string | undefined>
   /** The user's home, for the XDG fallback. Injected for tests; defaults to the real one. */
   home?: string
+  /** How long the release-tag query may take before it is abandoned as silence. */
+  gitTimeoutMs?: number
 }
+
+/** Long enough for `git tag` on any real repository; short enough not to hold a launch. */
+export const GIT_TAG_TIMEOUT_MS = 2000
 
 export const STATE_FILE = 'install-launch.json'
 
@@ -162,6 +200,69 @@ function packageVersion(build: string): string {
   return build.trim().split(/\s+/, 1)[0] ?? ''
 }
 
+/**
+ * A release tag, exactly: `scripts/release.sh`'s `is_release_tag`, which `scripts/install.sh`
+ * repeats. `v`, three decimal fields with no leading zeros, end of string.
+ */
+const RELEASE_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
+const PLAIN_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
+
+/**
+ * BigInt, not Number: the pattern accepts a field of any length, and past 2^53 `Number` rounds
+ * distinct versions onto one another -- and past ~309 digits onto `Infinity` -- so an older
+ * install would compare as equal and stay silent. The pattern guarantees decimal digits only.
+ */
+function triple(m: RegExpExecArray): [bigint, bigint, bigint] {
+  return [BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!)]
+}
+
+/**
+ * The newest release tag in the repository at `root`, or undefined for any failure. The first
+ * release tag in `-v:refname` order, which is how `--install-only` picks what to install.
+ */
+function newestReleaseTag(root: string, env: Record<string, string | undefined>, timeoutMs: number): string | undefined {
+  const childEnv: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && !k.startsWith('GIT_')) childEnv[k] = v
+  }
+  childEnv['GIT_CEILING_DIRECTORIES'] = dirname(root)
+  try {
+    const r = spawnSync('git', ['-C', root, 'tag', '--sort=-v:refname'], {
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    if (r.error || r.status !== 0 || typeof r.stdout !== 'string') return undefined
+    return r.stdout.split('\n').find((t) => RELEASE_TAG.test(t))
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether the install is older than the newest release behind it. Never throws. */
+function behindNewest(
+  root: string,
+  build: string,
+  env: Record<string, string | undefined>,
+  timeoutMs: number,
+): InstallBehind | undefined {
+  const installed = packageVersion(build)
+  const own = PLAIN_VERSION.exec(installed)
+  if (!own) return undefined
+  const newest = newestReleaseTag(root, env, timeoutMs)
+  if (newest === undefined) return undefined
+  const theirs = RELEASE_TAG.exec(newest)
+  if (!theirs) return undefined
+  const [a, b] = [triple(own), triple(theirs)]
+  for (let i = 0; i < 3; i++) {
+    if (a[i]! < b[i]!) return { installed, newest }
+    if (a[i]! > b[i]!) return undefined
+  }
+  return undefined
+}
+
 /** A record, or undefined for anything that is not one. Never throws. */
 function readRecord(path: string): InstallLaunchRecord | undefined {
   let text: string
@@ -214,12 +315,19 @@ export function noteInstallLaunch(inputs: InstallLaunchInputs): InstallLaunch {
   const path = installLaunchRecordPath(env, inputs.home)
   const previous = readRecord(path)
   const recorded = writeRecord(path, { build, root })
+  let behind: InstallBehind | undefined
+  try {
+    behind = behindNewest(root, build, env, inputs.gitTimeoutMs ?? GIT_TAG_TIMEOUT_MS)
+  } catch {
+    behind = undefined
+  }
+  const extra = behind === undefined ? {} : { behind }
 
-  if (previous === undefined) return { kind: 'first', build, recorded }
+  if (previous === undefined) return { kind: 'first', build, recorded, ...extra }
   const same = previous.root === root && packageVersion(previous.build) === packageVersion(build)
   return same
-    ? { kind: 'unchanged', build, previous, recorded }
-    : { kind: 'changed', build, previous, recorded }
+    ? { kind: 'unchanged', build, previous, recorded, ...extra }
+    : { kind: 'changed', build, previous, recorded, ...extra }
 }
 
 /** The shape of `noteInstallLaunch`, for a front-end that lets a test hand it a stand-in. */
@@ -237,15 +345,31 @@ export type InstallLaunchNoter = (inputs: InstallLaunchInputs) => InstallLaunch
  * for a regression a release put there.
  */
 export function installLaunchNotice(launch: InstallLaunch): string[] {
+  const lines: string[] = []
   switch (launch.kind) {
     case 'first':
-      return [`  install: ${launch.build} — no earlier launch is recorded on this machine`]
+      lines.push(`  install: ${launch.build} — no earlier launch is recorded on this machine`)
+      break
     case 'changed':
-      return [
+      lines.push(
         `  install moved: ${launch.previous.build} → ${launch.build}`,
         '    the install is shared by every project on this machine and can move for reasons outside this project',
-      ]
+      )
+      break
     default:
-      return []
+      break
   }
+  // #474: after the move notice, because it qualifies whatever build that notice named.
+  if (launch.kind !== 'development' && launch.behind !== undefined) {
+    lines.push(installBehindLine(launch.behind))
+  }
+  return lines
+}
+
+/** The one line for an install older than the newest release, with the command that fixes it. */
+export function installBehindLine(behind: InstallBehind): string {
+  return (
+    `  install behind: ${behind.installed} is installed, ${behind.newest} is released — ` +
+    'run `scripts/release.sh --install-only` in the conclave repository'
+  )
 }
