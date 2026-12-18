@@ -5341,6 +5341,41 @@ export class Relay {
     // a gap to someone reconstructing what the operator saw. Nothing awaits between here and
     // `pauseAt`, so the check cannot go stale.
     if (handle?.state === 'ended') return handle.outcome ?? this.#end('stopped')
+    // The run has ENDED but is not yet torn down: an operator's abort, or an earlier halt, settled
+    // the outcome while other seats were still in a turn, and this condition is one of theirs
+    // coming back during the drain (#471). The handle is still `running` -- it is settled when the
+    // loop returns, not when `#end` runs -- so the guard above does not see it, and before this the
+    // run paused a second time on a question whose answer could change nothing, and `abort()`
+    // rejected because nobody was watching for pauses any more.
+    //
+    // Recorded, so the log keeps the condition, and worded as what happened: it arrived after the
+    // end and nobody was asked. Not `paused (...)` -- that note means a human was at a decision
+    // point. Ahead of the liveness sample and the latch for the reason the guard above gives:
+    // nothing is put, so nothing is measured and no remembered answer is touched.
+    //
+    // Returns the outcome already settled rather than `undefined`. At the call sites `undefined`
+    // means "an operator resumed" -- it re-asks the advisor, marks a checkpoint continued, routes
+    // the rest of the completion -- while an outcome means "this completion stops here" and
+    // `closing ??=` keeps the outcome that was first. That is what the unattended run already does
+    // with a second halt in the drain.
+    //
+    // THAT PARAGRAPH IS REASONED, NOT PROVED, and it is said here rather than left to be found:
+    // returning `undefined` from this guard instead of `first` leaves every test green, including
+    // the three #471 tests below. The drain in those cases ends by another route -- the loop reads
+    // the stop at its own points -- so nothing observable distinguishes the two returns. The
+    // argument above is about what the call sites MEAN by `undefined`, which is a claim about
+    // intent that no assertion here rests on. Found by mutation.
+    if (this.#ended && this.#firstEnd) {
+      const first = this.#firstEnd
+      this.#record({
+        from: 'orchestrator',
+        fromRank: 'human',
+        to: [],
+        kind: 'note',
+        text: `not put to anyone (${reason}), arrived after the run ended (${first.reason}): ${p.detail}`,
+      })
+      return first
+    }
 
     const measured =
       handle && p.liveness
@@ -9196,8 +9231,27 @@ export class Relay {
 
         // §7a. Assessed before the advisor sees the report, so a degraded implementer is
         // replaced rather than issued another instruction it cannot act on well.
+        //
+        // Except during a drain (#471): a run that had already ended when this began gets back the
+        // outcome it already has, from `#halt`, and returning it here would leave every other seat
+        // still in a turn undrained. The completion carries on, as an unattended one does.
+        //
+        // Sampled BEFORE the call, deliberately. The question is whether the outcome is one this
+        // assessment was handed or one it produced. A run cannot end during the call by itself --
+        // `abort()` on a running run only requests a stop, which the loop reads at its own points
+        // -- so a run that is not ended before and is ended after was ended BY the call: an operator
+        // who answered this seat's rotation pause with abort, or `relay.stop()` under it. That
+        // return is the one this line has always made, and #471 does not change it. Whether an
+        // abort at a rotation pause should drain the other seats as the completion sites do is a
+        // separate question, and not this one.
+        //
+        // The ORDER is untested, as distinct from the guard: moving this sample below the call
+        // leaves every test green, because in every scenario covered here the run has already
+        // ended before the assessment begins, so both readings agree. A test that could fail on
+        // the order would have to end the run DURING `#considerRotation`. Found by mutation.
+        const endedBefore = this.#ended
         const rotated = await this.#considerRotation(seat, report.prose, handle)
-        if (rotated) return rotated
+        if (rotated && !endedBefore) return rotated
 
         // The git side of the same boundary -- crossed now, or deferred to a reviewer's
         // verdict (#72). `crossAndSettle` is the boundary itself, unchanged in what it does;
