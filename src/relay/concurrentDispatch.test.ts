@@ -838,11 +838,11 @@ function follow(relay: Relay): { events: RelayEvent[]; finished: () => boolean }
 }
 
 /** Alpha held in its turn while beta's question halts the run. */
-async function haltWithAlphaHeld(t: TestContext, checks?: string[]) {
+async function haltWithAlphaHeld(t: TestContext, checks?: string[], alphaReplies = ['ack', 'ALPHA FINISHED', 'NONE', 'NONE']) {
   const made = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Slow work.\n@seat seat-beta: Ask something.', 'DONE'], 8, {
     ...(checks ? { checks } : {}),
     seatReplies: {
-      alpha: ['ack', 'ALPHA FINISHED', 'NONE', 'NONE'],
+      alpha: alphaReplies,
       beta: ['ack', 'UNANSWERED: which storage should this use?', 'NONE', 'NONE'],
     },
   })
@@ -921,4 +921,122 @@ test('an unattended halt that drains into a red tree says so in its run_end too 
   assert.match(outcome.detail ?? '', /fails its configured checks/)
   assert.deepEqual({ reason: end.reason, detail: end.detail }, outcome, 'the stream and the caller are told one ending')
   assert.deepEqual(relay.outcome, outcome)
+})
+
+// ---------------------------------------------------------------------------
+// A halt that arrives while an abort drains (#471).
+//
+// The abort settles the outcome as `stopped` and the run waits for the seat still in a turn. When
+// that seat came back with something that halts, the run paused AGAIN and `abort()` rejected,
+// although nothing the second condition could lead to would change how the run ends. Recorded,
+// then, and put to nobody.
+// ---------------------------------------------------------------------------
+
+/**
+ * The record a late halt must leave: its reason and detail, said to have arrived after the run
+ * ended, and said not to have been put to anyone.
+ *
+ * Matched loosely on purpose: the test is about WHAT the note says, not its exact phrasing.
+ */
+function lateHaltNotes(relay: Relay, reason: string): string[] {
+  return relay.log
+    .filter((m) => m.kind === 'note' && m.text.includes(reason))
+    .map((m) => m.text)
+    .filter((text) => /after the run (had )?ended/i.test(text) && /not (been )?put/i.test(text))
+}
+
+for (const kase of [
+  {
+    what: 'a question',
+    reason: 'implementer_unanswered',
+    detail: /a second question\?/,
+    alphaReplies: ['ack', 'UNANSWERED: a second question?', 'NONE', 'NONE'],
+    arrange: (_alpha: FakeRotationSession) => {},
+  },
+  {
+    what: 'an incomplete turn',
+    reason: 'turn_incomplete',
+    detail: /seat-alpha turn ended/,
+    alphaReplies: undefined,
+    arrange: (alpha: FakeRotationSession) => {
+      alpha.endTurn = {
+        index: 1,
+        verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+      }
+    },
+  },
+] as const) {
+  test(`${kase.what} from a seat drained after an abort is recorded and put to nobody (#471)`, async (t) => {
+    const { relay, alpha, seen } = await haltWithAlphaHeld(t, undefined, kase.alphaReplies && [...kase.alphaReplies])
+    kase.arrange(alpha)
+    const run = relay.start('Keep the work moving.')
+    assert.equal((await run.untilPause())?.reason, 'implementer_unanswered')
+    assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+
+    const aborting = run.abort('enough')
+    await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+    const from = seen.events.length
+    alpha.releaseTurn()
+
+    assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' }, 'the abort is what ends the run')
+    assert.equal(run.state, 'ended', 'and it is not paused again')
+    await waitFor('the subscription to end', seen.finished)
+
+    // Recorded: the drain must not swallow what the seat said, only decline to ask about it.
+    const late = lateHaltNotes(relay, kase.reason)
+    assert.equal(late.length, 1, `one note records the late ${kase.reason}; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+    assert.match(late[0]!, kase.detail, 'and it carries the condition\'s own detail')
+    assert.equal(
+      // About the LATE condition: beta's question was a real pause, and its note is correct.
+      relay.log.some((m) => m.kind === 'note' && m.text.startsWith(`paused (${kase.reason})`) && kase.detail.test(m.text)),
+      false,
+      'a pause that was never raised must not be logged as one',
+    )
+    assert.equal(seen.events.slice(from).some((e) => e.type === 'pause'), false, 'nobody is shown a pause after the abort')
+
+    const end = assertDrainedThenEnded(seen.events, from)
+    assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
+  })
+}
+
+// The third way in, and the one where the fix changed a CALLER. A rotation candidate reaches
+// `#halt` through `#considerRotation`, whose truthy return makes the loop RETURN -- so a late
+// candidate, now answered with the outcome the abort already settled, would end the loop there
+// and leave the drained seat's completion unprocessed, unless the call site knows the run had
+// ended before it asked.
+test('a rotation candidate from a seat drained after an abort is recorded, and the drain still completes (#471)', async (t) => {
+  // Armed checks with the default `onDegradation: 'candidate'`: the path that asks rather than
+  // rotates, which is the one that reaches `#halt`.
+  const { relay, alpha, seen } = await haltWithAlphaHeld(t, ['exit 0'])
+  // The held turn compacts, so its completion is assessed as a candidate during the drain.
+  alpha.compactOnTurn = 1
+  const run = relay.start('Keep the work moving.')
+  assert.equal((await run.untilPause())?.reason, 'implementer_unanswered')
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+
+  const aborting = run.abort('enough')
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+  const from = seen.events.length
+  alpha.releaseTurn()
+
+  assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' }, 'the abort is what ends the run')
+  assert.equal(run.state, 'ended', 'and it is not paused again')
+  await waitFor('the subscription to end', seen.finished)
+
+  const late = lateHaltNotes(relay, 'rotation_candidate')
+  assert.equal(late.length, 1, `one note records the late candidate; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(late[0]!, /seat-alpha compacted/, 'and it carries the condition\'s own detail')
+  assert.equal(seen.events.slice(from).some((e) => e.type === 'pause'), false, 'nobody is shown a pause after the abort')
+
+  // The drain went on past the candidate: alpha's completion was integrated and its report routed,
+  // which is the part a loop that returned at the candidate never reaches.
+  const byId = Object.fromEntries(relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]))
+  assert.equal(byId['seat-alpha'], 'complete', 'the drained seat\'s completion must be processed past the candidate')
+  assert.ok(
+    relay.log.some((m) => m.kind === 'report' && m.from === 'seat-alpha' && /ALPHA FINISHED/.test(m.text)),
+    'and its report received',
+  )
+
+  const end = assertDrainedThenEnded(seen.events, from)
+  assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
 })
