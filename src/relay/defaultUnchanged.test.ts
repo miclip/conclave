@@ -718,7 +718,7 @@ const DECLARED: Record<string, string> = {
     'The sentence is repaired rather than left standing, on this entry’s own rule. Everything ' +
     'else above is still true: the three readings, the wording, the event count as an input, and ' +
     'the pause menu’s `wait` option, which still asks reportsChildOnCpu. No assertion in this ' +
-    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1888). ' +
+    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1890). ' +
     'Covered in src/outcomes/liveness.test.ts on the reported numbers, and end to end through ' +
     'the console’s refusal path in src/repl/session.test.ts.',
   'a paused run keeps measuring the child, and its evidence says when it was measured (#101)':
@@ -2041,7 +2041,14 @@ const DECLARED: Record<string, string> = {
     'channel, and no key was added anywhere. No assertion in this file was relaxed. That the ' +
     'lines say what this entry claims, on both front-ends, is proved in ' +
     'src/workspace/installLaunchNotice.test.ts; what the record does is proved in ' +
-    'src/workspace/installLaunch.test.ts.',
+    'src/workspace/installLaunch.test.ts. EXTENDED BY #474: an installed launch also asks ' +
+    '`git tag --sort=-v:refname` of its own install root, filtered by the release script’s ' +
+    'exact release-tag rule, and adds ONE line -- `install behind: <installed> is installed, ' +
+    '<tag> is released`, naming `scripts/release.sh --install-only` -- only when the installed ' +
+    'version is numerically lower. A move notice fires on change, so it was silent for the eight ' +
+    'days v0.5.76 was released and not installed. Equal, ahead, unparseable, not a repository, ' +
+    'no git, a failing or hung git: all silent, and a development launch -- every launch here -- ' +
+    'never runs git at all, so the default run is unchanged by it. Proved in the same two files.',
 }
 
 test('DECLARED contains exactly the routing, pause-resolution, attribution, ceiling-flag, seat-flag, seat-status, launch-record, flag-reader, integration-check, per-seat-rotation, reviewer, resume-guard, mixed-liveness, timestamped-liveness, model-validation, executable-preflight, compaction-survival, rotation-reporting, send-precondition, process-tree-liveness, ceiling-reporting, record-heartbeat, rotation-intent, console-dry-run, flag-reconciliation, paused-time, advisor-targeting, silence-timeout, launch-bounds, origin-reconciliation, capability-briefing, candidate-class, run-progress, blocked-rollup, check-timeout, goal-file, checkpoint, control-channel-ending, unmeasured-liveness and install-notice entries', () => {
@@ -2326,7 +2333,7 @@ async function defaultRunDocuments(t: TestContext): Promise<{ report: unknown; s
  * blind to that subtree is claiming more than it checks.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1888
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1890
  * with the same object -- a `RunPause` the run handle raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2637,7 +2644,7 @@ async function provoke(
  * The status document of a run paused for one given reason.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1888
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1890
  * with the same object -- a `RunPause` the relay raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2657,7 +2664,7 @@ async function pausedStatusDocument(t: TestContext, reason: PauseReason): Promis
     goal: 'a default goal',
     front: 'session',
     startedAt: Date.now(),
-    // Passed because the console always passes one (src/repl/session.ts:1442), so the status
+    // Passed because the console always passes one (src/repl/session.ts:1444), so the status
     // documents this file pins differ only in what a pause actually changes.
     logPath: join(repo, '.conclave', 'runs', 'session-test.ndjson'),
     build: 'test',

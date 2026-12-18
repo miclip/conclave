@@ -1191,7 +1191,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
   // to attribute to their own work; `first` is dim because it is context, not a concern.
   if (opts.installLaunch) {
     const launch = opts.installLaunch()
-    const paint = launch.kind === 'changed' ? yellow : dim
+    // Behind the newest release (#474) is a warning too: the operator is running a build older
+    // than the one they shipped.
+    const paint = launch.kind === 'changed' || (launch.kind !== 'development' && launch.behind) ? yellow : dim
     for (const line of installLaunchNotice(launch)) write(paint(line))
   }
 
@@ -1663,7 +1665,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * THAT LAST CLAUSE IS UNTESTED, and stated here rather than left to be discovered: replacing
    * the identity match below with a bare `ending === undefined` leaves every test green. It is
    * not reachable from a piped console at all -- one driven from a pipe or a fifo ends with its
-   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3044`), so there is
+   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3046`), so there is
    * never a second run for a stale `ending` to describe. A terminal console does outlive its
    * run, which is where the guard earns its keep and where a test for it would have to live
    * (`src/repl/session.tty.test.ts`). Found by mutation rather than by review.
@@ -2807,7 +2809,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2860`, `src/repl/session.ts:2895`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2862`, `src/repl/session.ts:2897`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the

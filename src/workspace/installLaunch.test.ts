@@ -11,8 +11,9 @@
  */
 
 import { strict as assert } from 'node:assert'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
@@ -20,7 +21,9 @@ import {
   installLaunchRecordPath,
   installLaunchStateDir,
   installedRoot,
+  installLaunchNotice,
   noteInstallLaunch,
+  type InstallLaunch,
   type InstallLaunchInputs,
 } from './installLaunch.ts'
 
@@ -278,4 +281,222 @@ test('a write that fails leaves the previous record in place, and the launch sti
     recorded: false,
   })
   assert.deepEqual(readRecord(m.recordPath), { build: '0.5.1 (aaaaaaa)', root: v1.root }, 'the old record survives')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Behind the newest release (#474)
+//
+// Real git against fixture repositories, because what is under test is the question asked of
+// git -- which repository, which tags, which order -- and a stand-in would answer whatever the
+// test told it to. The failure cases use a fake `git` on the launch's own PATH, which is the
+// PATH the query runs with.
+
+const REAL_GIT_DIR = dirname(execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim())
+
+function gitIn(dir: string, ...a: string[]): string {
+  return execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: dir, encoding: 'utf8' })
+}
+
+/** An install root that is its own git repository carrying `tags`. */
+function taggedInstall(t: TestContext, tags: readonly string[]): { root: string; entry: string } {
+  const v = install(t, 'release')
+  gitIn(v.root, 'init', '-q')
+  gitIn(v.root, 'add', '.')
+  gitIn(v.root, 'commit', '-qm', 'release')
+  for (const tag of tags) gitIn(v.root, 'tag', tag)
+  return v
+}
+
+/** A launch of `v` through PATH, with real git reachable after the install's own bin. */
+function launchOf(
+  t: TestContext,
+  v: { root: string; entry: string },
+  build: string,
+  opts: { gitDir?: string; env?: Record<string, string>; gitTimeoutMs?: number } = {},
+): InstallLaunchInputs {
+  const bin = pathWith(t, join(v.root, 'bin', 'conclave'))
+  const env = { ...opts.env, PATH: `${bin}:${opts.gitDir ?? REAL_GIT_DIR}`, XDG_STATE_HOME: tempDir(t, 'conclave-state') }
+  return { build, entry: v.entry, env, home: tempDir(t, 'conclave-home'), ...(opts.gitTimeoutMs ? { gitTimeoutMs: opts.gitTimeoutMs } : {}) }
+}
+
+const behindOf = (r: InstallLaunch) => (r.kind === 'development' ? undefined : r.behind)
+
+/** A directory holding only a `git` that runs `body`. */
+function fakeGit(t: TestContext, body: string): string {
+  const dir = tempDir(t, 'conclave-fake-git')
+  writeFileSync(join(dir, 'git'), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  return dir
+}
+
+test('#474 behind: an install older than the newest release names both, skipping an RC that sorts above it', (t) => {
+  const v = taggedInstall(t, ['v0.5.75', 'v0.5.76', 'v0.6.0-rc1'])
+  // The premise, asked of git rather than assumed: `-v:refname` puts the RC FIRST, so a reader
+  // that took the top line would report a pre-release as the newest release.
+  assert.equal(gitIn(v.root, 'tag', '--sort=-v:refname').split('\n')[0], 'v0.6.0-rc1')
+  const r = noteInstallLaunch(launchOf(t, v, '0.5.75 (0eabc47)'))
+  assert.equal(r.kind, 'first', 'the move notice is unaffected')
+  assert.deepEqual(behindOf(r), { installed: '0.5.75', newest: 'v0.5.76' })
+})
+
+test('#474 behind is carried by every installed kind: unchanged and changed as well as first', (t) => {
+  // The eight days #474 is about were all `unchanged` launches.
+  const v = taggedInstall(t, ['v0.5.76'])
+  const w = taggedInstall(t, ['v0.5.76'])
+  const inputs = launchOf(t, v, '0.5.75 (abc)')
+  noteInstallLaunch(inputs)
+  const again = noteInstallLaunch(inputs)
+  assert.equal(again.kind, 'unchanged')
+  assert.deepEqual(behindOf(again), { installed: '0.5.75', newest: 'v0.5.76' })
+  // The same state directory, a different install on PATH: a move, and still behind.
+  const moved = noteInstallLaunch({ ...launchOf(t, w, '0.5.75 (abc)'), env: { ...launchOf(t, w, '0.5.75 (abc)').env, XDG_STATE_HOME: inputs.env['XDG_STATE_HOME'] } })
+  assert.equal(moved.kind, 'changed')
+  assert.deepEqual(behindOf(moved), { installed: '0.5.75', newest: 'v0.5.76' })
+})
+
+test('#474 behind is decided by numbers, not by string order', (t) => {
+  // As strings, "0.5.10" < "0.5.9". As versions it is newer.
+  const v = taggedInstall(t, ['v0.5.9', 'v0.5.10'])
+  assert.deepEqual(behindOf(noteInstallLaunch(launchOf(t, v, '0.5.9 (abc)'))), { installed: '0.5.9', newest: 'v0.5.10' })
+})
+
+test('#474 fields beyond Number precision are still compared exactly', (t) => {
+  // 2^53 + 1 rounds to 2^53 as a Number, and 400 digits round to Infinity: both pairs would
+  // compare EQUAL and an older install would stay silent.
+  const big = '9007199254740993'
+  const bigOlder = '9007199254740992'
+  const long = '9'.repeat(399) + '1'
+  const longOlder = '9'.repeat(399) + '0'
+  for (const [older, newer] of [[bigOlder, big], [longOlder, long]] as const) {
+    const tag = `v0.5.${newer}`
+    // A loose ref is a FILE named for the tag, and 405 bytes is past the 255-byte filename limit,
+    // so git refuses to create it. `packed-refs` has no such limit and git reads it like any
+    // other ref store; the short case stays an ordinary tag.
+    const v = tag.length < 200 ? taggedInstall(t, [tag]) : taggedInstall(t, [])
+    if (tag.length >= 200) {
+      const head = gitIn(v.root, 'rev-parse', 'HEAD').trim()
+      writeFileSync(join(v.root, '.git', 'packed-refs'), `${head} refs/tags/${tag}\n`)
+      assert.equal(gitIn(v.root, 'tag').trim(), tag, 'git lists the packed tag')
+    }
+    assert.deepEqual(
+      behindOf(noteInstallLaunch(launchOf(t, v, `0.5.${older} (abc)`))),
+      { installed: `0.5.${older}`, newest: `v0.5.${newer}` },
+      `${older.length} digits`,
+    )
+    // And level is still level at that size, so the case above is not "always behind".
+    assert.equal(behindOf(noteInstallLaunch(launchOf(t, v, `0.5.${newer} (abc)`))), undefined)
+  }
+})
+
+test('#474 an install level with or ahead of the newest release is silent', (t) => {
+  const v = taggedInstall(t, ['v0.5.75', 'v0.5.76'])
+  for (const build of ['0.5.76 (abc)', '0.5.77 (abc)', '0.6.0 (abc)', '1.0.0 (abc)']) {
+    // `0.6.0` against `v0.5.76` is the case that needs the field-by-field comparison to STOP at
+    // the first field that differs: a lower patch must not outvote a higher minor.
+    const r = noteInstallLaunch(launchOf(t, v, build))
+    assert.equal(r.kind, 'first')
+    assert.ok(!('behind' in r), `${build}: no behind key at all`)
+  }
+})
+
+test('#474 a build whose version is not a plain major.minor.patch is silent', (t) => {
+  const v = taggedInstall(t, ['v9.9.9'])
+  for (const build of ['dev (abc)', '0.6.0-rc1 (abc)', '', '0.5 (abc)']) {
+    assert.equal(behindOf(noteInstallLaunch(launchOf(t, v, build))), undefined, `build ${JSON.stringify(build)}`)
+  }
+})
+
+test('#474 an install that is not a repository is silent, even inside one that has newer tags', (t) => {
+  // An npm install is a directory somewhere under a prefix, and a prefix can sit inside
+  // somebody's dotfiles repository. Git walks up by default and would answer with THAT
+  // repository's tags.
+  const parent = tempDir(t, 'conclave-parent-repo')
+  gitIn(parent, 'init', '-q')
+  gitIn(parent, 'commit', '-q', '--allow-empty', '-m', 'x')
+  gitIn(parent, 'tag', 'v9.9.9')
+  const root = join(parent, 'nested', 'conclave')
+  mkdirSync(join(root, 'bin'), { recursive: true })
+  writeFileSync(join(root, 'bin', 'conclave'), '#!/bin/sh\n', { mode: 0o755 })
+  writeFileSync(join(root, 'bin', 'conclave.ts'), '')
+  const r = noteInstallLaunch(launchOf(t, { root, entry: join(root, 'bin', 'conclave.ts') }, '0.5.75 (abc)'))
+  assert.equal(r.kind, 'first', 'it is still an installed launch')
+  assert.equal(behindOf(r), undefined)
+})
+
+test("#474 an inherited GIT_DIR cannot make another repository's tags the install's", (t) => {
+  const v = taggedInstall(t, ['v0.5.75'])
+  const other = tempDir(t, 'conclave-other-repo')
+  gitIn(other, 'init', '-q')
+  gitIn(other, 'commit', '-q', '--allow-empty', '-m', 'x')
+  gitIn(other, 'tag', 'v9.9.9')
+  const r = noteInstallLaunch(launchOf(t, v, '0.5.75 (abc)', { env: { GIT_DIR: join(other, '.git') } }))
+  assert.equal(behindOf(r), undefined)
+})
+
+test('#474 no git, a failing git, and output with no release tag in it are all silent', (t) => {
+  const v = taggedInstall(t, ['v9.9.9'])
+  const cases: Record<string, string> = {
+    'no git on PATH': tempDir(t, 'conclave-no-git'),
+    // Prints a newer release AND fails: the exit status, not the output, decides.
+    'a git that fails': fakeGit(t, 'echo v9.9.9\nexit 1'),
+    'malformed output': fakeGit(t, 'printf "garbage\\nv9.9.9-rc1\\n v9.9.9\\nv09.9.9\\n"'),
+  }
+  for (const [name, gitDir] of Object.entries(cases)) {
+    const r = noteInstallLaunch(launchOf(t, v, '0.5.75 (abc)', { gitDir }))
+    assert.equal(r.kind, 'first', `${name}: still an ordinary launch`)
+    assert.equal(behindOf(r), undefined, name)
+  }
+})
+
+test('#474 a git that hangs is abandoned within the bound, as silence', (t) => {
+  const v = taggedInstall(t, ['v9.9.9'])
+  // `exec`, so the timeout's signal reaches the sleeping process itself and not a shell that
+  // would leave it holding the pipe open.
+  // An ABSOLUTE sleep: the launch's PATH is the fixture's, and a bare `sleep` would fail at
+  // once and pass this test without ever hanging.
+  const sleep = execFileSync('sh', ['-c', 'command -v sleep'], { encoding: 'utf8' }).trim()
+  const started = Date.now()
+  const r = noteInstallLaunch(launchOf(t, v, '0.5.75 (abc)', { gitDir: fakeGit(t, `exec '${sleep}' 10`), gitTimeoutMs: 200 }))
+  const took = Date.now() - started
+  assert.equal(behindOf(r), undefined)
+  assert.ok(took >= 200, `it really waited for the hang (${took}ms), so the fake did hang`)
+  assert.ok(took < 5000, `returned in ${took}ms, not after the hang`)
+})
+
+test('#474 a development launch never runs git; an installed one does', (t) => {
+  const v = taggedInstall(t, ['v9.9.9'])
+  const checkout = install(t, 'checkout')
+  const marker = join(tempDir(t, 'conclave-git-marker'), 'ran')
+  // A shell builtin: the launch's PATH is the fixture's, so `touch` would not be found.
+  const spy = fakeGit(t, `: > '${marker}'\nexit 1`)
+
+  const dev = noteInstallLaunch({ ...launchOf(t, v, '0.5.75 (abc)', { gitDir: spy }), entry: checkout.entry })
+  assert.equal(dev.kind, 'development')
+  assert.ok(!existsSync(marker), 'a development launch must not invoke git')
+
+  // The control: the same spy IS reached by an installed launch, so its silence above meant
+  // something.
+  noteInstallLaunch(launchOf(t, v, '0.5.75 (abc)', { gitDir: spy }))
+  assert.ok(existsSync(marker), 'an installed launch asks git')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+
+test('#474 the behind line follows whatever the move notice says, and names the repair', () => {
+  const behind = { installed: '0.5.75', newest: 'v0.5.76' }
+  const previous = { build: '0.5.74 (x)', root: '/r/v0.5.74' }
+  const unchanged = installLaunchNotice({ kind: 'unchanged', build: '0.5.75 (a)', previous, recorded: true, behind })
+  assert.equal(unchanged.length, 1, 'an unchanged install that is behind is no longer silent')
+  assert.match(unchanged[0]!, /install behind: 0\.5\.75 is installed, v0\.5\.76 is released/)
+  assert.match(unchanged[0]!, /scripts\/release\.sh --install-only/)
+
+  const changed = installLaunchNotice({ kind: 'changed', build: '0.5.75 (a)', previous, recorded: true, behind })
+  assert.equal(changed.length, 3)
+  assert.match(changed[0]!, /install moved:/)
+  assert.match(changed[2]!, /install behind:/)
+
+  const first = installLaunchNotice({ kind: 'first', build: '0.5.75 (a)', recorded: true, behind })
+  assert.deepEqual(first.map((l) => /install behind:/.test(l)), [false, true])
+
+  assert.deepEqual(installLaunchNotice({ kind: 'unchanged', build: '0.5.75 (a)', previous, recorded: true }), [])
 })

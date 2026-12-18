@@ -7,6 +7,10 @@
  * release step that reported success and did nothing, and a guard that silently passes is the
  * same defect wearing the opposite sign.
  *
+ * The exception is #474, at the end of the file: what a release does AFTER its tag is public can
+ * only be asked of a release that pushed one. Those tests push to the fixture's own bare origin,
+ * which is the real remote operation against a remote nobody else can see.
+ *
  *   node --test src/release.test.ts
  */
 
@@ -1149,6 +1153,8 @@ test('#182 a dry run executes nothing, and says what it would have done', (t) =>
   // fails and stops the script before it reaches anything that writes. So the tree looks
   // untouched for the wrong reason, and only the exit code tells the two apart.
   assert.equal(r.code, 0, 'a dry run must run to the end rather than die partway')
+  // And pushed nothing, so it has nothing public to be stranded (#474).
+  assert.doesNotMatch(r.out, /IS PUBLIC|repair it with/, 'a dry run never arms the release safeguard')
 })
 
 const lock = (version: string, extra = '') =>
@@ -1247,4 +1253,134 @@ test('#249 a run in ANOTHER repository does not block the tag; one in this repos
   } finally {
     for (const c of started) c.kill('SIGKILL')
   }
+})
+
+// ---------------------------------------------------------------------------------------
+// #474: the release half that pushes. Everything above exercises `--install-only` or a refusal;
+// these cut a REAL tag into the fixture's bare origin, because the claim is about what happens
+// once a release is public, and only a pushed tag makes it so.
+// ---------------------------------------------------------------------------------------
+
+const PUBLIC = /v9\.9\.11 IS PUBLIC/
+const NOT_MOVED = /install was NOT moved/
+const REPAIR = /repair it with: scripts\/release\.sh --install-only/
+
+/**
+ * Make a `machine` cuttable: the verification scripts exist and pass, and every file the bump
+ * rewrites is there to be rewritten. Committed and pushed, so the tree is clean and level with
+ * origin and the preconditions pass for real rather than being skipped.
+ *
+ * `slowVersion` makes the RELEASED version's `--version` take seconds, which is the only window
+ * wide enough to interrupt the script between the push and the PATH check without racing it.
+ */
+function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
+  const git = (...a: string[]) =>
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: m.repo })
+  const pkg = JSON.parse(readFileSync(join(m.repo, 'package.json'), 'utf8'))
+  pkg.scripts = { test: 'true', typecheck: 'true', conformance: 'true' }
+  writeFileSync(join(m.repo, 'package.json'), JSON.stringify(pkg, null, 2))
+  writeFileSync(join(m.repo, 'README.md'), `version ${pkg.version}\n`)
+  mkdirSync(join(m.repo, 'scripts'), { recursive: true })
+  writeFileSync(join(m.repo, 'scripts', 'install.sh'), `VERSION=${pkg.version}\n`)
+  if (opts.slowVersion) {
+    const entry = join(m.repo, 'bin', 'conclave.ts')
+    const src = readFileSync(entry, 'utf8')
+    writeFileSync(entry, src.replace('} else {\n', '} else {\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)\n'))
+  }
+  git('add', '.')
+  git('commit', '-qm', 'releasable')
+  git('push', '-q', 'origin', 'main')
+}
+
+const cut = (m: Machine, env: NodeJS.ProcessEnv = m.env) => {
+  const r = spawnSync('sh', [SCRIPT, '9.9.11'], { cwd: m.repo, env, encoding: 'utf8' })
+  return { code: r.status ?? -1, out: `${r.stdout}${r.stderr}` }
+}
+
+/** Asked of the bare origin, not of the local repo: a local tag is not a release. */
+const onOrigin = (m: Machine, tag: string) =>
+  execFileSync('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], { cwd: m.repo, encoding: 'utf8' }).trim() !== ''
+
+test('#474 a release whose install verifies exits 0 and says nothing about a repair', (t) => {
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  const r = cut(m)
+  assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${r.out}`)
+  assert.match(r.out, /install is on v9\.9\.11/)
+  // THE DISARM. Without it every release, however clean, would exit through the safeguard.
+  assert.equal(r.code, 0, r.out)
+  assert.doesNotMatch(r.out, PUBLIC, 'a verified install is not reported as a stranded release')
+})
+
+test('#474 a release whose install was never touched cannot report success', (t) => {
+  // `conclave` absent from PATH sends `update_install` down its `return 0` "nothing to update"
+  // branch: the quietest way a release used to finish looking complete with no install moved.
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  const bare = (process.env.PATH ?? '').split(':').filter((p) => !existsSync(join(p, 'conclave'))).join(':')
+  const r = cut(m, { ...m.env, PATH: bare })
+  assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${r.out}`)
+  assert.match(r.out, /nothing to update/, 'it took the silent branch, not some other failure')
+  assert.notEqual(r.code, 0, r.out)
+  assert.match(r.out, PUBLIC, 'it says the release is public')
+  assert.match(r.out, NOT_MOVED, 'and that the install was not moved')
+  assert.match(r.out, REPAIR, 'and names the command that repairs it')
+  assert.ok(!existsSync(join(m.root, 'v9.9.11')), 'the install really was left untouched')
+})
+
+test('#474 a release whose install fails part-way names the repair and keeps a non-zero exit', (t) => {
+  // `brokenNew` makes the released tree answer `--version` with somebody else's version, so the
+  // install refuses with its own `exit 1` after the tag is already public.
+  const m = machine(t, { migrated: true, brokenNew: true })
+  releasable(m)
+  const r = cut(m)
+  assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${r.out}`)
+  assert.match(r.out, /MISMATCH/, 'it failed inside the install, not before the push')
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, PUBLIC)
+  assert.match(r.out, NOT_MOVED)
+  assert.match(r.out, REPAIR)
+  assert.equal(realpathSync(m.link), realpathSync(join(m.dir, 'bin', 'conclave')), 'PATH stayed on the old version')
+})
+
+test('#474 a release interrupted between the push and the PATH check names the repair', async (t) => {
+  const m = machine(t, { migrated: true })
+  releasable(m, { slowVersion: true })
+  const child = spawn('sh', [SCRIPT, '9.9.11'], { cwd: m.repo, env: m.env })
+  let out = ''
+  child.stdout.on('data', (d) => (out += d))
+  child.stderr.on('data', (d) => (out += d))
+  const done = new Promise<number | null>((res) => child.on('close', (code) => res(code)))
+  try {
+    // After the push, and while the new version is still answering its first `--version`.
+    await waitFor(() => /version directory: /.test(out), { within: 30_000, describe: 'the install to start after the push' })
+    child.kill('SIGINT')
+    const code = await done
+    assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${out}`)
+    assert.doesNotMatch(out, /install is on v9\.9\.11/, 'the interrupt landed before the PATH check')
+    assert.notEqual(code, 0, out)
+    assert.match(out, PUBLIC)
+    assert.match(out, REPAIR)
+  } finally {
+    child.kill('SIGKILL')
+  }
+})
+
+test('#474 --install-only never arms the safeguard: its exit codes keep their meaning', (t) => {
+  // It is the repair, and it pushes nothing. Nothing on PATH stays the success it always was,
+  // and a failing install stays a plain failure rather than a claim that a release is public.
+  const m = machine(t, { migrated: true })
+  const bare = (process.env.PATH ?? '').split(':').filter((p) => !existsSync(join(p, 'conclave'))).join(':')
+  const none = spawnSync('sh', [SCRIPT, '--install-only'], { cwd: m.repo, env: { ...m.env, PATH: bare }, encoding: 'utf8' })
+  const noneOut = `${none.stdout}${none.stderr}`
+  assert.equal(none.status, 0, noneOut)
+  assert.match(noneOut, /nothing to update/)
+  assert.doesNotMatch(noneOut, /IS PUBLIC|repair it with/)
+
+  const broken = machine(t, { migrated: true, brokenNew: true })
+  const b = spawnSync('sh', [SCRIPT, '--install-only'], { cwd: broken.repo, env: broken.env, encoding: 'utf8' })
+  const bOut = `${b.stdout}${b.stderr}`
+  assert.equal(b.status, 1, bOut)
+  assert.match(bOut, /MISMATCH/)
+  assert.doesNotMatch(bOut, /IS PUBLIC|repair it with/)
 })
