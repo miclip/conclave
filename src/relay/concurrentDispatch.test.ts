@@ -1040,3 +1040,144 @@ test('a rotation candidate from a seat drained after an abort is recorded, and t
   const end = assertDrainedThenEnded(seen.events, from)
   assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
 })
+
+
+// ---------------------------------------------------------------------------
+// An abort that ANSWERS a rotation pause (#476).
+//
+// The opposite order to #471's: there the abort landed first and the candidate arrived during the
+// drain. Here the candidate is the pause the operator is shown, and the abort is their answer to
+// it, with another seat still mid-turn.
+//
+// Both tests began as MEASUREMENTS of the code as #476 found it, asserting what it did; they were
+// inverted by the fix, and the comments keep what was measured as the record of the defect.
+// ---------------------------------------------------------------------------
+
+test('an abort answering a rotation_candidate pause drains the seat still working before the run ends (#476)', async (t) => {
+  // Armed checks with the default `onDegradation: 'candidate'`, attended: the path that pauses.
+  const { relay, lead, alpha, beta } = await twoSeatRun(
+    tempRepo(t),
+    ['@seat seat-alpha: Slow work.\n@seat seat-beta: Quick work.', 'DONE', 'DONE'],
+    8,
+    { checks: ['exit 0'], seatReplies: { alpha: ['ack', 'ALPHA FINISHED', 'NONE', 'NONE'], beta: ['ack', 'BETA FINISHED', 'NONE', 'NONE'] } },
+  )
+  t.after(() => relay.stop())
+  // Turn 0 is the briefing. Alpha is held in its working turn; beta's working turn compacts, so
+  // ITS completion is the one assessed, and the candidate is raised while alpha is still held.
+  alpha.holdTurn = 1
+  beta.compactOnTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+
+  const pause = await run.untilPause()
+  assert.equal(pause?.reason, 'rotation_candidate', 'the candidate comes FIRST, and is the pause shown')
+  assert.match(relay.log.find((m) => m.text.startsWith('paused (rotation_candidate)'))?.text ?? '', /seat-beta compacted/)
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+
+  let returned = false
+  const aborting = run.abort('enough').then((o) => ((returned = true), o))
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+  // Measured before the fix: by this point `abort()` had RETURNED and the stream had ENDED with
+  // alpha still held mid-turn -- the loop returned from the rotation site instead of draining.
+  assert.equal(returned, false, 'abort still waits for the drain')
+  assert.equal(seen.events.some((e) => e.type === 'run_end'), false, 'the run is not over while a seat is working')
+  const from = seen.events.length
+
+  alpha.releaseTurn()
+  assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' }, 'the abort is what ends the run')
+  assert.equal(run.state, 'ended', 'and it is not paused again')
+  await waitFor('the subscription to end', seen.finished)
+  // Measured before the fix: alpha's working `turn_end` never reached the stream, and was refused
+  // after `run_end` (`droppedAfterEnd` 1).
+  const end = assertDrainedThenEnded(seen.events, from)
+  assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
+  assert.equal(relay.droppedAfterEnd, 0, 'nothing the draining seat said was refused')
+  assert.equal(seen.events.slice(from).some((e) => e.type === 'pause'), false, 'nobody is shown a pause after the abort')
+
+  // Measured before the fix: "the run ended with 1 seat turn(s) unfinished: t-1 -- their reports
+  // never reached the advisor", alpha's task left `running` and then stopping at `reported`, never
+  // graded or integrated -- and its report LOGGED as addressed to the advisor after that note,
+  // while the advisor never received it.
+  assert.deepEqual(lostTurnNotes(relay), [], 'nothing may be recorded as an unfinished turn')
+  const byId = Object.fromEntries(relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]))
+  assert.equal(byId['seat-alpha'], 'complete', 'the drained seat is graded and integrated')
+  // The seat whose pause was answered stops there, as a completion-site halt's seat does: the rest
+  // of ITS completion is skipped.
+  assert.equal(byId['seat-beta'], 'reported', 'the seat whose candidate was answered stops where the pause left it')
+  assert.ok(lead.received.some((m) => /ALPHA FINISHED/.test(m)), 'the advisor receives the drained report')
+})
+
+test('under onDegradation automatic, a seat assessed during an abort\'s drain is recorded and not rotated (#476)', async (t) => {
+  const lead = new FakeRotationSession('lead-1', 'lead', [
+    '@seat seat-alpha: Slow work.\n@seat seat-beta: Ask something.',
+    // A handoff, scripted so that a rotation that wrongly starts can also finish: the regression
+    // this guards is a rotation that COMPLETES on an ended run, which is what was measured.
+    '## BRIEF\nKeep the work moving.\n\n## STATE\nHalf done.\n\n## DECISIONS\n- none\n\n## EVIDENCE\nThe implementer says the check passes.\n\n## FILES\n- README.md\n\n## DISAGREEMENT\n- none\n\n## NEXT\nCarry on.',
+    'DONE',
+    'DONE',
+  ])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'ALPHA FINISHED', 'NONE', 'NONE'])
+  const alphaNext = new FakeRotationSession('alpha-2', 'alpha', ['CHECK 1: exit 0\n\nRead the files and ran the check. It matches.', 'NONE', 'NONE'])
+  const beta = new FakeRotationSession('beta-1', 'beta', ['ack', 'UNANSWERED: which storage should this use?', 'NONE', 'NONE'])
+  const registry = registryOf({ lead, alpha, beta })
+  // A second alpha for a replacement to be: the first create is the seat's own session.
+  const alphas = [alpha, alphaNext]
+  registry.get('alpha').create = async () => alphas.shift()!
+  const relay = await Relay.start({
+    registry,
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    implementers: [...SEATS],
+    maxAdvisorTurns: 8,
+    rotation: { checks: ['exit 0'], checkTimeoutMs: 30_000, onDegradation: 'automatic' },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1
+  alpha.compactOnTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+
+  // The abort lands FIRST here, on beta's question; alpha's compacted turn is assessed in the drain.
+  assert.equal((await run.untilPause())?.reason, 'implementer_unanswered')
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+  const aborting = run.abort('enough')
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined)
+  const leadBefore = lead.received.length
+  const from = seen.events.length
+  alpha.releaseTurn()
+
+  assert.deepEqual(await aborting, { reason: 'stopped', detail: 'enough' }, 'the abort is still what ends the run')
+  assert.equal(run.state, 'ended')
+  await waitFor('the subscription to end', seen.finished)
+  assertDrainedThenEnded(seen.events, from)
+
+  // The detector still ran and still counted: that population is evidence (#10).
+  assert.equal(relay.rotationWatch.assessments >= 1, true, 'the drained completion was assessed')
+  assert.equal(relay.rotationWatch.degradationsSeen, 1, 'and its degradation counted')
+
+  // Recorded, in the one form a late condition has, and not as a pause.
+  const late = lateHaltNotes(relay, 'rotation_candidate')
+  assert.equal(late.length, 1, `one note records the late assessment; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(late[0]!, /seat-alpha compacted/, 'carrying the assessment\'s own detail')
+  assert.match(late[0]!, /Not rotated/, 'and saying what was not done')
+  assert.equal(seen.events.slice(from).some((e) => e.type === 'pause'), false, 'nobody is shown a pause after the abort')
+
+  // Measured before the fix: the whole transaction ran after the run had ended -- `rotating
+  // seat-alpha` noted, alpha `quiesced -> rotating -> terminated`, the advisor sent "The implementer
+  // session is being replaced", alpha-2 created, accepted and seated, and one rotation record with
+  // intent `degradation_automatic`.
+  assert.equal(relay.log.some((m) => /^rotating seat-alpha/.test(m.text)), false, 'no rotation starts')
+  assert.deepEqual(alpha.transitions, [], 'the session in the seat is not quiesced or retired')
+  assert.equal(lead.received.slice(leadBefore).some((m) => /being replaced/.test(m)), false, 'no handoff turn is spent')
+  assert.deepEqual(alphas, [alphaNext], 'no replacement is created')
+  assert.equal(relay.participants.find((p) => p.id === 'seat-alpha')!.session, alpha, 'the seat keeps its session')
+  assert.equal(relay.rotationWatch.rotations, 0)
+  assert.deepEqual(relay.rotationRecords(), [], 'and nothing enters the record #10 reads')
+
+  // The drain itself is untouched: alpha's completion is processed and its report routed.
+  const byId = Object.fromEntries(relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]))
+  assert.equal(byId['seat-alpha'], 'complete')
+  assert.ok(lead.received.some((m) => /ALPHA FINISHED/.test(m)), 'the advisor receives the drained report')
+  assert.equal(relay.droppedAfterEnd, 0)
+})
