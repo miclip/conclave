@@ -49,6 +49,32 @@ jobs:
     # The margin is about 2.4x ON PURPOSE: a timeout that fires on a slow runner day is worse
     # than none, because the next person learns to rerun on red instead of reading it. If the
     # suite outgrows this, raise it against new measurements; do not tighten it to look precise.
+    #
+    # STILL CORRECT, AND STILL NOT ENOUGH (#479). The hang recurred twice more -- 2026-12-16 and
+    # 2026-12-18, both `macos-15-intel`, both cancelled at exactly 40m18s -- and the margin is not
+    # what is wrong. Measured across 42 attempts on that leg: median 14.9m, worst honest 17.4m,
+    # one 24.5m, and two that reached this cap. Raising it buys nothing, because both hangs were
+    # MUTE: the last test output was 5m09s and 5m56s into the step, then ~35 minutes of total
+    # silence, then the cancel. A 60-minute cap would have bought 55 minutes of silence. Do NOT
+    # raise this in response to another occurrence.
+    #
+    # #404 expected this cap to leave "a log whose tail is the test that was running". IT DOES
+    # NOT, and that is the part that was wrong rather than the bound: `--test-reporter=spec`
+    # buffers per FILE under `--test-concurrency`, so the tail is the last file to COMPLETE, not
+    # the one still running. Both cap hits end on the identical line -- `#285 the grace is 300ms
+    # unless CONCLAVE_EVEN_CONFIRM_GRACE_MS says otherwise` -- and each leaves one orphan `node`
+    # process behind at cleanup. After three occurrences the hanging test has never been named.
+    #
+    # So the naming is done by `--test-timeout=120000` in the `test` script instead: a hung test
+    # fails as itself, by name, in two minutes, while the other files keep running. 120s is 4.2x
+    # the slowest test ever observed here (28.4s, `codex: 4096 B arrives whole...`), so it cannot
+    # fire on a slow day. This cap stays as the backstop for what a per-test bound cannot catch --
+    # a wedged machine rather than a wedged test.
+    #
+    # ONE TRAP IF YOU READ THE TALLY: node reports a timed-out test as `cancelled`, not `fail`,
+    # so the summary says `fail 0` while listing it under "failing tests". The EXIT CODE is the
+    # authority (verified: exit 1). Anything grepping `ℹ fail N` to decide green would miss it --
+    # the same "cancelled is not a verdict" fault #404 is about, one level down.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
