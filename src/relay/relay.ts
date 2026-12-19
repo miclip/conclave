@@ -6175,6 +6175,30 @@ export class Relay {
     // into the population #10 treats as the proxy predicting degradation, and forged rows are
     // indistinguishable from evidence. This is the one call site that knows better, and it is
     // inside the class that owns the record.
+    //
+    // NOT on a run that has already ended (#476). An abort, or an earlier halt, settles the outcome
+    // while other seats are still in a turn, and a seat assessed in that drain used to be rotated
+    // for real -- measured: quiesced and retired, an advisor handoff turn spent, a fresh child
+    // started and accepted, and a `degradation_automatic` record written into the population #10
+    // reads, all after `run_end` had been decided. Nothing a replacement could do would change how
+    // the run ends.
+    //
+    // RECORDED rather than swallowed, which is #471's rule: the seat genuinely raised it. Through
+    // `#halt`, so it takes the one spelling a late condition already has -- `not put to anyone
+    // (...), arrived after the run ended (...)` -- rather than a second one, and NOT as a pause,
+    // which would read as a decision point an operator was shown and ignored. The assessment above
+    // has already run and been counted in `rotationWatch`; only the response is withheld.
+    // `candidates` is not moved: this branch never counted one, an automatic rotation being a
+    // response rather than a question.
+    if (this.#ended) {
+      const halted = await this.#halt(handle, {
+        subject: { reason: 'rotation_candidate', participant: impl.id },
+        candidate: { assessedAs: cls },
+        detail: `${detail}. Not rotated: the run had already ended, so no replacement was started.`,
+        evidence: verdict.evidence,
+      })
+      return halted ?? this.#acknowledge(impl, snap.compactionGeneration)
+    }
     const result = await this.#rotateSeatDeclaring(impl.id, detail, 'degradation_automatic')
     // Both outcomes that replaced the seat. `rotated_cleanup_failed` is a successful transfer
     // whose loser could not be confirmed dead, so there is nothing for the loop to decide and
@@ -9240,18 +9264,46 @@ export class Relay {
         // assessment was handed or one it produced. A run cannot end during the call by itself --
         // `abort()` on a running run only requests a stop, which the loop reads at its own points
         // -- so a run that is not ended before and is ended after was ended BY the call: an operator
-        // who answered this seat's rotation pause with abort, or `relay.stop()` under it. That
-        // return is the one this line has always made, and #471 does not change it. Whether an
-        // abort at a rotation pause should drain the other seats as the completion sites do is a
-        // separate question, and not this one.
+        // who answered this seat's rotation pause with abort, or `relay.stop()` under it.
         //
-        // The ORDER is untested, as distinct from the guard: moving this sample below the call
-        // leaves every test green, because in every scenario covered here the run has already
-        // ended before the assessment begins, so both readings agree. A test that could fail on
-        // the order would have to end the run DURING `#considerRotation`. Found by mutation.
+        // That second case used to RETURN from the loop, and #471 left it alone as a separate
+        // question. #476 answered it: it now drains, exactly as the completion-site halts above do
+        // -- `closing ??=` and on to the next completion, so the other seats still in a turn finish,
+        // are graded and integrated, and have their reports routed; the rest of THIS completion is
+        // skipped as the return skipped it. Measured before the change, an abort answering beta's
+        // rotation pause with alpha mid-turn ended the stream while alpha was still working:
+        // alpha's `turn_end` was refused after `run_end`, a lost-turn note was written, and alpha's
+        // report was then logged as addressed to the advisor, who never received it. An abort at a
+        // rotation pause is not a different kind of ending from an abort at any other pause, so it
+        // must not end differently.
+        //
+        // The two branches stay apart, and are not the same question: ended BEFORE the assessment
+        // (#471) means the outcome was handed to it, and the completion carries on to the end;
+        // ended BY it (#476) means this completion stops here and the others drain.
+        //
+        // One site for every way the assessment can end the run. The four `#halt`s inside
+        // `#considerRotation` that can pause -- the unarmed branch, the `candidate` branch, and the
+        // two rotation failures (`acceptance_unobservable` and any other rollback) -- all return
+        // through this line, so this one change covers them all. The fifth, the automatic path's
+        // late record, only ever runs on an ended run and so takes the branch above.
+        //
+        // The ORDER is tested, as distinct from the guard. It used to be untested -- every scenario
+        // ended the run before the assessment began, so both readings agreed, and moving this
+        // sample below the call left everything green. #476's test ends the run DURING
+        // `#considerRotation` (an abort answering this seat's own pause), where a sample taken
+        // after the call reads the abort as one handed in and carries the completion on instead
+        // of stopping it. Mutation-tested: moving the sample below the call fails that test, and
+        // with this line draining rather than returning it also fails TWO older ones that end the
+        // run from a rotation pause -- `run.test.ts`'s "aborting from a pause ends the run and does
+        // not take another turn", and `rotation.test.ts`'s "the operator populations reach the
+        // printed status surfaces distinguishably" (#75). Two, counted by running them: the other
+        // #75 tests in that file rotate without ending the run, so they never reach this line.
         const endedBefore = this.#ended
         const rotated = await this.#considerRotation(seat, report.prose, handle)
-        if (rotated && !endedBefore) return rotated
+        if (rotated && !endedBefore) {
+          closing ??= { kind: 'outcome', outcome: rotated }
+          continue advisor
+        }
 
         // The git side of the same boundary -- crossed now, or deferred to a reviewer's
         // verdict (#72). `crossAndSettle` is the boundary itself, unchanged in what it does;
