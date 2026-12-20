@@ -3074,8 +3074,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
           yellow(
             '  stdin reached EOF while the run was still going, so no further command can arrive. ' +
               'A redirect from a file, or a pipe from one echo, delivers everything and then closes. ' +
-              'Keep the write end open instead: `mkfifo ctl; tail -f /dev/null > ctl &` and start the ' +
-              'session with `< ctl`.',
+              'Keep the write end open instead: `mkfifo ctl; : > conclave-ctl-holder; ' +
+              'tail -f conclave-ctl-holder > ctl &` and start the session with `< ctl`. ' +
+              'The holder is findable by that name; cleanup aimed at `tail -f /dev/null` will not match it.',
           ),
         )
         if (opts.onControlChannelClosed) {

@@ -20,6 +20,13 @@ import { PassThrough, Writable } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { endAfterRunEnded } from '../testkit/afterRun.ts'
+import {
+  extractFifoRecipe,
+  killHolder as killFifoHolder,
+  readmeText,
+  renderedHelp,
+  startFifoRecipe,
+} from '../testkit/fifoRecipe.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import type { Verdict } from '../contract/outcome.ts'
@@ -6175,9 +6182,17 @@ test('#191 stdin closing mid-run says so, rather than looking like an operator w
   // followed exactly -- and what it used to recommend was `sleep 86400`, a holder with a
   // 24-hour fuse, on a tool whose runs have gone twelve hours. The property is pinned rather
   // than the spelling: no holder that exits on a timer, whatever it is called.
-  const holder = text.slice(text.indexOf('mkfifo ctl'), text.indexOf('mkfifo ctl') + 60)
-  assert.doesNotMatch(holder, /\bsleep\b|\btimeout\b/, `the printed holder must have no timer: ${holder}`)
-  assert.match(holder, /tail -f \/dev\/null > ctl/, 'the holder with no timer, named')
+  const printed = extractFifoRecipe(text, 'the EOF warning', { wrapped: true })
+  assert.doesNotMatch(printed.holder, /\bsleep\b|\btimeout\b/, `the printed holder must have no timer: ${printed.holder}`)
+  // ...and the SAME recipe the README and `conclave help` print (#489). Three surfaces print it,
+  // and an operator recovering from this warning has no reason to suspect the other two say
+  // something different. Compared as commands, so wrapping and comments do not count as drift.
+  for (const [where, other] of [
+    ['README.md', extractFifoRecipe(readmeText(), 'README.md')],
+    ['conclave help', extractFifoRecipe(renderedHelp(), 'conclave help')],
+  ] as const) {
+    assert.deepEqual(printed, other, `the EOF warning must print the recipe ${where} prints`)
+  }
 
   // ------------------------------------------------------------------------------------------
   // THE FORENSIC HALF, and it is kept apart from the presentation assertions above on purpose.
@@ -6417,8 +6432,8 @@ class SlowClosingSession extends FakeRotationSession {
 }
 
 /**
- * The recipe itself, driven end to end: a real fifo, a real `tail -f /dev/null` holder, and the
- * holder killed underneath a live run (#252).
+ * The recipe itself, driven end to end: a real fifo, the README's own holder run as printed, and
+ * the holder killed underneath a live run (#252, #489).
  *
  * The pipe test below proves the console reads its stream's EOF. It does NOT prove the thing an
  * operator is promised, because a `PassThrough` that a test ends is not a fifo whose holder was
@@ -6448,17 +6463,17 @@ test('#252 a real fifo: held while the holder lives, closed the moment it dies',
   if (process.platform === 'win32') return
 
   const dir = repo(t)
-  const fifo = join(dir, 'ctl')
-  execFileSync('mkfifo', [fifo])
 
-  // The holder exactly as the README and `conclave help` tell an operator to start one -- the
-  // command under test as much as the console is. `exec` so the process holding the write end is
-  // `tail` itself and killing it is what an operator's holder dying looks like, rather than a
-  // shell that might outlive its child.
-  const holder = spawn('sh', ['-c', `exec tail -f /dev/null > ${fifo}`], { stdio: 'ignore' })
+  // The holder exactly as the README tells an operator to start one, taken from the README and
+  // run as printed -- setup, `holder &`, `$!` -- so it is the command under test as much as the
+  // console is (#489). The pid is `$!`, the one an operator's `kill $holder` gets, and killing
+  // it is what an operator's holder dying looks like.
+  const recipe = extractFifoRecipe(readmeText(), 'README.md')
+  const fifo = join(dir, recipe.fifo)
+  const holderPid = await startFifoRecipe(dir, recipe)
   let holderAlive = true
   const killHolder = () => {
-    if (holderAlive) holder.kill('SIGKILL')
+    if (holderAlive) killFifoHolder(holderPid)
     holderAlive = false
   }
   t.after(killHolder)

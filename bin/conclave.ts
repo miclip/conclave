@@ -140,8 +140,10 @@ Driving conclave from an agent
   EOF while a run is still going tears that run down instead (control_channel_closed),
   so a redirect from a file or a pipe from one echo ends the run at its first pause. Use
   a fifo, hold the write end open, and close it yourself when you are done:
-      mkfifo ctl; tail -f /dev/null > ctl &   # a holder with no timer
-      holder=$!
+      mkfifo ctl; : > conclave-ctl-holder
+      tail -f conclave-ctl-holder > ctl &   # a holder with no timer
+      holder=$!                       # findable by that name; cleanup aimed at
+                                      # "tail -f /dev/null" will not match it
       conclave session "<goal>" --operator agent < ctl &
       echo '/continue' > ctl
       echo 'the next goal' > ctl      # a second run, same participants

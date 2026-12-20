@@ -7,11 +7,11 @@
  * got a hit three and a half hours after it had ended, and reported a wedge in a run that
  * finished cleanly in 26 minutes.
  *
- * What matches is not the fifo holder — `tail -f /dev/null` contains none of those words — but the
- * caller's own wrapper, since a shell carries its whole script in its command line. So the
- * warning has to say "do not use a process check at all", not "the holder outlives the run":
- * a reader who fixes only the fifo still gets the wrong answer. That distinction is the reason
- * this is pinned rather than left as prose, and it is asserted below.
+ * What matches is not the fifo holder — `tail -f conclave-ctl-holder` contains none of those
+ * words — but the caller's own wrapper, since a shell carries its whole script in its command
+ * line. So the warning has to say "do not use a process check at all", not "the holder
+ * outlives the run": a reader who fixes only the fifo still gets the wrong answer. That
+ * distinction is the reason this is pinned rather than left as prose, and it is asserted below.
  *
  * Same shape as #234 and #231: the correct answer was in the document and nothing pointed at it
  * from where the mistake is made.
@@ -25,9 +25,13 @@ import test from 'node:test'
 
 const README = readFileSync(join(import.meta.dirname, '..', '..', 'README.md'), 'utf8')
 
-/** The detached-run recipe and everything up to the next heading. */
+/**
+ * The detached-run recipe and everything up to the next heading. Found by the line that creates
+ * the fifo, not by the holder's spelling: the holder has been renamed (#252, #489) and this
+ * section's subject is liveness, not which process keeps the fifo open.
+ */
 function recipeSection(): string {
-  const at = README.indexOf('tail -f /dev/null > ctl &')
+  const at = README.search(/^mkfifo /m)
   assert.notEqual(at, -1, 'the README must still document the fifo recipe')
   const nextHeading = README.indexOf('\n#', at)
   return README.slice(at, nextHeading === -1 ? README.length : nextHeading)
@@ -41,8 +45,8 @@ test('#244 the fifo recipe warns against deriving liveness from a process check'
 })
 
 test('#244 the warning is about process checks generally, not about the fifo holder', () => {
-  // The correction that matters. `tail -f /dev/null > ctl` has the command line `tail -f
-  // /dev/null` and matches `pgrep -f 'conclave session'` on no system. Blaming the holder
+  // The correction that matters. The holder's command line is `tail -f conclave-ctl-holder`,
+  // and it matches `pgrep -f 'conclave session'` on no system. Blaming the holder
   // would send a reader to fix the recipe and leave them with the same wrong answer, because
   // what actually matches is their own wrapper.
   const section = recipeSection()

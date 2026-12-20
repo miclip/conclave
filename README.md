@@ -508,13 +508,16 @@ and then closes, and EOF while a run is still going tears that run down as
 `control_channel_closed`. Give it a fifo and hold the write end open:
 
 ```sh
-mkfifo ctl
-tail -f /dev/null > ctl &                             # holds it open; never exits on its own
+mkfifo ctl; : > conclave-ctl-holder
+tail -f conclave-ctl-holder > ctl &                   # holds it open; never exits on its own
 holder=$!                                             # so you can end the session later
 conclave session "<goal>" --checks "npm test" --operator agent < ctl > run.log 2>&1 &
 
 echo '/continue' > ctl                                # from any later shell
 ```
+
+The holder is findable as `tail -f conclave-ctl-holder`; cleanup aimed at `tail -f /dev/null`
+will not match it.
 
 The session outlives its run, as it does at a terminal. When a run ends, the session waits for
 the next goal, with the same participants, and does not exit on its own. End it yourself:
