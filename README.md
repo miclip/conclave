@@ -504,16 +504,29 @@ Commands arrive on stdin as lines: `/continue`, `/rotate`, `/abort`, `/checkpoin
 console.
 
 Stdin has to stay open. A redirect from a file, or a pipe from one `echo`, delivers everything
-and then closes — which ends the session at its first pause. Give it a fifo and hold the write
-end open:
+and then closes, and EOF while a run is still going tears that run down as
+`control_channel_closed`. Give it a fifo and hold the write end open:
 
 ```sh
 mkfifo ctl
 tail -f /dev/null > ctl &                             # holds it open; never exits on its own
+holder=$!                                             # so you can end the session later
 conclave session "<goal>" --checks "npm test" --operator agent < ctl > run.log 2>&1 &
 
 echo '/continue' > ctl                                # from any later shell
 ```
+
+The session outlives its run, as it does at a terminal. When a run ends, the session waits for
+the next goal, with the same participants, and does not exit on its own. End it yourself:
+
+```sh
+echo 'the next goal' > ctl                            # another run in the same session
+kill $holder                                          # EOF: the session ends, on the last run's outcome
+echo '/exit' > ctl                                    # or this, the same as at a terminal
+```
+
+A script that waits for the process to exit, or for `state` to read `ended`, waits until it does
+one of those.
 
 **Do not ask whether a run is alive with a process check.** `pgrep -f 'conclave session'` matches
 any shell, watcher or tool invocation whose own command line contains those words, and those
@@ -530,6 +543,8 @@ conclave status --json | jq -r '.state, .alive, .progress.state'
 # ended  false  abandoned   <- ended with a turn still open; the seat was cut off
 # running true  in_turn     <- working
 # running true  idle        <- alive and between turns; bound this one yourself
+# starting true idle        <- a run finished; the session waits for the next goal, and
+#                              .outcome says how that run ended
 ```
 
 Bound `state == "running" && progress.state == "idle"` if you want to catch a run that is alive

@@ -26,7 +26,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { main } from '../../bin/conclave.ts'
@@ -38,6 +38,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { listSessions, recordSession } from '../workspace/sessionRecord.ts'
 import { advisorTurnsLeftNotice } from './guardrails.ts'
 import { boundOf, DEFAULT_ADVISOR_TURNS, Relay, type RelayOptions } from './relay.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 function repo(t: TestContext): string {
   const dir = tempDir(t, 'conclave-advisor-turns')
@@ -94,14 +95,6 @@ async function quietly<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-function sink(): NodeJS.WritableStream {
-  return new Writable({
-    write(_c, _e, cb) {
-      cb()
-    },
-  })
-}
-
 /**
  * An advisor that never stops steering, so the run can only end on the bound.
  *
@@ -143,10 +136,16 @@ async function dispatchesUnder(t: TestContext, command: 'relay' | 'session', n: 
   try {
     // Both commands read `process.cwd()` as the run cwd and take no flag for it.
     process.chdir(dir)
+    const input = new PassThrough()
+    const screen = textSink()
     const code = await quietly(() =>
-      main(
-        [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', String(n)],
-        command === 'session' ? { registry, input: new PassThrough(), output: sink() } : { registry },
+      endAfterRunEnded(
+        main(
+          [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', String(n)],
+          command === 'session' ? { registry, input, output: screen.stream } : { registry },
+        ),
+        input,
+        { text: screen.text, dir },
       ),
     )
     assert.equal(code, 0, `conclave ${command} --rounds ${n} must succeed`)

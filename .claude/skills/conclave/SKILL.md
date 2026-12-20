@@ -17,6 +17,8 @@ conclave session "<goal>" --implementers "claude, claude"
 
 `session` keeps a pause open and waits for you. `relay` returns an outcome and ends at the first pause point, so a pause has nowhere to suspend to — **use `session` unless you specifically want a run that cannot be resumed.**
 
+**A session outlives its run.** Driven from a fifo, it does what it does at a terminal: when a run ends it waits for the next goal, with the same participants, and the process does not exit. `conclave status` reads `starting`, with the finished run's `outcome`. Write the next goal into the fifo for another run, or end the session yourself: close the fifo (kill the holder) or write `/exit`. Waiting for the process to exit, or for `state` to read `ended`, waits forever until you do. Closing the fifo while a run is still going is different: that run is torn down as `control_channel_closed`.
+
 `--dry-run` prints the plan and starts nothing. It is the answer to "is this invocation what I meant", and it costs a moment.
 
 **Ceilings put the intended shape of the run into the record.** `--rounds 6` is a claim about the work, not a budget: a run that hits a ceiling ends loudly and non-zero, so a stop is never mistaken for a finish. Set them because you have a view about how long the work should take. Absent means no limit, which is a real and sometimes correct choice.

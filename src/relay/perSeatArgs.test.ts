@@ -34,7 +34,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { main } from '../../bin/conclave.ts'
@@ -43,6 +43,7 @@ import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 /**
  * A registry whose agents hand out a QUEUE of sessions, recording the argv each seat got.
@@ -124,17 +125,20 @@ async function launchesFrom(
     process.chdir(repo)
     console.log = () => {}
     console.error = () => {}
-    const code = await main([front, 'give each seat its own model', ...flags], {
-      registry: registryOf(queues, handed),
-      // The console needs an input that stays open, so the session ends on its own terms
-      // rather than on EOF. Harmless to relay, which reads neither.
-      input: new PassThrough(),
-      output: new Writable({
-        write(_c, _e, cb) {
-          cb()
-        },
+    // The console outlives its run and ends at EOF (#472), so the input is ended -- after the
+    // run's own ending, never before it, or the run would be torn down as a lost control channel
+    // rather than finish. Harmless to relay, which reads neither.
+    const input = new PassThrough()
+    const screen = textSink()
+    const code = await endAfterRunEnded(
+      main([front, 'give each seat its own model', ...flags], {
+        registry: registryOf(queues, handed),
+        input,
+        output: screen.stream,
       }),
-    })
+      input,
+      { text: screen.text, dir: repo },
+    )
     return { code, handed }
   } finally {
     console.log = log

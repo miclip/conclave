@@ -22,11 +22,13 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { PassThrough } from 'node:stream'
 import type { AgentSession } from '../contract/session.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { runSession } from './session.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
+import { resolveSession } from '../workspace/sessionRecord.ts'
 
 const CAPS = {
   readinessSignal: 'unknown' as const,
@@ -135,6 +137,26 @@ export async function runDemo(opts: { record?: string | undefined }): Promise<nu
   }, 700)
   ticker.unref()
 
+  // At a terminal the demo is a console like any other: it outlives its run and you leave with
+  // /exit. Without one there is nobody to type /exit, and since #472 a console with a held input
+  // outlives its run too -- so a demo launched from a script would wait forever for an EOF its
+  // caller may never send. It supplies its own input instead and ends it AFTER the run has
+  // recorded its outcome, never before: an input that was already closed, the obvious shortcut,
+  // would arrive while the run is still going and tear it down as `control_channel_closed`.
+  // Read from the record rather than the screen, so what the demo renders is untouched.
+  const piped = process.stdin.isTTY !== true
+  const input = piped ? new PassThrough() : undefined
+  let watching: NodeJS.Timeout | undefined
+  if (input) {
+    watching = setInterval(() => {
+      const found = resolveSession(work)
+      if ('session' in found && found.session.status.outcome !== undefined && found.session.status.state !== 'running') {
+        clearInterval(watching)
+        input.end()
+      }
+    }, 100)
+  }
+
   const code = await runSession({
     cwd: work,
     goal: 'Trace how a report is read from the transcript and report before editing.',
@@ -146,7 +168,9 @@ export async function runDemo(opts: { record?: string | undefined }): Promise<nu
     registry,
     progressEveryMs: 2_500,
     ...(opts.record ? { record: opts.record } : {}),
+    ...(input ? { input } : {}),
   })
   clearInterval(ticker)
+  clearInterval(watching)
   return code
 }

@@ -135,12 +135,17 @@ Driving conclave from an agent
   recorded, and writes the entries directly if the prompts did not take. Only if all of
   that fails do you need "config install --trust", which records them with no TUI at all.
 
-  Keep stdin OPEN and write commands as lines. Closing it ends the session once its
-  current run finishes, so a redirect from a file or a pipe from one echo ends the run at
-  its first pause. Use a fifo and hold the write end open:
+  Keep stdin OPEN and write commands as lines. The session outlives its run: when a run
+  ends it waits for the next goal, and it ends only when stdin closes or /exit arrives.
+  EOF while a run is still going tears that run down instead (control_channel_closed),
+  so a redirect from a file or a pipe from one echo ends the run at its first pause. Use
+  a fifo, hold the write end open, and close it yourself when you are done:
       mkfifo ctl; tail -f /dev/null > ctl &   # a holder with no timer
+      holder=$!
       conclave session "<goal>" --operator agent < ctl &
       echo '/continue' > ctl
+      echo 'the next goal' > ctl      # a second run, same participants
+      kill $holder                    # or echo /exit > ctl: ends the session
     /continue /rotate /abort        answer a pause. /rotate REQUIRES a reason and records it
                                     — unless the pause is a rotation candidate, where taking
                                     it is agreement, so the record keeps the proxy's own

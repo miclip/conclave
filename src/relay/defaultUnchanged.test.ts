@@ -16,7 +16,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { AsyncQueue } from '../adapters/asyncQueue.ts'
@@ -35,6 +35,7 @@ import type { CreateParticipantContext, ResolvedParticipant } from '../registry/
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { Relay } from './relay.ts'
 import { worktreePaths } from './subagents.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 const CLI = readFileSync(join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts'), 'utf8')
 const RELAY = readFileSync(join(import.meta.dirname, 'relay.ts'), 'utf8')
@@ -265,17 +266,12 @@ async function stdoutOf(work: () => Promise<number>): Promise<string> {
   return lines.join('\n')
 }
 
-/** A console input that stays open, so the session ends on its own terms rather than on EOF. */
+/**
+ * A console input the test ends itself. The console outlives its run and ends at EOF (#472), so
+ * every caller ends this through `endAfterRunEnded` -- after the run's own ending, never before.
+ */
 function idleInput(): PassThrough {
   return new PassThrough()
-}
-
-function sink(): NodeJS.WritableStream {
-  return new Writable({
-    write(_c, _e, cb) {
-      cb()
-    },
-  })
 }
 
 /**
@@ -718,7 +714,7 @@ const DECLARED: Record<string, string> = {
     'The sentence is repaired rather than left standing, on this entry’s own rule. Everything ' +
     'else above is still true: the three readings, the wording, the event count as an input, and ' +
     'the pause menu’s `wait` option, which still asks reportsChildOnCpu. No assertion in this ' +
-    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1890). ' +
+    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1883). ' +
     'Covered in src/outcomes/liveness.test.ts on the reported numbers, and end to end through ' +
     'the console’s refusal path in src/repl/session.test.ts.',
   'a paused run keeps measuring the child, and its evidence says when it was measured (#101)':
@@ -1966,7 +1962,7 @@ const DECLARED: Record<string, string> = {
     'asserted rather than rediscovered. The stream assertions in the other two console tests ' +
     'remain a regression guard against a future re-split rather than coverage of this line. ' +
     '`sessions --json` NEEDED NO CHANGE, and #266 asking for one is the stale half of it: the ' +
-    'listing spreads the whole status document (bin/conclave.ts:1494), so an outcome written by ' +
+    'listing spreads the whole status document (bin/conclave.ts:1499), so an outcome written by ' +
     'either front-end has always appeared there. The reason was missing because no run had one ' +
     'to record, not because the listing was narrower than `status`. Same for the issue\'s second ' +
     'detail: `abandoned` is on both paths, and it is ADDED rather than spread on this one ' +
@@ -2049,9 +2045,30 @@ const DECLARED: Record<string, string> = {
     'days v0.5.76 was released and not installed. Equal, ahead, unparseable, not a repository, ' +
     'no git, a failing or hung git: all silent, and a development launch -- every launch here -- ' +
     'never runs git at all, so the default run is unchanged by it. Proved in the same two files.',
+  'a piped console outlives its run and ends at EOF (#472)':
+    'THE REASON, in one sentence: an agent driving the documented fifo got one task per session ' +
+    'and paid for a fresh pair of participants for the second, because a console reading a ' +
+    'stream ended with its first run. WHAT AN OBSERVER SEES CHANGE, which is why this is ' +
+    'declared: a non-interactive console whose run has ended now writes `state: starting` with ' +
+    "that run's `outcome` -- the document a terminal console has always written between runs -- " +
+    'and reaches `state: ended` only when its input reaches EOF or `/exit` arrives. It used to ' +
+    'go straight to `ended` at the end of the first run. A poller waiting for `ended` therefore ' +
+    'waits until the operator ends the session, and the README, USAGE and skill say so. ' +
+    'THE SHAPE PIN IS UNTOUCHED: no key is added or removed at any depth, `starting` is an ' +
+    'existing value of `state` that the interactive console already produced, and the ended and ' +
+    'paused key sets above are asserted unchanged. What changed is WHEN the piped console ' +
+    'writes values it already wrote. NOT CHANGED: EOF while a run is going is still #191\'s ' +
+    '`control_channel_closed` / `control_channel_closed_on_answer`; the exit code is still 0 ' +
+    "for every ending (that mapping is #461's) and is now read off the LAST run; a default " +
+    '`relay` run reads no stdin and is untouched; an interactive console is untouched. ' +
+    'Every test that drives the console from a stream now ends its input through ' +
+    '`endAfterRunEnded` (src/testkit/afterRun.ts), which waits for the run\'s own summary and ' +
+    'FAILS if the record says the run was torn down by its control channel instead -- so the ' +
+    'repair could not silently turn those tests into tests of #191. No assertion in this file ' +
+    'was relaxed.',
 }
 
-test('DECLARED contains exactly the routing, pause-resolution, attribution, ceiling-flag, seat-flag, seat-status, launch-record, flag-reader, integration-check, per-seat-rotation, reviewer, resume-guard, mixed-liveness, timestamped-liveness, model-validation, executable-preflight, compaction-survival, rotation-reporting, send-precondition, process-tree-liveness, ceiling-reporting, record-heartbeat, rotation-intent, console-dry-run, flag-reconciliation, paused-time, advisor-targeting, silence-timeout, launch-bounds, origin-reconciliation, capability-briefing, candidate-class, run-progress, blocked-rollup, check-timeout, goal-file, checkpoint, control-channel-ending, unmeasured-liveness and install-notice entries', () => {
+test('DECLARED contains exactly the routing, pause-resolution, attribution, ceiling-flag, seat-flag, seat-status, launch-record, flag-reader, integration-check, per-seat-rotation, reviewer, resume-guard, mixed-liveness, timestamped-liveness, model-validation, executable-preflight, compaction-survival, rotation-reporting, send-precondition, process-tree-liveness, ceiling-reporting, record-heartbeat, rotation-intent, console-dry-run, flag-reconciliation, paused-time, advisor-targeting, silence-timeout, launch-bounds, origin-reconciliation, capability-briefing, candidate-class, run-progress, blocked-rollup, check-timeout, goal-file, checkpoint, control-channel-ending, unmeasured-liveness, install-notice and piped-console-lifetime entries', () => {
   assert.deepEqual(Object.keys(DECLARED), [
     'deny-only project configuration for capabilities and commands',
     'implementer_unanswered -> advisor',
@@ -2096,6 +2113,7 @@ test('DECLARED contains exactly the routing, pause-resolution, attribution, ceil
     'status.outcome.reason gains the two control-channel endings (#266)',
     'a child no `ps` could read is `unmeasured`, not `gone`, and the record says which (#323)',
     'the launch says when the shared install moved under it, and which build a fresh machine is on (#356)',
+    'a piped console outlives its run and ends at EOF (#472)',
   ])
 })
 
@@ -2124,12 +2142,18 @@ async function createsFromBothClis(t: TestContext, extra: string[]): Promise<Rec
     )
     try {
       process.chdir(repo)
+      const input = idleInput()
+      const screen = textSink()
       const code = await quietly(() =>
-        main(
-          [front, 'a default goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2', ...extra],
-          front === 'relay'
-            ? { registry, installLaunch: UNCHANGED_INSTALL }
-            : { registry, input: idleInput(), output: sink(), installLaunch: UNCHANGED_INSTALL },
+        endAfterRunEnded(
+          main(
+            [front, 'a default goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2', ...extra],
+            front === 'relay'
+              ? { registry, installLaunch: UNCHANGED_INSTALL }
+              : { registry, input, output: screen.stream, installLaunch: UNCHANGED_INSTALL },
+          ),
+          input,
+          { text: screen.text, dir: repo },
         ),
       )
       assert.equal(code, 0, `a ${front} run must succeed`)
@@ -2270,13 +2294,19 @@ async function seatsFromSessionCli(t: TestContext): Promise<{ creates: CreateRec
   try {
     process.chdir(repo)
     cwd = process.cwd()
+    const input = idleInput()
+    const screen = textSink()
     const code = await quietly(() =>
-      main(['session', 'a default goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2'], {
-        registry,
-        input: idleInput(),
-        output: sink(),
-        installLaunch: UNCHANGED_INSTALL,
-      }),
+      endAfterRunEnded(
+        main(['session', 'a default goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2'], {
+          registry,
+          input,
+          output: screen.stream,
+          installLaunch: UNCHANGED_INSTALL,
+        }),
+        input,
+        { text: screen.text, dir: repo },
+      ),
     )
     assert.equal(code, 0, 'a default console run must succeed')
   } finally {
@@ -2289,7 +2319,7 @@ async function seatsFromSessionCli(t: TestContext): Promise<{ creates: CreateRec
  * The two machine-readable documents a default run actually emits.
  *
  * Both come out of one `relay --json` run in a temporary repository, through the production
- * call sites: the report is what `bin/conclave.ts:2728` prints, and the status record is what
+ * call sites: the report is what `bin/conclave.ts:2733` prints, and the status record is what
  * `recordSession` wrote during that same run, read back by `main(['status', '--json'])` --
  * and this fixture's only session has ended, so the no-id fallback selects it from
  * `process.cwd()`. The record has to have been written where an operator would look for it.
@@ -2333,7 +2363,7 @@ async function defaultRunDocuments(t: TestContext): Promise<{ report: unknown; s
  * blind to that subtree is claiming more than it checks.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1890
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1883
  * with the same object -- a `RunPause` the run handle raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2644,7 +2674,7 @@ async function provoke(
  * The status document of a run paused for one given reason.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1890
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1883
  * with the same object -- a `RunPause` the relay raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2845,7 +2875,7 @@ test('default run works in the run cwd and creates no worktree', async (t) => {
     assert.equal(c.cwd, fromCli.cwd, `the session CLI must create ${c.id} in the run cwd`)
   }
 
-  // The relay CLI passes process.cwd() as the run cwd: bin/conclave.ts:2621-2623.
+  // The relay CLI passes process.cwd() as the run cwd: bin/conclave.ts:2626-2628.
   // The relay hands that same cwd to each participant adapter: src/relay/relay.ts:2766-2772.
   // The cwd getter simply returns the option: src/relay/relay.ts:2455-2457.
   assert.match(relay, /cwd:\s*process\.cwd\(\)/, 'relay block must start in process.cwd')

@@ -25,7 +25,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { main } from '../../bin/conclave.ts'
@@ -34,6 +34,7 @@ import type { CreateParticipantContext, ResolvedParticipant } from '../registry/
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 /** What the front-end asked the registry to build, and where. */
 interface CreateRecord {
@@ -100,14 +101,6 @@ function tempRepo(t: TestContext): string {
   return dir
 }
 
-function sink(): NodeJS.WritableStream {
-  return new Writable({
-    write(_c, _e, cb) {
-      cb()
-    },
-  })
-}
-
 /**
  * One front-end invocation, in a fresh repository, with its prose swallowed.
  *
@@ -131,12 +124,13 @@ async function runCli(
     cwd = process.cwd()
     console.log = () => {}
     console.error = () => {}
-    const code = await main(argv, {
-      registry,
-      // Harmless to the relay command, which reads neither. The console needs an input that
-      // stays open, so the session ends on its own terms rather than on EOF.
-      input: new PassThrough(),
-      output: sink(),
+    // Harmless to the relay command, which reads neither. The console outlives its run and ends
+    // at EOF (#472), so the input is ended -- after the run's own ending, never before it.
+    const input = new PassThrough()
+    const screen = textSink()
+    const code = await endAfterRunEnded(main(argv, { registry, input, output: screen.stream }), input, {
+      text: screen.text,
+      dir: repo,
     })
     return { code, creates, cwd }
   } finally {

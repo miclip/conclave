@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
+import { endAfterRunEnded } from '../testkit/afterRun.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import type { Verdict } from '../contract/outcome.ts'
@@ -346,6 +347,72 @@ test('a session runs to completion and reports the outcome', async (t) => {
   )
 })
 
+test('#472 a piped console outlives its run: two goals through one held input, served by the same participant sessions', async (t) => {
+  // What #472 said was impossible. A console driven from a stream used to end with its first run,
+  // so an agent holding a fifo open got one task per session and paid for a fresh pair of
+  // participants -- losing what the first pair had in context -- for the second.
+  //
+  // So the property is not "two runs happened". It is that the SAME two sessions served both:
+  // each agent is launched once, and the one session object it produced is the one that received
+  // the second goal. A console that quietly relaunched its seats between runs would satisfy a
+  // weaker reading of this test and fail the issue's actual complaint.
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const advisor = new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE', 'Now the second thing.', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it.', 'Did the second thing.'])
+  const launches: string[] = []
+  const FIRST = 'Keep the work moving.'
+  const SECOND = 'Now do the second thing.'
+  const running = runSession({
+    cwd: dir,
+    goal: FIRST,
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 3,
+    checks: [],
+    // ONE session per agent and no more: a relaunch would find the queue empty and throw, and the
+    // launch log below says so even if that throw were swallowed somewhere on the way.
+    registry: registryOf({ codex: [advisor], claude: [impl] }, (agent) => launches.push(agent)),
+    input,
+    output: out.stream,
+  })
+  // The second goal is typed only once the first run has visibly ended -- the console is back at
+  // its prompt, which is the moment an operator at a terminal would type it.
+  const finished = endAfterRunEnded(running, input, { text: out.text, dir, runs: 2 })
+  await untilText('the first run to end', out.text, /run ended: done/)
+  input.write(`${SECOND}\n`)
+  assert.equal(await finished, 0)
+
+  // Both runs reached their own ending, on the record rather than the render.
+  const ends = events(dir).filter((e) => e['type'] === 'run_end')
+  assert.deepEqual(
+    ends.map((e) => e['reason']),
+    ['done', 'done'],
+    'two runs, each ending on its own terms, in one session',
+  )
+  // THE SAME PARTICIPANTS. Launched once each...
+  assert.deepEqual(launches.sort(), ['claude', 'codex'], `each seat launched exactly once: ${launches.join(', ')}`)
+  // ...and the session objects launched for the first goal are the ones the second goal reached.
+  assert.ok(
+    advisor.received.some((m) => m.includes(FIRST)),
+    'the advisor session received the first goal',
+  )
+  assert.ok(
+    advisor.received.some((m) => m.includes(SECOND)),
+    `the SAME advisor session received the second goal, rather than a fresh one: ${advisor.received.join(' | ')}`,
+  )
+  assert.ok(
+    impl.received.some((m) => m.includes('Now the second thing.')),
+    `the SAME implementer session was instructed in the second run: ${impl.received.join(' | ')}`,
+  )
+  // The record ends on the LAST run's outcome, which is the one a session with several reports.
+  const found = resolveSession(dir)
+  assert.ok('session' in found)
+  assert.equal(found.session.status.outcome?.reason, 'done')
+  assert.equal(found.session.status.state, 'ended')
+})
+
 test('the console prefers a counted subagent to a guessed one, and keeps the guess until one is counted', async (t) => {
   // `⋯ implementer 2m39s · wait_agent` was the whole of what an operator saw during a
   // delegating turn. The name list improved that to "waiting on a subagent (wait_agent)", which
@@ -361,24 +428,29 @@ test('the console prefers a counted subagent to a guessed one, and keeps the gue
   impl.toolsPerTurn = ['wait_agent']
   impl.subagentsPerTurn = 2
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    // Every event prints. The default throttle is 10s, which on a fixture that finishes in
-    // milliseconds means the FIRST label per participant is the only one ever written -- so the
-    // test would be asserting on the guess and never reach the count.
-    progressEveryMs: 0,
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [impl],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      // Every event prints. The default throttle is 10s, which on a fixture that finishes in
+      // milliseconds means the FIRST label per participant is the only one ever written -- so the
+      // test would be asserting on the guess and never reach the count.
+      progressEveryMs: 0,
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   const text = out.text()
@@ -399,21 +471,26 @@ test('with nothing counted the console shows exactly what it always did', async 
   const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])
   impl.toolsPerTurn = ['wait_agent']
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    progressEveryMs: 0,
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [impl],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      progressEveryMs: 0,
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   assert.match(out.text(), /waiting on a subagent \(wait_agent\)/)
   assert.ok(!/subagents? running/.test(out.text()), 'nothing was counted, so nothing may be reported as counted')
@@ -441,21 +518,26 @@ test("a turn's subagents are dropped with the turn, not carried into the next on
     }
   }
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    progressEveryMs: 0,
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [impl],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      progressEveryMs: 0,
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   const text = out.text()
@@ -476,22 +558,27 @@ test('a session registers its hooks in the project, for the CLIs it will actuall
   // session never launches.
   const dir = repo(t)
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'claude',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      claude: [
-        new FakeRotationSession('advisor', 'claude', ['Do it.', 'DONE']),
-        new FakeRotationSession('impl', 'claude', ['ack', 'Did it.']),
-      ],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'claude',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        claude: [
+          new FakeRotationSession('advisor', 'claude', ['Do it.', 'DONE']),
+          new FakeRotationSession('impl', 'claude', ['ack', 'Did it.']),
+        ],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   assert.equal(existsSync(join(dir, '.claude', 'settings.json')), true, 'the project gets Claude hooks')
   assert.equal(existsSync(join(dir, '.codex', 'hooks.json')), false, 'and no sidecar for an unused CLI')
@@ -513,25 +600,30 @@ test('a bypass config reaches the launch, and the console says so', async (t) =>
 
   const launched: Record<string, string[] | undefined> = {}
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    registry: registryOf(
-      {
-        codex: [slow('advisor', 'codex', ['DONE'])],
-        claude: [slow('impl', 'claude', ['ack'])],
-      },
-      (agent, args) => {
-        launched[agent] = args
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      registry: registryOf(
+        {
+          codex: [slow('advisor', 'codex', ['DONE'])],
+          claude: [slow('impl', 'claude', ['ack'])],
+        },
+        (agent, args) => {
+          launched[agent] = args
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   assert.deepEqual(launched['codex'], ['--dangerously-bypass-approvals-and-sandbox'])
   assert.deepEqual(launched['claude'], ['--dangerously-skip-permissions'])
@@ -548,26 +640,31 @@ test('#316 an agent operator is told a non-bypassed Codex seat may pause, and wh
   // apart from "never launched", which would leave the key absent.
   const launched: Record<string, { args: string[] | undefined }> = {}
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    operator: 'agent',
-    rounds: 2,
-    checks: [],
-    registry: registryOf(
-      {
-        codex: [slow('advisor', 'codex', ['DONE'])],
-        claude: [slow('impl', 'claude', ['ack'])],
-      },
-      (agent, args) => {
-        launched[agent] = { args }
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      operator: 'agent',
+      rounds: 2,
+      checks: [],
+      registry: registryOf(
+        {
+          codex: [slow('advisor', 'codex', ['DONE'])],
+          claude: [slow('impl', 'claude', ['ack'])],
+        },
+        (agent, args) => {
+          launched[agent] = { args }
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const text = out.text()
   const lines = text.split('\n').filter((l) => /may pause under --operator agent/.test(l))
@@ -597,20 +694,25 @@ test('#316 an agent operator is told a non-bypassed Codex seat may pause, and wh
 test('#316 two Codex seats share one notice line', async (t) => {
   const dir = repo(t)
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'codex',
-    operator: 'agent',
-    rounds: 2,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['DONE']), slow('impl', 'codex', ['ack'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'codex',
+      operator: 'agent',
+      rounds: 2,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['DONE']), slow('impl', 'codex', ['ack'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const lines = out.text().split('\n').filter((l) => /may pause under --operator agent/.test(l))
   assert.equal(lines.length, 1, `aggregated, like the bypass banner:\n${out.text()}`)
@@ -627,21 +729,26 @@ test('#316 the notice is silent for a bypassed Codex seat, and for a human opera
   const run = async (operator: 'human' | 'agent', config?: string) => {
     if (config !== undefined) writeFileSync(join(dir, '.conclave', 'config.json'), config)
     const out = collect()
-    const code = await runSession({
-      cwd: dir,
-      goal: 'Keep the work moving.',
-      lead: 'codex',
-      implementer: 'claude',
-      operator,
-      rounds: 2,
-      checks: [],
-      registry: registryOf({
-        codex: [slow('advisor', 'codex', ['DONE'])],
-        claude: [slow('impl', 'claude', ['ack'])],
+    const input = script([])
+    const code = await endAfterRunEnded(
+      runSession({
+        cwd: dir,
+        goal: 'Keep the work moving.',
+        lead: 'codex',
+        implementer: 'claude',
+        operator,
+        rounds: 2,
+        checks: [],
+        registry: registryOf({
+          codex: [slow('advisor', 'codex', ['DONE'])],
+          claude: [slow('impl', 'claude', ['ack'])],
+        }),
+        input,
+        output: out.stream,
       }),
-      input: script([]),
-      output: out.stream,
-    })
+      input,
+      { text: out.text, dir },
+    )
     assert.equal(code, 0)
     return out.text()
   }
@@ -677,17 +784,22 @@ test('#177 a bypassed seat reports the permission as taken, not as one to answer
   }
 
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   // Still printed: something reached the permission path and that stays visible. What it must
@@ -730,18 +842,23 @@ test('#320 the console tells the relay which seats are bypassed, and the record 
   }
 
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    runLog: log,
-    registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      runLog: log,
+      registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   assert.match(out.text(), /permission auto-allowed \(bypass\)/, 'the seat fired and the console saw it')
 
@@ -822,17 +939,22 @@ test('#177 a seat that is NOT bypassed still asks, and now says what for', async
   }
 
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      registry: registryOf({ codex: [slow('advisor', 'codex', ['DONE'])], claude: [impl] }),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   assert.match(out.text(), /needs a permission decision for Bash/)
@@ -1058,11 +1180,12 @@ test('a pause is rendered with its evidence and the operator resumes it', async 
     input: input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the pause to be rendered', out.text, /● paused rotation_candidate/)
   input.write('/state\n')
   await untilText('/state to answer', out.text, /run: paused|run: running/)
   input.write('/continue\n')
-  assert.equal(await running, 0)
+  assert.equal(await afterRun, 0)
 
   const text = out.text()
   // CONTENT off the record. `untilText` above waits on `● paused rotation_candidate`, and that
@@ -1091,20 +1214,25 @@ test('an addressed line is queued, restricted, and reported as such', async (t) 
   const dir = repo(t)
   const impl = slow('impl', 'claude', ['ack', 'Did it.', 'And again.'])
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 4,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])],
-      claude: [impl],
+  const input = script(['>implementer touch nothing under src/adapters', '/audit'], 300)
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 4,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script(['>implementer touch nothing under src/adapters', '/audit'], 300),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const text = out.text()
   // Queued, not delivered mid-turn — the console says which, rather than implying the
@@ -1127,20 +1255,25 @@ test('narration streams to the human, and only the report is shown going to the 
   impl.narrate(["I'll start by finding the relevant code.", 'Now the guard report shape.'], 'Done. guard --json is in.')
   const out = collect()
 
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [impl],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const text = out.text()
 
@@ -1175,21 +1308,26 @@ test('narration streams to the human, and only the report is shown going to the 
 test('the banner names the participants, the checks and the colour legend', async (t) => {
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: ['npm test'],
-    version: '9.9.9',
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: ['npm test'],
+      version: '9.9.9',
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   const text = out.text()
   assert.match(text, /conclave 9\.9\.9/)
   assert.match(text, /advisor codex/)
@@ -1204,24 +1342,29 @@ test('the banner says what bounds the run, between the cwd and the rotation line
   // thing it did not say, and it is the thing that decides when the run stops.
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    // The two the issue is about, together: the one that bounds the advisor and the one an
-    // operator reaches for believing it does.
-    ceilings: { maxTurns: 40 },
-    checks: [],
-    version: '9.9.9',
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      // The two the issue is about, together: the one that bounds the advisor and the one an
+      // operator reaches for believing it does.
+      ceilings: { maxTurns: 40 },
+      checks: [],
+      version: '9.9.9',
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   const text = out.text()
   const ceilings = text.split('\n').find((l) => l.includes('ceilings:'))
   assert.ok(ceilings, 'the banner must carry a ceilings line')
@@ -1246,20 +1389,25 @@ test('with no checks the console reads as a possible mistake, not a statement of
   // indistinguishable from never passing one. It has cost two sessions their rotation.
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.match(out.text(), /pass --checks/)
 })
 
@@ -1269,20 +1417,25 @@ test('typed instructions queue visibly and are listed on demand', async (t) => {
   const dir = repo(t)
   const impl = slow('impl', 'claude', ['ack', 'Did it.', 'And again.'])
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])],
-      claude: [impl],
+  const input = script(['>implementer touch nothing under src/adapters', '/queue'], 200)
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])],
+        claude: [impl],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script(['>implementer touch nothing under src/adapters', '/queue'], 200),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   const text = out.text()
   assert.match(text, /touch nothing under src\/adapters/)
   assert.match(text, /delivered at the next exchange/)
@@ -1483,17 +1636,22 @@ test('an address and a path compose: >advisor read @path', async (t) => {
   const impl = slow('impl', 'claude', ['ack', 'Did it.', 'And again.'])
   const advisor = slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({ codex: [advisor], claude: [impl] }),
-    input: script(['>implementer read @src/relay/relay.ts and report'], 250),
-    output: out.stream,
-  })
+  const input = script(['>implementer read @src/relay/relay.ts and report'], 250)
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({ codex: [advisor], claude: [impl] }),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
 
   const sent = impl.received.find((m) => m.includes('read @src/relay/relay.ts'))
   assert.ok(sent, `the path should reach the participant intact:\n${impl.received.join('\n---\n')}`)
@@ -1556,20 +1714,25 @@ test('a delivered message becomes a turn in the transcript, not a note about one
   // being read CHANGES it, and the change has to be visible.
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [slow('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script(['also check the error path'])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [slow('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script(['also check the error path']),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   // PRESENTATION. The queue confirmation is a console-only notice — nothing records that the
   // operator was told — so it is asserted where it is drawn, at CONSOLE_COLUMNS.
   assert.match(out.text(), /queued for everyone/)
@@ -1826,6 +1989,7 @@ test('the console prints the targeting reading, and on truncated-only evidence i
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   t.after(async () => {
     input.end()
     await running
@@ -1833,7 +1997,7 @@ test('the console prints the targeting reading, and on truncated-only evidence i
 
   await untilText('the pause on the advisor turn', out.text, /paused/)
   input.write('/continue\n')
-  assert.equal(await running, 0)
+  assert.equal(await afterRun, 0)
 
   // PRESENTATION, at CONSOLE_COLUMNS: this is a console-only line -- no record carries the
   // summary -- so the claim belongs here. The word is short enough that no wrap can fall inside
@@ -1870,6 +2034,7 @@ test('another timeout on the still-running turn is shown as the turn still runni
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
 
   await untilText('the pause to be printed', out.text, /paused/)
   // The watchdog fires a second time on the same still-running turn. The line must say the
@@ -1903,7 +2068,7 @@ test('another timeout on the still-running turn is shown as the turn still runni
   assert.doesNotMatch(replacement, /turn ended/, 'another timeout on the still-running turn does not say the turn ended')
 
   input.write('/continue\n')
-  assert.equal(await running, 0)
+  assert.equal(await afterRun, 0)
 })
 
 /**
@@ -2037,20 +2202,25 @@ test('the terminal title tracks what the session wants from the operator', async
   const out = collect()
   // A title is only written to a real terminal; nothing else about this run is a TTY.
   ;(out.stream as unknown as { isTTY: boolean }).isTTY = true
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const titles = [...out.text().matchAll(/\x1b\]0;([^\x07]*)\x07/g)].map((m) => m[1] ?? '')
   assert.ok(titles.length > 0, 'the console must set a title at a terminal')
@@ -2069,20 +2239,25 @@ test('the terminal title tracks what the session wants from the operator', async
 test('no title escape reaches a stream that is not a terminal', async (t) => {
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.ok(!out.text().includes('\x1b]0;'), 'a piped run must not leak an OSC title sequence')
 })
 
@@ -2157,20 +2332,25 @@ process.exit(await runSession({ cwd: ${JSON.stringify(dir)}, goal: 'Keep the wor
 test('a console session records a status and an event stream a stranger can read', async (t) => {
   const dir = repo(t)
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   const found = resolveSession(dir)
@@ -2198,20 +2378,25 @@ test('the recorded session build matches the CLI version for this checkout', asy
   const expected = execFileSync(process.execPath, [join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts'), 'version'], {
     encoding: 'utf8',
   }).trim()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   const found = resolveSession(dir)
   assert.ok('session' in found)
   // Deliberately NOT passed in. The first version handed `version: expected` to the session
@@ -2237,20 +2422,25 @@ test('the recorded session build matches the CLI version for this checkout', asy
 test('a finished console run leaves graded turns in its status, and in its JSON', async (t) => {
   const dir = repo(t)
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   const found = resolveSession(dir)
@@ -2297,21 +2487,26 @@ test('a finished console run leaves graded turns in its status, and in its JSON'
 test('the console takes --operator agent, and reports it', async (t) => {
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    operator: 'agent',
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      operator: 'agent',
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   const found = resolveSession(dir)
   assert.ok('session' in found)
   // Recorded, because it changes what an escalation MEANS: an agent operator may share the
@@ -3160,21 +3355,26 @@ test('a console run records a routing log it can be resumed from', async (t) => 
   const dir = repo(t)
   const log = join(dir, 'first.ndjson')
   const first = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Make the parser handle inline tables.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    runLog: log,
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Make the parser handle inline tables.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      runLog: log,
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: first.stream,
     }),
-    input: script([]),
-    output: first.stream,
-  })
+    input,
+    { text: first.text, dir },
+  )
 
   // Written as it happened, not assembled at the end -- a record written on exit is exactly
   // the record a crash destroys, and a crash is one of the endings a resume exists for.
@@ -3206,22 +3406,27 @@ test('a console run records a routing log it can be resumed from', async (t) => 
   )
 
   const second = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Make the parser handle inline tables.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    resume: log,
-    runLog: join(dir, 'second.ndjson'),
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor2', 'codex', ['Carry on.', 'DONE'])],
-      claude: [new FakeRotationSession('impl2', 'claude', ['ack', 'Continued.'])],
+  const secondInput = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Make the parser handle inline tables.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      resume: log,
+      runLog: join(dir, 'second.ndjson'),
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor2', 'codex', ['Carry on.', 'DONE'])],
+        claude: [new FakeRotationSession('impl2', 'claude', ['ack', 'Continued.'])],
+      }),
+      input: secondInput,
+      output: second.stream,
     }),
-    input: script([]),
-    output: second.stream,
-  })
+    secondInput,
+    { text: second.text, dir },
+  )
   assert.match(second.text(), new RegExp(`resuming from ${log.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(second.text(), /messages replayed into both seats/)
 })
@@ -3556,6 +3761,7 @@ test('a force into a held turn ends peer_busy, and the send is recorded as expir
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   const until = async (pred: (f: ReturnType<typeof resolveSession>) => boolean, ms = 25_000) => {
     const t = Date.now()
     while (Date.now() - t < ms) {
@@ -3586,7 +3792,7 @@ test('a force into a held turn ends peer_busy, and the send is recorded as expir
   await until((f) => 'session' in f && f.session.status.state === 'running')
 
   // The forced send waits briefly, then the run ends because the target is still mid-turn.
-  await running
+  await afterRun
   const ended = resolveSession(dir)
   assert.ok('session' in ended, 'session is still readable after the run ends')
   assert.equal(ended.session.status.state, 'ended', 'status is ended after the run ends')
@@ -3704,6 +3910,7 @@ test('a blind force on an idle seat ends normally, and the send is recorded as s
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   const until = async (pred: (f: ReturnType<typeof resolveSession>) => boolean, ms = 25_000) => {
     const t = Date.now()
     while (Date.now() - t < ms) {
@@ -3727,7 +3934,7 @@ test('a blind force on an idle seat ends normally, and the send is recorded as s
   await until((f) => 'session' in f && f.session.status.state === 'running')
 
   // Let the run reach its normal end without an operator close, then read the final record.
-  await running
+  await afterRun
   const ended = resolveSession(dir)
   assert.ok('session' in ended, 'session is still readable after the run ends')
   assert.equal(ended.session.status.state, 'ended', 'status is ended after the run ends')
@@ -3903,27 +4110,32 @@ test('--turn-timeout reaches the relay from the console, not just the argv parse
   const dir = repo(t)
   const out = collect()
   let seen: number | undefined
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    turnWatchdogMs: 4242,
-    registry: registryOf(
-      {
-        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
-      },
-      // The registry sees what each participant was actually launched with.
-      (_agent, _args, ctx) => {
-        if (typeof ctx?.watchdogMs === 'number') seen = ctx.watchdogMs
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      turnWatchdogMs: 4242,
+      registry: registryOf(
+        {
+          codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+          claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+        },
+        // The registry sees what each participant was actually launched with.
+        (_agent, _args, ctx) => {
+          if (typeof ctx?.watchdogMs === 'number') seen = ctx.watchdogMs
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(seen, 4242, 'the console must hand the configured deadline to the adapters')
 })
 
@@ -3938,27 +4150,32 @@ test('the console hands the configured SILENCE budget to the adapters, not only 
   const out = collect()
   let idle: number | undefined
   let absolute: number | undefined
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    silenceWatchdogMs: 4242,
-    registry: registryOf(
-      {
-        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
-      },
-      (_agent, _args, ctx) => {
-        if (typeof ctx?.idleMs === 'number') idle = ctx.idleMs
-        if (typeof ctx?.watchdogMs === 'number') absolute = ctx.watchdogMs
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      silenceWatchdogMs: 4242,
+      registry: registryOf(
+        {
+          codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+          claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+        },
+        (_agent, _args, ctx) => {
+          if (typeof ctx?.idleMs === 'number') idle = ctx.idleMs
+          if (typeof ctx?.watchdogMs === 'number') absolute = ctx.watchdogMs
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(idle, 4242, 'the console must hand the configured silence budget to the adapters')
   // And ONLY that one. A silence request that also filled the absolute slot would put a
   // deadline on a clock the operator was not configuring.
@@ -3978,28 +4195,33 @@ test('the banner says what each seat’s silence clock resolved to, including th
   // applying everywhere would be waiting on a timeout that cannot arrive.
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    silenceWatchdogMs: 90_000,
-    registry: registryOf(
-      {
-        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
-      },
-      undefined,
-      {
-        codex: { absolute: { supported: true }, silence: { supported: true } },
-        claude: { absolute: { supported: true }, silence: { supported: false } },
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      silenceWatchdogMs: 90_000,
+      registry: registryOf(
+        {
+          codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+          claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+        },
+        undefined,
+        {
+          codex: { absolute: { supported: true }, silence: { supported: true } },
+          claude: { absolute: { supported: true }, silence: { supported: false } },
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   const text = out.text()
   const line = text.split('\n').find((l) => l.includes('silence:'))
   assert.ok(line, 'the banner must carry a silence line')
@@ -4033,28 +4255,33 @@ test('the banner says what each seat’s absolute cap resolved to, beside the si
   // silence resolution twice under two labels would fail rather than read plausibly.
   const dir = repo(t)
   const out = collect()
-  await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    turnWatchdogMs: 600_000,
-    registry: registryOf(
-      {
-        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
-      },
-      undefined,
-      {
-        codex: { absolute: { supported: false }, silence: { supported: true } },
-        claude: { absolute: { supported: true }, silence: { supported: true } },
-      },
-    ),
-    input: script([]),
-    output: out.stream,
-  })
+  const input = script([])
+  await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      turnWatchdogMs: 600_000,
+      registry: registryOf(
+        {
+          codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+          claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+        },
+        undefined,
+        {
+          codex: { absolute: { supported: false }, silence: { supported: true } },
+          claude: { absolute: { supported: true }, silence: { supported: true } },
+        },
+      ),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   const text = out.text()
   const line = text.split('\n').find((l) => l.includes('turn:'))
   assert.ok(line, `the banner must carry a turn line; it said:\n${text}`)
@@ -5745,18 +5972,23 @@ test('a well-formed id naming no seat in THIS run is refused, and the refusal na
   const impl = slow('impl', 'claude', ['ack', 'Did it.', 'And again.'])
   const advisor = slow('advisor', 'codex', ['Do it.', 'More.', 'DONE'])
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    // ONE implementer. No `implementers` key, so this is the run the console has always been.
-    implementer: 'claude',
-    rounds: 4,
-    checks: [],
-    registry: registryOf({ codex: [advisor], claude: [impl] }),
-    input: script(['>implementer-2 this seat is not in this run', '/audit'], 300),
-    output: out.stream,
-  })
+  const input = script(['>implementer-2 this seat is not in this run', '/audit'], 300)
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      // ONE implementer. No `implementers` key, so this is the run the console has always been.
+      implementer: 'claude',
+      rounds: 4,
+      checks: [],
+      registry: registryOf({ codex: [advisor], claude: [impl] }),
+      input,
+      output: out.stream,
+    }),
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const text = out.text()
 
@@ -5811,6 +6043,7 @@ test('#229 #468 the pause menu says which forms resolve it, and typing each does
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   const state = (): string | undefined => {
     const f = resolveSession(dir)
     return 'session' in f ? f.session.status.state : undefined
@@ -5850,7 +6083,7 @@ test('#229 #468 the pause menu says which forms resolve it, and typing each does
   await waitFor(() => state() !== 'paused', { within: 5000, describe: 'the run to leave the pause' })
 
   input.write('/abort\n')
-  await running
+  await afterRun
 })
 
 test('#468 a checkpoint pause warns that resuming spends the checkpoint', async (t) => {
@@ -5874,10 +6107,11 @@ test('#468 a checkpoint pause warns that resuming spends the checkpoint', async 
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the checkpoint pause menu', out.text, /these resolve the pause/)
   assert.match(out.text(), /resuming spends the checkpoint you armed: the parser lands/)
   input.write('/abort\n')
-  await running
+  await afterRun
 })
 
 /**

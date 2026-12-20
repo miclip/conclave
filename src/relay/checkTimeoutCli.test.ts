@@ -27,6 +27,7 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
+import { endAfterRunEnded } from '../testkit/afterRun.ts'
 
 const FRONTS = ['relay', 'session'] as const
 
@@ -125,7 +126,12 @@ async function run(
         installLaunch: () => ({ kind: 'first', build: 'test', recorded: true }),
       },
     )
-    const [code] = await Promise.all([running, rotating?.drive(input, () => said.join('\n'))])
+    // The input is ended after the run's own ending, never before (#472); `drive` types into it
+    // meanwhile exactly as it always did.
+    const [code] = await Promise.all([
+      endAfterRunEnded(running, input, { text: () => said.join('\n'), dir: repo }),
+      rotating?.drive(input, () => said.join('\n')),
+    ])
     return { repo, code, text: said.join('\n'), created, timeouts }
   } finally {
     process.chdir(before)

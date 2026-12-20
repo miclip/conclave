@@ -25,7 +25,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
@@ -48,6 +48,7 @@ import {
 import { Relay } from '../relay/relay.ts'
 import { AgentRegistry } from './registry.ts'
 import { NO_DEADLINE_CLOCKS, type AgentDefinition } from './types.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 /**
  * `claude --help` as it prints on 2.1.227, wrapped exactly as the terminal wrapped it.
@@ -440,15 +441,17 @@ async function runFrontEnd(
     console.error = () => {}
     let thrown: Error | undefined
     try {
-      await main([front, 'pick a model that exists', ...flags], {
-        registry: registryOf(created),
-        input: new PassThrough(),
-        output: new Writable({
-          write(_c, _e, cb) {
-            cb()
-          },
+      const input = new PassThrough()
+      const screen = textSink()
+      await endAfterRunEnded(
+        main([front, 'pick a model that exists', ...flags], {
+          registry: registryOf(created),
+          input,
+          output: screen.stream,
         }),
-      })
+        input,
+        { text: screen.text, dir: repo },
+      )
     } catch (e) {
       thrown = e as Error
     }

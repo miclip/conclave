@@ -28,7 +28,7 @@ import { strict as assert } from 'node:assert'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync as run } from 'node:child_process'
 import { delimiter, join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
@@ -42,6 +42,7 @@ import { checkCommandAvailable, commandDependsOnCwd, findExecutable, refuseMissi
 import { AgentRegistry } from './registry.ts'
 import { NO_DEADLINE_CLOCKS, type AgentDefinition } from './types.ts'
 import type { TurnEndEvent } from '../contract/session.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 /**
  * A command name no machine can have, used wherever "not installed" is the input.
@@ -583,15 +584,17 @@ async function runFrontEnd(
     console.error = () => {}
     let thrown: Error | undefined
     try {
-      await main([front, 'seat an agent that exists', ...flags], {
-        registry: registryOf(side, agents),
-        input: new PassThrough(),
-        output: new Writable({
-          write(_c, _e, cb) {
-            cb()
-          },
+      const input = new PassThrough()
+      const screen = textSink()
+      await endAfterRunEnded(
+        main([front, 'seat an agent that exists', ...flags], {
+          registry: registryOf(side, agents),
+          input,
+          output: screen.stream,
         }),
-      })
+        input,
+        { text: screen.text, dir: repo },
+      )
     } catch (e) {
       thrown = e as Error
     }

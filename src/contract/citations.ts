@@ -95,14 +95,14 @@ export const CITED: Record<string, string> = {
   //
   // The three below moved twice over, once for #81 and once for #80's integration work in the
   // same file, and are pinned against the merged tree rather than against either side of it.
-  'bin/conclave.ts:1494': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
-  'bin/conclave.ts:2621-2623': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
-  'bin/conclave.ts:2728': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build })',
+  'bin/conclave.ts:1499': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
+  'bin/conclave.ts:2626-2628': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
+  'bin/conclave.ts:2733': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build })',
   // One flag for every implementer seat, which is the RUN-WIDE half of the launch args. The
   // per-seat half is no longer missing (#77): it rides inside each `--implementers` entry and
   // is appended after this, so a seat's own spelling wins. This citation still pins what it
   // always pinned -- the flag that applies to all of them.
-  'bin/conclave.ts:2391-2394': "...extraArgs(flag('implementer-args', ''))",
+  'bin/conclave.ts:2396-2399': "...extraArgs(flag('implementer-args', ''))",
   'src/config/project.ts:445-448': 'export function launchArgsFor',
   'src/registry/roles.ts:15': 'export type RoleId = string',
   // The relay.ts citations below moved together when `launch` was added to RelayParticipant
@@ -179,27 +179,22 @@ export const CITED: Record<string, string> = {
   // `runSession`: it inserts a documented function into the middle of the file, so every
   // citation past it shifts. Repaired against this tree rather than deleted -- each still
   // points at the line it was written about.
-  // Why the stale-`ending` guard above `noPause` has no test (#464). A piped console ends with
-  // its first run, so there is never a second run for a stale abort note to describe, and the
-  // mutation that drops the identity match survives. Cited from the comment that says so, which
-  // is the only thing keeping that admission attached to the line it is about.
-  'src/repl/session.ts:3046': 'firstRunEnded.then(() => ended),',
   'src/repl/session.ts:1223': 'escalates to you rather than being replaced',
   'src/repl/session.ts:1444': 'logPath: runLogPath,',
   // Moved by #83's edit to the `/continue` refusal, nine lines above it in the same block.
   // Repaired rather than deleted: the call it pins is the one the console still makes.
-  'src/repl/session.ts:1890': 'run.pause.refusal = { at: Date.now(), reason, ...(colour ? { liveness: colour } : {}) }',
+  'src/repl/session.ts:1883': 'run.pause.refusal = { at: Date.now(), reason, ...(colour ? { liveness: colour } : {}) }',
   // Why an in-place amendment to a pause needs an event behind it. Cited by both halves of
   // #101's refresh -- the module that explains the mechanism and the loop that uses it --
   // because the argument was already written here, for `/wait`, and restating it in two more
   // places is how three copies of a reason drift apart.
-  'src/repl/session.ts:2840': 'so an in-place change like `superseded` reaches the file on the next one',
+  'src/repl/session.ts:2833': 'so an in-place change like `superseded` reaches the file on the next one',
   // The falsifier `/continue <message>` is argued against: two commands that already give
   // their trailing text a meaning, so the new rule is narrow by intent rather than by
   // accident. Pinned to the dispatch lines, which is what makes "these are unchanged"
   // checkable rather than a claim about code nobody re-reads.
-  "src/repl/session.ts:2862": "if (word === '/rotate') {",
-  "src/repl/session.ts:2897": "if (word === '/abort') {",
+  "src/repl/session.ts:2855": "if (word === '/rotate') {",
+  "src/repl/session.ts:2890": "if (word === '/abort') {",
 
   // Live-claim section in docs/NOTES.md: #156's premise and the unverified-generation guards.
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
@@ -249,8 +244,8 @@ export const CITED: Record<string, string> = {
   // The two console lines the #171 sequence test says it is not going around: the operator's
   // reply at a pause, and `>advisor <text>`. The claim they support is that the test drives the
   // same call the front end makes, so a pin on the call itself is the whole point.
-  'src/repl/session.ts:1923': "inject(text, 'all')",
-  'src/repl/session.ts:2984': 'inject(rest, { only: who })',
+  'src/repl/session.ts:1916': "inject(text, 'all')",
+  'src/repl/session.ts:2977': 'inject(rest, { only: who })',
   'src/adapters/kimi.ts:763': 'compactionGeneration: 0,',
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',

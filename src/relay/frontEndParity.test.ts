@@ -48,6 +48,7 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { COMMANDS } from '../repl/session.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 const CLI = readFileSync(join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts'), 'utf8')
 
@@ -726,11 +727,17 @@ test('the same --implementer-args value reaches the same launch from both front-
       console.log = () => {}
       console.error = () => {}
       try {
-        await main(argsFor(front), {
-          registry: recordingRegistry(handed),
-          input: new PassThrough(),
-          output: new Writable({ write(_c, _e, cb) { cb() } }),
-        })
+        const input = new PassThrough()
+        const screen = textSink()
+        await endAfterRunEnded(
+          main(argsFor(front), {
+            registry: recordingRegistry(handed),
+            input,
+            output: screen.stream,
+          }),
+          input,
+          { text: screen.text, dir: repo },
+        )
       } finally {
         console.log = log
         console.error = error

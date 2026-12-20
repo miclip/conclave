@@ -118,6 +118,26 @@ it replays work and hands consumed state to participants that have moved past it
 Rotation is safe at exactly that suspended point and nowhere else: no turn is in flight, so
 replacing the implementer cannot race a send.
 
+**A console outlives its run, wherever its input comes from.** At a terminal that was always
+so: participants stay alive between tasks, so the next instruction does not pay for a fresh
+pair of sessions or lose what the first pair had in context. A console driven from a stream
+used to end with its first run instead (#472), on the reading that a script has no way to say
+"I am finished" except by closing its input, so waiting for that after the work was done would
+hang every caller that never closed it. The first half is true, and it is an argument for
+waiting rather than against it: closing the input is a perfectly good way to say "finished".
+The callers that would hang were the test suite and nothing else, and every one of them can
+close its stream. Meanwhile the arrangement the docs recommend for an agent operator, a fifo
+with its write end held open, got one task per session, and `/abort`'s promise to "stay here
+for the next one" was false on exactly the path agents use.
+
+So EOF decides, and the session never has to guess in advance whether its input can still
+deliver. When EOF arrives, either a run is in flight, which is #191's case: the run is torn
+down and recorded as `control_channel_closed`, because no further command can reach it. Or
+none is, and the session ends with the last run's own outcome. No `fstat`, no fifo-versus-pipe
+test and no opt-in flag: an operator holding the write end open has already said they mean to
+keep talking. The cost lands on the operator's script, which now ends the session itself, by
+closing the fifo or sending `/exit`, instead of waiting for an exit that no longer comes.
+
 **Rotation is a transaction.** Quiesce the old implementer → the advisor authors the
 narrative handoff → the orchestrator captures the checkable record (HEAD, file digests,
 verification exit codes) → the replacement *demonstrates* it can reproduce that record →

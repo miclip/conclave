@@ -28,6 +28,7 @@ import { version } from '../version.ts'
 import { listSessions } from './sessionRecord.ts'
 import { acquire, release } from './sessionLock.ts'
 import type { InstallLaunch, InstallLaunchInputs } from './installLaunch.ts'
+import { endAfterRunEnded } from '../testkit/afterRun.ts'
 
 const BIN = realpathSync(join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts'))
 
@@ -111,20 +112,25 @@ async function run(front: 'relay' | 'session', dir: string, answer: InstallLaunc
   console.error = () => {}
   try {
     process.chdir(dir)
-    const code = await main([front, 'a goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2', ...argv], {
-      registry: fakeRegistry(),
-      input: new PassThrough(),
-      output: new Writable({
-        write(chunk, _enc, cb) {
-          for (const l of String(chunk).split('\n')) lines.push(l)
-          cb()
+    const input = new PassThrough()
+    const code = await endAfterRunEnded(
+      main([front, 'a goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2', ...argv], {
+        registry: fakeRegistry(),
+        input,
+        output: new Writable({
+          write(chunk, _enc, cb) {
+            for (const l of String(chunk).split('\n')) lines.push(l)
+            cb()
+          },
+        }),
+        installLaunch: (inputs) => {
+          asked.push(inputs)
+          return answer
         },
       }),
-      installLaunch: (inputs) => {
-        asked.push(inputs)
-        return answer
-      },
-    })
+      input,
+      { text: () => lines.join('\n'), dir },
+    )
     return { code, lines, asked }
   } finally {
     process.chdir(beforeCwd)
@@ -360,16 +366,21 @@ async function realRun(
   console.error = () => {}
   try {
     process.chdir(dir)
-    const code = await main([front, 'a goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2'], {
-      registry: fakeRegistry(),
-      input: new PassThrough(),
-      output: new Writable({
-        write(chunk, _enc, cb) {
-          for (const l of String(chunk).split('\n')) lines.push(l)
-          cb()
-        },
+    const input = new PassThrough()
+    const code = await endAfterRunEnded(
+      main([front, 'a goal', '--advisor', 'fake-lead', '--implementer', 'fake-impl', '--rounds', '2'], {
+        registry: fakeRegistry(),
+        input,
+        output: new Writable({
+          write(chunk, _enc, cb) {
+            for (const l of String(chunk).split('\n')) lines.push(l)
+            cb()
+          },
+        }),
       }),
-    })
+      input,
+      { text: () => lines.join('\n'), dir },
+    )
     return { code, lines }
   } finally {
     process.chdir(beforeCwd)

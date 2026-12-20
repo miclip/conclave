@@ -26,7 +26,7 @@ import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PassThrough, Writable } from 'node:stream'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { main } from '../../bin/conclave.ts'
@@ -38,6 +38,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { newSessionId, recordSession } from '../workspace/sessionRecord.ts'
 import { Relay } from './relay.ts'
 import { runReport } from './report.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 const BUILTIN = readFileSync(join(import.meta.dirname, '..', 'registry', 'builtin.ts'), 'utf8')
 
@@ -316,8 +317,10 @@ test('the console front-end records the same launch, and a run given no args rec
   })
   try {
     process.chdir(repo)
+    const input = new PassThrough()
+    const screen = textSink()
     await quietly(() =>
-      main(
+      endAfterRunEnded(main(
         [
           'session',
           'a goal',
@@ -338,8 +341,8 @@ test('the console front-end records the same launch, and a run given no args rec
           '--rounds',
           '2',
         ],
-        { registry, input: new PassThrough(), output: new Writable({ write(_c, _e, cb) { cb() } }) },
-      ),
+        { registry, input, output: screen.stream },
+      ), input, { text: screen.text, dir: repo }),
     )
     const statusText = await stdoutOf(() => main(['status', '--json']))
     const status = JSON.parse(statusText)
@@ -368,14 +371,14 @@ test('the console front-end records the same launch, and a run given no args rec
  *
  * Driven through `Relay.start` rather than a front-end, which was once a limitation of the CLI
  * and is now a choice about what this file is for. `--implementer-args` is still ONE flag that
- * applies to every implementer seat (bin/conclave.ts:2391-2394) and project config still carries
+ * applies to every implementer seat (bin/conclave.ts:2396-2399) and project config still carries
  * no per-agent launch args at all (`launchArgsFor` only returns bypass flags,
  * src/config/project.ts:445-448) -- but distinct args per seat ARE now expressible on the
  * command line, inside each `--implementers` entry (#77). That path is proved where it belongs,
  * at the CLI, in src/relay/perSeatArgs.test.ts; what this test is about is the RECORD, so it
  * keeps handing `Relay.start` the specs directly rather than reaching the same place through an
  * argv that could fail for its own reasons. Both documents are
- * still the production ones: `runReport` is what `bin/conclave.ts:2728` prints, and the status
+ * still the production ones: `runReport` is what `bin/conclave.ts:2733` prints, and the status
  * is read back through `main(['status', '--json'])` after the real recorder wrote it.
  */
 test('two seats launched with two different models are recorded apart, in both documents', async (t) => {
