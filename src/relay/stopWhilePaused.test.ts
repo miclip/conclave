@@ -569,19 +569,41 @@ test('a run that already ended keeps the reason it ended for', async (t) => {
 // loop walks into next must not be able to undo the ending.
 // ---------------------------------------------------------------------------------------
 
-test('a halt reached after the run was stopped raises no pause, and cannot restart the ledger', async (t) => {
+test('a halt reached after the run was stopped raises no pause, is recorded, and cannot restart the ledger', async (t) => {
   // The race the fix has to survive, driven rather than argued.
   //
   // `stop()` settles the handle, but nothing stops the LOOP: it is unblocked, not cancelled, and
   // it carries on to whichever halt site was next. Here that is arranged exactly -- the turn is
-  // held open, the relay is stopped while it is held, and only then is the turn released with a
+  // held open, the relay is stopped while it is held, and the turn is released with a
   // `timed_out` verdict, which is the one thing that sends `#halt` to raise a `turn_incomplete`
   // pause. So the halt runs, deterministically, on a handle whose run is already over.
+  //
+  // WHERE the turn is released is the whole test, and for a long time it was in the wrong place
+  // (#483). It used to be released after `await relay.stop()` -- but `stop()` closes every session
+  // and, since #143, waits for the loop to finish, so by then the turn had already been written
+  // off as unfinished and its `turn_end` went into a closed stream. `#halt` was never called, and
+  // every assertion below about what a late halt must NOT do passed because there was no late
+  // halt. They were VACUOUS until this change: #142's guarantees, stated and never exercised.
+  //
+  // Now the turn is released in the window `stop()` itself opens: `stop()` settles the handle
+  // synchronously and then closes the sessions in order, advisor first, so a turn released
+  // straight after the call ends before the implementer's own session is closed. Its completion
+  // goes through the loop against an ended handle. The report assertion says that much, and only
+  // that much: the report is logged on the way in, before `#halt`, so it proves the completion
+  // was processed, not that `#halt` ran. What proves `#halt` ran is the guard order (#480).
+  // Excluding ended handles from the late-note guard in `#halt` -- a one-line change -- turns
+  // this test red on the late note, and putting it back turns it green. Nothing else in the run
+  // changes between the two, so only a halt that actually ran can account for the difference.
   //
   // Left unguarded that call flipped `state` back to `paused` on an ended run, reopened the
   // suspension ledger `settle()` had just closed, and parked on a question nothing would ever
   // answer -- every symptom of this issue restored one halt site later, with #112's figures
   // untrue again beside them.
+  //
+  // Not paused, and RECORDED: both, and each is checked below (#480). A pause would put a
+  // question nobody can answer; the record keeps what the seat actually said, which is evidence
+  // about that seat even when nothing can act on it -- #471's guarantee, which an abort's drain
+  // had and a stop did not. "No pause" alone is satisfied by a condition dropped on the floor.
   const dir = repo(t)
   const clock = clockFrom()
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
@@ -595,14 +617,28 @@ test('a halt reached after the run was stopped raises no pause, and cannot resta
   for (let i = 0; i < 600 && !impl.holding; i++) await new Promise((r) => setTimeout(r, 10))
   assert.ok(impl.holding, 'the turn is open and the loop is inside it')
 
-  await relay.stop()
-  assert.equal(run.state, 'ended')
+  assert.deepEqual(
+    relay.participants.map((p) => p.id),
+    ['advisor', 'implementer'],
+    'the window depends on stop() closing the advisor before the implementer',
+  )
   const notesAtStop = relay.log.filter((m) => m.kind === 'note').length
+  const stopping = relay.stop()
+  assert.equal(run.state, 'ended')
 
-  // NOW the halt site is reached, on an ended run.
+  // NOW the halt site is reached, on an ended run: inside the stop, not after it.
   impl.releaseTurn()
+  await stopping
   await new Promise((r) => setTimeout(r, 300))
   clock.advance(HOUR)
+
+  // Positive, and limited: the timed-out completion was processed against the ended handle. Its
+  // report is logged on the way in, before `#halt`, so this shows the condition arrived and
+  // nothing about which guard then returned. Without it, the absences below could be an
+  // absence of the condition. That `#halt` ran is shown by the guard-order mutation described
+  // above, not by this assertion.
+  const reports = relay.log.filter((m) => m.kind === 'report' && m.from === 'implementer')
+  assert.equal(reports.length, 1, `the timed-out turn's report reached the log:\n${relay.log.map((m) => `${m.kind}: ${m.text}`).join('\n')}`)
 
   assert.equal(run.state, 'ended', 'a late halt does not resurrect an ended run')
   assert.equal(run.pause, undefined, 'and raises no pause for a decision nobody can take')
@@ -617,6 +653,13 @@ test('a halt reached after the run was stopped raises no pause, and cannot resta
     !notes.slice(notesAtStop).some((n) => n.startsWith('paused (')),
     `no pause was announced after the stop:\n${notes.slice(notesAtStop).join('\n')}`,
   )
+  // And the condition is not lost: one note records it, worded as what happened -- it arrived
+  // after the run ended and was put to nobody -- and carrying the verdict it was raised on.
+  const late = notes
+    .slice(notesAtStop)
+    .filter((n) => n.includes('turn_incomplete') && /after the run (had )?ended/i.test(n) && /not (been )?put/i.test(n))
+  assert.equal(late.length, 1, `one note records the late turn_incomplete:\n${notes.join('\n')}`)
+  assert.match(late[0]!, /implementer turn ended timed_out/, "and it carries the condition's own detail")
 })
 
 /** A control surface that does nothing, for a handle driven directly. */

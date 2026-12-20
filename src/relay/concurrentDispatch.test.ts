@@ -1042,6 +1042,62 @@ test('a rotation candidate from a seat drained after an abort is recorded, and t
 })
 
 
+// The other way a run is already over when a drained seat comes back (#480).
+//
+// #471's guard records a late condition once `#ended` is set, which an abort's drain reaches with
+// the handle still `running`. `relay.stop()` leaves something else: it settles the handle at once
+// (`RunHandle.settle`, #142), while the loop is still processing a seat's turn. Until #480 a
+// condition arriving in that window met `#halt`'s older ended-handle guard first, which returned
+// before #471's note was written -- so the seat's question was put to nobody AND recorded nowhere.
+//
+// The window is opened without a timer. `stop()` settles the handle synchronously and then awaits
+// each session's close in `participants` order; the advisor is first, so a turn released straight
+// after calling `stop()` ends before alpha's own session is closed, and its completion -- carrying
+// the question -- goes through the loop against a handle that already says `ended`.
+test('a question from a seat that finishes after relay.stop() is recorded, not swallowed (#480)', async (t) => {
+  const { relay, alpha, seen } = await haltWithAlphaHeld(t, undefined, ['ack', 'UNANSWERED: a second question?', 'NONE', 'NONE'])
+  const run = relay.start('Keep the work moving.')
+  assert.equal((await run.untilPause())?.reason, 'implementer_unanswered')
+  assert.ok(alpha.holding, 'alpha must still be in its turn, or there is nothing to drain')
+  assert.deepEqual(
+    relay.participants.map((p) => p.id),
+    ['advisor', 'seat-alpha', 'seat-beta'],
+    'the window depends on stop() closing the advisor before alpha',
+  )
+
+  const stopping = relay.stop()
+  assert.equal(run.state, 'ended', 'stop() settles the handle before it closes anything: the window this is about')
+  alpha.releaseTurn()
+  await stopping
+  await waitFor('the subscription to end', seen.finished)
+
+  // What this proves, exactly: alpha's COMPLETION was processed after the handle had ended. The
+  // report is logged on the way in, before anything decides to halt, so it shows the question
+  // arrived and nothing more -- without it, the absence of a note below could be an absence of
+  // the condition. It does NOT show that `#halt` ran or which of its guards returned.
+  //
+  // That is shown by the guard order, not by this test: #480's repair swapped which of `#halt`'s
+  // two run-is-over guards returns first and changed no other code, and this exact test went from
+  // red to green under that one change. Excluding ended handles from the late-note guard again --
+  // one line -- turns it red, and only it and the matching `stopWhilePaused.test.ts` case, across
+  // the full suite. That is what proves the condition reaches `#halt`.
+  assert.ok(
+    relay.log.some((m) => m.kind === 'report' && m.from === 'seat-alpha' && /UNANSWERED: a second question\?/.test(m.text)),
+    `alpha's question must have been received after stop(); the log said:\n${relay.log.map((m) => m.text).join('\n')}`,
+  )
+  assert.equal(
+    relay.log.some((m) => m.kind === 'note' && m.text.startsWith('paused (implementer_unanswered)') && /a second question\?/.test(m.text)),
+    false,
+    'a pause that was never raised must not be logged as one',
+  )
+
+  // #471's record, which an abort got and, until #480, a stop did not.
+  const late = lateHaltNotes(relay, 'implementer_unanswered')
+  assert.equal(late.length, 1, `one note records the late question; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(late[0]!, /a second question\?/, 'and it carries the condition\'s own detail')
+  assert.deepEqual(relay.outcome, { reason: 'stopped' }, 'the stop is what ends the run')
+})
+
 // ---------------------------------------------------------------------------
 // An abort that ANSWERS a rotation pause (#476).
 //
