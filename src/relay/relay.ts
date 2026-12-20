@@ -5323,48 +5323,63 @@ export class Relay {
     // refresher will follow it: the line says it is re-measured while the pause lasts, and it
     // is. Rendering that sentence for a run about to end would have promised updates from a
     // loop that was never going to exist.
-    // The run ended while this halt was being assembled, which `relay.stop()` can do at any point
-    // the loop is not inside an await it owns (#142). There is nobody to put a question to and
-    // nothing that could answer it, so the halt is abandoned before it does anything at all.
+    // The run has ENDED, and this condition is a seat's coming back after the end. There are two
+    // ways to get here, and this guard is the one that has to see both of them.
     //
-    // FIRST, ahead of the liveness sample and the latch, and that placement is the correction an
-    // independent review asked for. Measuring samples a participant `stop()` has just closed, and
-    // `#forgetIncompleteAnswer` discards an answer the operator gave about a situation nobody is
-    // going to be asked about again -- both on a run that is already over. Neither reopens state
-    // or the ledger, so nothing was WRONG afterwards, but teardown that still reaches into a
-    // torn-down seat is not teardown, and the latch it clears belongs to #107's record.
+    //   - An operator's abort, or an earlier halt, settled the outcome while other seats were still
+    //     in a turn, and this is one of theirs returning during the drain (#471). `#end` has run,
+    //     but the handle is still `running`: it is settled when the loop returns, not when `#end`
+    //     runs.
+    //   - `relay.stop()` (#480). It runs `#end` and then settles the handle straight away
+    //     (`#settleHandle(this.#firstEnd)`, #142), while the loop may still be processing a seat's
+    //     turn. So here the handle is already `ended`, and `#ended` and `#firstEnd` are set along
+    //     with it, all three at once, because `stop()` calls `#end` before it settles anything.
+    //     Measured by a probe at this line: `ended true {"reason":"stopped"}`.
     //
-    // It also stands ahead of the `paused (...)` routing-log note, which is why the guard is
-    // worth having on top of the one in `RunHandle.pauseAt`: that note is the log's account of a
-    // decision point a human was at, and writing one for a pause that is then not raised makes
-    // the log describe a moment that never existed. A note with no pause under it is worse than
-    // a gap to someone reconstructing what the operator saw. Nothing awaits between here and
-    // `pauseAt`, so the check cannot go stale.
-    if (handle?.state === 'ended') return handle.outcome ?? this.#end('stopped')
-    // The run has ENDED but is not yet torn down: an operator's abort, or an earlier halt, settled
-    // the outcome while other seats were still in a turn, and this condition is one of theirs
-    // coming back during the drain (#471). The handle is still `running` -- it is settled when the
-    // loop returns, not when `#end` runs -- so the guard above does not see it, and before this the
-    // run paused a second time on a question whose answer could change nothing, and `abort()`
-    // rejected because nobody was watching for pauses any more.
+    // This guard used to stand second, behind the ended-handle guard below. That guard returned
+    // first on the stop path, so a condition arriving after `relay.stop()` was put to nobody AND
+    // recorded nowhere: #471's guarantee held for an abort and not for a stop. Pinned by the
+    // #480 test in `concurrentDispatch.test.ts` and by `stopWhilePaused.test.ts`'s
+    // "a halt reached after the run was stopped". Each goes red if this guard is moved back
+    // behind the other one.
     //
     // Recorded, so the log keeps the condition, and worded as what happened: it arrived after the
-    // end and nobody was asked. Not `paused (...)` -- that note means a human was at a decision
-    // point. Ahead of the liveness sample and the latch for the reason the guard above gives:
-    // nothing is put, so nothing is measured and no remembered answer is touched.
+    // end and nobody was asked. Not `paused (...)`: that note means a human was at a decision
+    // point. So the "note describing a moment that never existed", which the guard below defends
+    // against, is not written here either. Ahead of the liveness sample and the latch, for the
+    // reason the guard below gives: nothing is put, so nothing is measured and no remembered
+    // answer is touched.
     //
     // Returns the outcome already settled rather than `undefined`. At the call sites `undefined`
-    // means "an operator resumed" -- it re-asks the advisor, marks a checkpoint continued, routes
-    // the rest of the completion -- while an outcome means "this completion stops here" and
-    // `closing ??=` keeps the outcome that was first. That is what the unattended run already does
-    // with a second halt in the drain.
+    // means "an operator resumed": it re-asks the advisor, marks a checkpoint continued and
+    // routes the rest of the completion. A truthy outcome means "this completion stops here": the
+    // seat sites do `closing ??= { kind: 'outcome', outcome: halted }` and `continue advisor`, so
+    // the outcome that was first is kept and the rest of THIS completion is skipped while other
+    // seats still drain. That is what the unattended run already does with a second halt in the
+    // drain.
     //
     // THAT PARAGRAPH IS REASONED, NOT PROVED, and it is said here rather than left to be found:
     // returning `undefined` from this guard instead of `first` leaves every test green, including
-    // the three #471 tests below. The drain in those cases ends by another route -- the loop reads
-    // the stop at its own points -- so nothing observable distinguishes the two returns. The
-    // argument above is about what the call sites MEAN by `undefined`, which is a claim about
-    // intent that no assertion here rests on. Found by mutation.
+    // the three #471 tests in `concurrentDispatch.test.ts`. The drain in those cases ends by
+    // another route -- the loop reads the stop at its own points -- so nothing observable
+    // distinguishes the two returns. The argument above is about what the call sites MEAN by
+    // `undefined`, which is a claim about intent that no assertion here rests on. Found by
+    // mutation. Re-measured after #480 on the focused tests only -- the #464, #471, #476 and both
+    // stop-window tests stay green with `undefined` here -- and not re-run across the full suite.
+    //
+    // Is `first` the same value the guard below would have returned on the stop path? Yes, and
+    // the same object. `stop()` calls `#end`, which sets `#firstEnd` once (only while `#ended` is
+    // false) and, not draining, calls `#finishStream`. That may replace `#firstEnd` with a
+    // red-aware copy, but it does so BEFORE `stop()` settles, and it closes the stream so it
+    // cannot do so again. `stop()` then settles the handle with that `#firstEnd`. So on this path
+    // `first === handle.outcome`. Measured by the same probe as an identity, not merely an
+    // equality.
+    //
+    // They could have differed only through the guard below's fallback, `this.#end('stopped')`.
+    // On an already-ended run `#end` changes nothing but still returns a FRESH object, with
+    // whatever red or checkpoint notes apply at that moment, so it can differ from `#firstEnd`.
+    // That fallback cannot run: `RunHandle.settle` is the only writer of `state = 'ended'` and
+    // sets `#outcome` first, so an ended handle always has an outcome.
     if (this.#ended && this.#firstEnd) {
       const first = this.#firstEnd
       this.#record({
@@ -5376,6 +5391,47 @@ export class Relay {
       })
       return first
     }
+    // The handle has ended but the relay does not think the run has: a state no path is known to
+    // reach. Kept as a boundary, not deleted on an argument (#480).
+    //
+    // After the guard above, this is reached only when `handle.state === 'ended'` while
+    // `#ended && #firstEnd` is false. No current path constructs that:
+    //   - every settlement follows an `#end`. `stop()` calls `#end` then settles. `start()`'s
+    //     `#looped` settles with `#loop`'s outcome once the loop has returned, after which no
+    //     halt for that handle can run. Its rejection backstop settles with an `#end(...)`.
+    //   - a relay run a second time: `#loop` resets `#ended = false` and leaves the previous
+    //     run's `#firstEnd` in place. That pairs a stale `#firstEnd` with `#ended === false`, but
+    //     with a NEW handle that is `running`, so neither guard fires. The new run's own `#end`
+    //     sees `#ended` false and overwrites the stale `#firstEnd`. The reset does not happen at
+    //     all on a stopped relay, which is the one way an ended handle could still have a loop
+    //     unwinding behind it.
+    // So "none I can construct", which is weaker than "none". If `#ended` and the handle ever
+    // diverge, this stops the halt short of putting a question on a run that is over.
+    //
+    // The original reason it stands ahead of everything else still holds:
+    //
+    // The run ended while this halt was being assembled, which `relay.stop()` can do at any point
+    // the loop is not inside an await it owns (#142). There is nobody to put a question to and
+    // nothing that could answer it, so the halt is abandoned before it does anything at all.
+    //
+    // Ahead of the liveness sample and the latch, which is the correction an independent review
+    // asked for. Measuring samples a participant `stop()` has just closed, and
+    // `#forgetIncompleteAnswer` discards an answer the operator gave about a situation nobody is
+    // going to be asked about again -- both on a run that is already over. Neither reopens state
+    // or the ledger, so nothing was WRONG afterwards, but teardown that still reaches into a
+    // torn-down seat is not teardown, and the latch it clears belongs to #107's record.
+    //
+    // It also stands ahead of the `paused (...)` routing-log note, which is why the guard is
+    // worth having on top of the one in `RunHandle.pauseAt`: that note is the log's account of a
+    // decision point a human was at, and writing one for a pause that is then not raised makes
+    // the log describe a moment that never existed. A note with no pause under it is worse than
+    // a gap to someone reconstructing what the operator saw. Nothing awaits between here and
+    // `pauseAt`, so the check cannot go stale.
+    //
+    // `?? this.#end('stopped')` is unreachable while `RunHandle.settle` keeps its invariant (see
+    // above). It is kept so a handle that broke it would still end the run rather than return
+    // `undefined`, which a call site would read as "resumed".
+    if (handle?.state === 'ended') return handle.outcome ?? this.#end('stopped')
 
     const measured =
       handle && p.liveness

@@ -115,15 +115,15 @@ export const CITED: Record<string, string> = {
   'src/relay/relay.ts:4043': 'NOT ARMED (no checks configured)',
   'src/relay/relay.ts:4662': 'if (this.#worktreesAtStart) for (const w of worktreePaths',
   'src/relay/relay.ts:5305': 'resolutionFor(p.subject, { rotationArmed: armed })',
-  'src/relay/relay.ts:6046': 'No rotation checks are configured',
+  'src/relay/relay.ts:6102': 'No rotation checks are configured',
   'src/relay/relay.ts:351': "onDegradation ?? 'candidate'",
   // The console's status line, cited by `activeTurn` for the claim its own doc rests on: the
   // footer's notion of "working" is `turn_start` until `turn_end`, and `tool_use` only relabels
   // a turn that is already running. If that ever stops being true, the predicate the relay and
   // `/continue` both send on is no longer the thing the operator is watching.
   'src/repl/session.ts:1560': 'progress.note(e.participant, () => labelFor(e.participant) ?? ev.tool)',
-  'src/relay/relay.ts:7593': 'this.#worktreesAtStart = worktreePaths(this.#opts.cwd)',
-  'src/relay/relay.ts:8488': "subject: { reason: 'turn_incomplete', participant: lead.id }",
+  'src/relay/relay.ts:7649': 'this.#worktreesAtStart = worktreePaths(this.#opts.cwd)',
+  'src/relay/relay.ts:8544': "subject: { reason: 'turn_incomplete', participant: lead.id }",
   // The five below are what the console's `/continue` liveness guard cites for reading a
   // pause's SCOPE rather than `verdictOf` or a rank scan (`seatsToSampleAtPause` in
   // src/repl/session.ts). Two of them pin the ONLY sites that populate `verdictOf` -- the
@@ -137,13 +137,13 @@ export const CITED: Record<string, string> = {
   // below always has, so both sites quote the SAME resolved end. The claim this pin supports is
   // untouched -- these are still the only two that populate `verdictOf`, both `turn_incomplete`
   // -- and the token moved with the thing it points at rather than the pin being dropped.
-  'src/relay/relay.ts:8492': 'verdictOf: { participant: lead.id, endSeq: current.seq },',
-  'src/relay/relay.ts:8819': 'The human has seen your escalation and asked you to continue.',
+  'src/relay/relay.ts:8548': 'verdictOf: { participant: lead.id, endSeq: current.seq },',
+  'src/relay/relay.ts:8875': 'The human has seen your escalation and asked you to continue.',
   // The workstream a conflicted instruction belongs to, named after the seat when exactly one
   // seat could take it -- the N=1 coincidence a scope reader must not mistake for a seat.
-  'src/relay/relay.ts:8986': "reason: 'authority_conflict', workstream:",
-  'src/relay/relay.ts:9101': "subject: { reason: 'implementer_unanswered', participant: seat.id }",
-  'src/relay/relay.ts:9152': "its report could not be read, so there is",
+  'src/relay/relay.ts:9042': "reason: 'authority_conflict', workstream:",
+  'src/relay/relay.ts:9157': "subject: { reason: 'implementer_unanswered', participant: seat.id }",
+  'src/relay/relay.ts:9208': "its report could not be read, so there is",
   // Repaired rather than deleted, and it now pins a DESCRIPTOR rather than a call: #101 moved
   // the measurement inside `#halt`, so the halt site says which seat to measure and no longer
   // builds the sentence itself. The claim the citation supports is unchanged -- this halt does
@@ -153,9 +153,9 @@ export const CITED: Record<string, string> = {
   // `turn_incomplete` halt below, so only a shift of exactly the distance between the two would
   // slip past. There is nothing unique on the line to pin instead. It is also why this entry
   // is never auto-relocated -- two matches is not a pin, and `planRepairs` refuses it by rule.
-  'src/relay/relay.ts:9163': "knowing whether the child is still writing changes what the operator does.",
-  'src/relay/relay.ts:9234': "subject: { reason: 'turn_incomplete', participant: seat.id }",
-  'src/relay/relay.ts:9238': 'verdictOf: { participant: seat.id, endSeq: current.seq },',
+  'src/relay/relay.ts:9219': "knowing whether the child is still writing changes what the operator does.",
+  'src/relay/relay.ts:9290': "subject: { reason: 'turn_incomplete', participant: seat.id }",
+  'src/relay/relay.ts:9294': 'verdictOf: { participant: seat.id, endSeq: current.seq },',
   // The one sentence #66's bypass rests on: a verdict withdrawn with no replacement can come
   // from nowhere but `resetTranscript`, so the open turn the console stops refusing on is a
   // deleted record rather than an observed one. If that ever stops being true, the guard's
@@ -208,21 +208,21 @@ export const CITED: Record<string, string> = {
   'src/adapters/codex.ts:1769-1782': 'containedFallback: true,',
   'src/rotation/rotate.ts:484':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
-  'src/relay/relay.ts:5865': 'async #considerRotation(',
-  'src/relay/relay.ts:6089-6093':
+  'src/relay/relay.ts:5921': 'async #considerRotation(',
+  'src/relay/relay.ts:6145-6149':
     "      // RETIRED session's, and acknowledging it against the replacement would hand a session at\n" +
     "      // generation 0 a baseline of 1.\n" +
     "      return replaced\n" +
     "        ? this.#answeredByReplacement(impl, snap.compactionGeneration)\n" +
     "        : this.#acknowledge(impl, snap.compactionGeneration)",
-  'src/relay/relay.ts:6135-6139':
+  'src/relay/relay.ts:6191-6195':
     "      // As above (#128): `snap` describes the session that was in the seat when the question was\n" +
     "      // put, and the operator may have answered it by replacing that session.\n" +
     "      return replaced\n" +
     "        ? this.#answeredByReplacement(impl, snap.compactionGeneration)\n" +
     "        : this.#acknowledge(impl, snap.compactionGeneration)",
-  'src/relay/relay.ts:6161': 'return this.#acknowledge(impl, snap.compactionGeneration)',
-  'src/relay/relay.ts:6217-6227':
+  'src/relay/relay.ts:6217': 'return this.#acknowledge(impl, snap.compactionGeneration)',
+  'src/relay/relay.ts:6273-6283':
     "        detail:\n" +
     "          `rotation could not be accepted and ROTATION IS NOT THE REMEDY: ${result.detail} ` +\n" +
     "          `${impl.id} is back in service and no further rotation will be attempted this run.`,\n" +
@@ -234,12 +234,12 @@ export const CITED: Record<string, string> = {
     "        ],\n" +
     "      })\n" +
     "      return halted ?? this.#acknowledge(impl, (await impl.session.snapshot()).compactionGeneration)",
-  'src/relay/relay.ts:6232-6235':
+  'src/relay/relay.ts:6288-6291':
     "      detail: `rotation failed (${result.reason}): ${result.detail}`,\n" +
     "      evidence: [...verdict.evidence, 'the original implementer is back in service'],\n" +
     "    })\n" +
     "    return halted ?? this.#acknowledge(impl, (await impl.session.snapshot()).compactionGeneration)",
-  'src/relay/relay.ts:9302':
+  'src/relay/relay.ts:9358':
     'const rotated = await this.#considerRotation(seat, report.prose, handle)',
   'src/adapters/codex.ts:712-718': 'this.#view = new TranscriptSessionView({',
   'src/adapters/claude.ts:1488-1492': 'this.#view = new TranscriptSessionView({',
@@ -279,19 +279,19 @@ export const CITED: Record<string, string> = {
   'src/relay/relay.ts:2519': "filter((p) => p.rank === 'implementer')",
   // The one place the two rotation entry points are chosen between, pinned as a range because
   // the claim is about the CHOICE and neither arm states it alone.
-  'src/relay/relay.ts:5759-5760':
+  'src/relay/relay.ts:5815-5816':
     "? this.rotateImplementer(reason)\n" +
     "            : this.rotateSeat(this.#rotationSeat, reason),",
   // The refusal contract, and the delegation it refuses in favour of at N=1.
-  'src/relay/relay.ts:9422': 'At N>1 it still REFUSES rather than picking.',
-  'src/relay/relay.ts:9438': 'return this.rotateSeat(this.#leadImplementer().id, reason)',
+  'src/relay/relay.ts:9478': 'At N>1 it still REFUSES rather than picking.',
+  'src/relay/relay.ts:9494': 'return this.rotateSeat(this.#leadImplementer().id, reason)',
   // The four seat-scoped reads that answer the four hazards the old section listed: the seat's
   // policy, its spec, its tree, and the tree the replacement is launched in.
-  'src/relay/relay.ts:9614': 'const cfg = rotationFor(this.#opts.rotation, seatId)',
-  'src/relay/relay.ts:9666': 'const spec = implementerSeats(this.#opts).find((s) => s.id === seatId)!',
-  'src/relay/relay.ts:9673': 'const root = this.#rootOf(seatId)',
-  'src/relay/relay.ts:9711': 'const ctx = { cwd: root, watchdogMs:',
-  'src/relay/relay.ts:9718': 'audition = { id: `${spec.id}~replacement`',
+  'src/relay/relay.ts:9670': 'const cfg = rotationFor(this.#opts.rotation, seatId)',
+  'src/relay/relay.ts:9722': 'const spec = implementerSeats(this.#opts).find((s) => s.id === seatId)!',
+  'src/relay/relay.ts:9729': 'const root = this.#rootOf(seatId)',
+  'src/relay/relay.ts:9767': 'const ctx = { cwd: root, watchdogMs:',
+  'src/relay/relay.ts:9774': 'audition = { id: `${spec.id}~replacement`',
 
   // Live-claim section in the same note: `Rotation is seat-local` and the `rotationWatch`
   // subsection under it (#370), the same treatment #367 gave the section after them. Their old
@@ -306,15 +306,15 @@ export const CITED: Record<string, string> = {
   // `rotation_pending`: declared, entered only by `#rotating`, restored after, and asserted from
   // inside the transaction.
   'src/relay/dispatch.ts:277': "| 'rotation_pending'",
-  'src/relay/relay.ts:9934': "if (exec) exec.state = 'rotation_pending'",
-  'src/relay/relay.ts:9938': 'if (exec && was !== undefined) exec.state = was',
+  'src/relay/relay.ts:9990': "if (exec) exec.state = 'rotation_pending'",
+  'src/relay/relay.ts:9994': 'if (exec && was !== undefined) exec.state = was',
   'src/relay/seatRotation.test.ts:373': "assert.deepEqual(during, { state: 'rotation_pending', graded: true })",
   // The two degradation fields: declared on the seat rather than the session, and reset at the
   // swap an accepted rotation makes. The reset is pinned as a range because the cursor line
   // alone also appears in `#acknowledge`, so it is not a pin by itself.
   'src/relay/relay.ts:194': 'baselineGeneration: number',
   'src/relay/relay.ts:202': 'degradationCursor: number',
-  'src/relay/relay.ts:9801-9802':
+  'src/relay/relay.ts:9857-9858':
     'impl.baselineGeneration = 0\n' +
     '      impl.degradationCursor = impl.events.length',
   // The half that is NOT built. This locates the `rotationWatch` declaration and checks it is
