@@ -1588,8 +1588,6 @@ export async function runSession(opts: SessionOptions): Promise<number> {
   })()
 
   let run: RunHandle | undefined
-  /** Resolves when a run reaches a terminal outcome. Used by the non-interactive form. */
-  let runEnded: (() => void) | undefined
   /**
    * The ending the CONSOLE knows about when the run itself never got to produce one.
    *
@@ -1615,9 +1613,6 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * answered at some point in this session".
    */
   let answeredPause = false
-  const firstRunEnded = new Promise<void>((resolve) => {
-    runEnded = resolve
-  })
   /**
    * Whether `--checkpoint` has been spent.
    *
@@ -1662,13 +1657,11 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * cannot tell a run that is ending from one that is working (#464). Matched against `run` by
    * identity, so it lapses with the run it is about and the next run starts without it.
    *
-   * THAT LAST CLAUSE IS UNTESTED, and stated here rather than left to be discovered: replacing
-   * the identity match below with a bare `ending === undefined` leaves every test green. It is
-   * not reachable from a piped console at all -- one driven from a pipe or a fifo ends with its
-   * FIRST run (`firstRunEnded` races stdin closing, `src/repl/session.ts:3046`), so there is
-   * never a second run for a stale `ending` to describe. A terminal console does outlive its
-   * run, which is where the guard earns its keep and where a test for it would have to live
-   * (`src/repl/session.tty.test.ts`). Found by mutation rather than by review.
+   * THAT LAST CLAUSE WAS UNTESTED, found by mutation rather than by review: replacing the identity
+   * match below with a bare `ending === undefined` left every test green, because a piped console
+   * used to end with its FIRST run and so never had a second run for a stale `ending` to describe.
+   * Since #472 a piped console outlives its run as a terminal one does, so the second run is
+   * reachable from a scripted stdin.
    */
   let ending: { handle: RunHandle; resolvedPause: boolean } | undefined
   /** Why a command that needs an open pause cannot act, when the run is not at one. */
@@ -2002,9 +1995,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // --follow` stops on `ended` and would never stop at all.
       //
       // The same shape as the guard in `refreshPrompt`, for the same reason it gives: a run torn
-      // down mid-turn keeps resolving after readline has closed. `runEnded` is skipped with the
-      // rest deliberately -- the piped form races it before this point, so by here it has either
-      // fired or been overtaken by the `close` that set `done`.
+      // down mid-turn keeps resolving after readline has closed.
       if (done) return
       if (s.kind === 'ended') {
         write(`\n${summaryLine('===', `run ended: ${s.outcome.reason}${s.outcome.detail ? ` — ${s.outcome.detail}` : ''}`, width)}`)
@@ -2055,7 +2046,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
         // starts another one. A status saying `ended` while a live console sits at the
         // prompt would tell a poller nobody is there.
         recording.set('starting', { outcome: s.outcome })
-        runEnded?.()
+        // Said once per run, and only where nobody can see a prompt: a script reading this log
+        // is the one reader who would otherwise wait for an exit that is no longer coming (#472).
+        if (!interactive) write(dim('  the session stays open for the next goal: write one, or close stdin or send /exit to end it'))
         refreshPrompt()
         prompt()
         return
@@ -2809,7 +2802,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2862`, `src/repl/session.ts:2897`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2855`, `src/repl/session.ts:2890`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -3020,13 +3013,18 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       write(dim('  no goal given — type one to start, or /help'))
     }
 
-    // At a terminal, the session outlives a run: participants stay alive between tasks so
-    // the next instruction does not pay for a fresh pair of sessions, and the console
-    // returns to the prompt.
+    // The session outlives a run, at a terminal and piped alike: participants stay alive
+    // between tasks so the next instruction does not pay for a fresh pair of sessions, and the
+    // console returns to the prompt.
     //
-    // Piped, it does not. A script has no way to say "I am finished thinking" other than
-    // closing its input, and a console that waits for that after the work is done is a
-    // hang — which is exactly what it became, for every test, until this distinction.
+    // What ends it differs only in spelling. At a terminal it is `/exit` or Ctrl-D. Piped, it is
+    // `/exit` or EOF -- a script has no other way to say "I am finished", and closing its input
+    // is a perfectly good way to say it. It USED to end with the first run instead (#472), on
+    // the reading that waiting for EOF after the work was done would hang every caller that
+    // never closed its input. That was true of the tests and of nothing else: every such caller
+    // can close the stream, and an agent driving a held fifo -- the arrangement the docs
+    // recommend -- got one task per session and lost its participants' context with it. See
+    // docs/DESIGN.md.
     if (interactive) {
       await new Promise<void>((resolve) => {
         closed = resolve
@@ -3041,11 +3039,15 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       //
       // Found by driving `--operator agent` from a non-terminal for the first time: a redirect
       // from a file, or a pipe from one `echo`, delivers everything and then EOF.
+      //
+      // EOF settles it, and the session never has to guess in advance whether its input can still
+      // deliver: at the moment EOF arrives, either a run is in flight -- the #191 case, torn down
+      // and recorded as such below -- or none is, and the session ends with the last run's own
+      // outcome. `done` means `/exit` already chose to leave, which is not a lost channel.
       const ended = Symbol('run ended')
-      const won = await Promise.race([
-        firstRunEnded.then(() => ended),
-        new Promise<symbol>((resolve) => rl!.once('close', () => resolve(Symbol('stdin closed')))),
-      ])
+      const won = await new Promise<symbol>((resolve) =>
+        rl!.once('close', () => resolve(run === undefined || done ? ended : Symbol('stdin closed'))),
+      )
       if (won !== ended) {
         // The record's half of the same fact (#266). The yellow line below is addressed to
         // whoever is watching the terminal now; this is addressed to whoever reads the record
@@ -3092,10 +3094,10 @@ export async function runSession(opts: SessionOptions): Promise<number> {
           // which is what the first shape of this seam produced. A counterfactual worth
           // asserting on has to differ from the real flow in one thing, not two.
           //
-          // So the run's own settlement is what is handed over, rather than `firstRunEnded`:
-          // that resolver lives past the `done` guard inside `supervise` and is deliberately
-          // skipped on this path. `RunHandle#settled` answers the same question at the source,
-          // and a second waiter on it is what `untilPause` already supports.
+          // So the run's own settlement is what is handed over: `supervise` stops at its `done`
+          // guard on this path, so nothing it does can say when the run settled.
+          // `RunHandle#settled` answers the question at the source, and a second waiter on it is
+          // what `untilPause` already supports.
           done = true
           const settling = run?.settled()
           await opts.onControlChannelClosed({ whenRunEnded: settling ? settling.then(() => undefined) : Promise.resolve() })
@@ -3130,85 +3132,101 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // ever calling it, so `done` stayed false while readline was closed underneath the
     // callbacks that check it.
     done = true
-    process.off('SIGINT', onInterrupt)
-    process.off('SIGTERM', onInterrupt)
-    // `leave()` releases it too, and this is the path a throw or a piped run takes — which
-    // is exactly the case where a stale title would survive with nothing left to explain it.
-    if (liveTerminal) target.write(releaseTitleSequence())
-    screen?.close()
-    rl?.close()
-    // `ended` is published LAST, when the run has actually stopped (#257).
-    //
-    // It used to be the first line of this teardown, which made `ended` mean "the console has
-    // begun putting itself away" rather than "the run is over". A poller reading during the
-    // drain got one document that disagreed with itself -- `state: ended` beside `alive: true`
-    // and `progress: in_turn` -- and `until [ "$(conclave status --json | jq -r .state)" !=
-    // running ]` returned while two CLI children were still being killed and the last verdict
-    // had not been read. It also collapsed the window #252 exists to open: a control channel
-    // that dies is reported the instant readline sees EOF, and the `ended` write landed
-    // microseconds later, so there was no moment in which a run was `running` with a dead
-    // channel.
-    //
-    // Nothing is delayed by the move: the same awaits in the same order, one write relocated.
-    //
-    // And it is NOT written at all when the teardown fails, which is the other half of the same
-    // point. `Relay.stop()` closes the seats in a loop with no `catch`, so a close that rejects
-    // comes back out of it with the seats after that one never closed and the run's cleanup
-    // unfinished -- a state in which `ended` would be exactly the lie this change is removing,
-    // told about a run that may still have children. The record keeps whatever the run last
-    // actually said instead, and for a process that then exits, `state != ended` beside a pid
-    // that is gone is `abandoned` -- computed by `readSession`, added beside the raw state in
-    // the JSON and substituted for it in the prose view. The recorder is still closed on that
-    // path, in the `finally`: its heartbeat
-    // has to stop and its final snapshot has to be taken however the stop went.
+    // The console holds the process open until its own teardown has finished (#472). Nothing
+    // else is guaranteed to: the seats' children are gone once `relay.stop()` returns, readline
+    // is closed, and the recorder's drain waits on an UNREFERENCED timer by design -- so a
+    // session ending between runs, with its follow loop parked and nothing left holding the
+    // event loop, drained and exited 0 halfway through, before `ended` was written. That shape
+    // was unreachable while a piped console always ended mid-run; the in-process demo is what
+    // found it. Cleared on every way out of this block, so it never outlives the teardown.
+    const holdingOpen = setInterval(() => {}, 60_000)
     try {
-      // AFTER the relay: stopping it is what closes the event stream, and closing the
-      // recorder first would cut the terminal `run_end` off before it was read.
-      await relay.stop(closingOutcome)
+      process.off('SIGINT', onInterrupt)
+      process.off('SIGTERM', onInterrupt)
+      // `leave()` releases it too, and this is the path a throw or a piped run takes — which
+      // is exactly the case where a stale title would survive with nothing left to explain it.
+      if (liveTerminal) target.write(releaseTitleSequence())
+      screen?.close()
+      rl?.close()
+      // `ended` is published LAST, when the run has actually stopped (#257).
+      //
+      // It used to be the first line of this teardown, which made `ended` mean "the console has
+      // begun putting itself away" rather than "the run is over". A poller reading during the
+      // drain got one document that disagreed with itself -- `state: ended` beside `alive: true`
+      // and `progress: in_turn` -- and `until [ "$(conclave status --json | jq -r .state)" !=
+      // running ]` returned while two CLI children were still being killed and the last verdict
+      // had not been read. It also collapsed the window #252 exists to open: a control channel
+      // that dies is reported the instant readline sees EOF, and the `ended` write landed
+      // microseconds later, so there was no moment in which a run was `running` with a dead
+      // channel.
+      //
+      // Nothing is delayed by the move: the same awaits in the same order, one write relocated.
+      //
+      // And it is NOT written at all when the teardown fails, which is the other half of the same
+      // point. `Relay.stop()` closes the seats in a loop with no `catch`, so a close that rejects
+      // comes back out of it with the seats after that one never closed and the run's cleanup
+      // unfinished -- a state in which `ended` would be exactly the lie this change is removing,
+      // told about a run that may still have children. The record keeps whatever the run last
+      // actually said instead, and for a process that then exits, `state != ended` beside a pid
+      // that is gone is `abandoned` -- computed by `readSession`, added beside the raw state in
+      // the JSON and substituted for it in the prose view. The recorder is still closed on that
+      // path, in the `finally`: its heartbeat
+      // has to stop and its final snapshot has to be taken however the stop went.
+      try {
+        // AFTER the relay: stopping it is what closes the event stream, and closing the
+        // recorder first would cut the terminal `run_end` off before it was read.
+        await relay.stop(closingOutcome)
+      } finally {
+        // Then the recorder's own final refresh, AWAITED, so the last turn's grade is in the
+        // document before the line that says the run is over -- rather than arriving in a write
+        // after it, which is what a reader who stopped at `ended` would never see.
+        await recording.close()
+      }
+      // With the outcome the console knows, when the run never produced one of its own (#266).
+      //
+      // `relay.outcome` and NOT `closingOutcome`, although the two agree on every path anyone has
+      // reached. What the relay ended on is what the terminal `run_end` carried, so reading it
+      // back is what makes this document a record of the stream rather than a second opinion
+      // about it. If the run finished in the window between the EOF and this teardown, `#end`
+      // latched its `done` and refused the ending we offered -- and this reads back the `done`,
+      // where a local value would have relabelled a healthy run. `closingOutcome` remains the
+      // fallback for the one case that leaves nothing to read back: `stop()` throwing before it
+      // ends the run, which does not reach this line today but would silently restore the whole
+      // #266 defect if it ever did.
+      //
+      // PINNED SINCE #274 -- AGAINST A CONSTRUCTED ORDERING, WHICH IS THE HONEST DESCRIPTION.
+      // Replacing `relay.outcome ?? closingOutcome` with `closingOutcome` used to survive the
+      // whole suite: both values derive from the one ending handed to `relay.stop()` above, so
+      // they are equal on every ordering the code can currently produce. The ordering they would
+      // differ on -- a run finishing between the EOF and here -- IS NOT REACHABLE TODAY and has
+      // never been observed: nothing yields between the race resolving and `stop()` calling
+      // `#end`, so there is no interval for a run to finish in.
+      //
+      // `an ending handed to stop() cannot relabel a run that had already finished`
+      // (src/relay/stopWhilePaused.test.ts) pins the guarantee where it lives, in `#end`. What
+      // nothing pinned was the console's USE of it, so agreement between this document and
+      // `events.ndjson` is structural rather than asserted for as long as no yield exists above.
+      // `SessionOptions.onControlChannelClosed` inserts one deliberately, and `#274 the console
+      // records the ending the relay latched, on an ordering only the seam can construct`
+      // (src/repl/session.test.ts) drives it: the held turn is released inside that injected
+      // yield, the run reaches `done` on its own, and both records are read back. That test is
+      // what fails when this reads `closingOutcome` -- so the composition is future-proofed
+      // rather than currently exercised, which is a smaller claim than coverage and the one that
+      // is true.
+      //
+      // Guarded on `closingOutcome` rather than written unconditionally: a console that never ran
+      // anything still gets `stopped` out of `relay.outcome`, and an `outcome` on a session that
+      // never had a run is a key claiming a run ended. Passing `undefined` is exactly the call
+      // this line has always made -- `set` carries the last outcome forward when given none.
+      recording.set('ended', closingOutcome ? { outcome: relay.outcome ?? closingOutcome } : undefined)
+      tee?.end()
     } finally {
-      // Then the recorder's own final refresh, AWAITED, so the last turn's grade is in the
-      // document before the line that says the run is over -- rather than arriving in a write
-      // after it, which is what a reader who stopped at `ended` would never see.
-      await recording.close()
+      clearInterval(holdingOpen)
     }
-    // With the outcome the console knows, when the run never produced one of its own (#266).
-    //
-    // `relay.outcome` and NOT `closingOutcome`, although the two agree on every path anyone has
-    // reached. What the relay ended on is what the terminal `run_end` carried, so reading it
-    // back is what makes this document a record of the stream rather than a second opinion
-    // about it. If the run finished in the window between the EOF and this teardown, `#end`
-    // latched its `done` and refused the ending we offered -- and this reads back the `done`,
-    // where a local value would have relabelled a healthy run. `closingOutcome` remains the
-    // fallback for the one case that leaves nothing to read back: `stop()` throwing before it
-    // ends the run, which does not reach this line today but would silently restore the whole
-    // #266 defect if it ever did.
-    //
-    // PINNED SINCE #274 -- AGAINST A CONSTRUCTED ORDERING, WHICH IS THE HONEST DESCRIPTION.
-    // Replacing `relay.outcome ?? closingOutcome` with `closingOutcome` used to survive the
-    // whole suite: both values derive from the one ending handed to `relay.stop()` above, so
-    // they are equal on every ordering the code can currently produce. The ordering they would
-    // differ on -- a run finishing between the EOF and here -- IS NOT REACHABLE TODAY and has
-    // never been observed: nothing yields between the race resolving and `stop()` calling
-    // `#end`, so there is no interval for a run to finish in.
-    //
-    // `an ending handed to stop() cannot relabel a run that had already finished`
-    // (src/relay/stopWhilePaused.test.ts) pins the guarantee where it lives, in `#end`. What
-    // nothing pinned was the console's USE of it, so agreement between this document and
-    // `events.ndjson` is structural rather than asserted for as long as no yield exists above.
-    // `SessionOptions.onControlChannelClosed` inserts one deliberately, and `#274 the console
-    // records the ending the relay latched, on an ordering only the seam can construct`
-    // (src/repl/session.test.ts) drives it: the held turn is released inside that injected
-    // yield, the run reaches `done` on its own, and both records are read back. That test is
-    // what fails when this reads `closingOutcome` -- so the composition is future-proofed
-    // rather than currently exercised, which is a smaller claim than coverage and the one that
-    // is true.
-    //
-    // Guarded on `closingOutcome` rather than written unconditionally: a console that never ran
-    // anything still gets `stopped` out of `relay.outcome`, and an `outcome` on a session that
-    // never had a run is a key claiming a run ended. Passing `undefined` is exactly the call
-    // this line has always made -- `set` carries the last outcome forward when given none.
-    recording.set('ended', closingOutcome ? { outcome: relay.outcome ?? closingOutcome } : undefined)
-    tee?.end()
   }
+  // Every ending is 0 here, whatever the outcome -- that mapping is #461's to change, not this
+  // code's. #472 only decided WHICH run's outcome a session ends on now that it can hold several:
+  // the last one, which is what the record carries forward into `ended`. Nothing reads it for
+  // the exit code today, so that answer changes no code.
   return 0
 }

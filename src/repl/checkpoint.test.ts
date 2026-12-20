@@ -29,12 +29,14 @@
 
 import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { PassThrough, Writable } from 'node:stream'
 import test, { type TestContext } from 'node:test'
 import type { AgentSession } from '../contract/session.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
+import { endAfterRunEnded } from '../testkit/afterRun.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
@@ -172,12 +174,13 @@ test('--checkpoint arms the first run, and the run stops at the milestone rather
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // `/continue` releases the checkpoint pause; the run then ends on the advisor's own DONE,
   // which is the release proved from the outside. Written only once the pause is on screen --
   // see `untilText`.
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   input.write('/continue\n')
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
 
   const text = out.text()
@@ -214,21 +217,26 @@ test('a run that ends without the signal says so in its outcome, rather than rea
   const out = collect()
   // The advisor never signals and the round budget runs out. Every way a run can end has to say
   // this, and the budget is the one an unattended checkpoint most often meets.
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Build the parser.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 2,
-    checks: [],
-    checkpoint: 'the parser lands',
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do a thing.', 'Do another.', 'Do a third.'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.', 'Did it.', 'Did it.'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Build the parser.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 2,
+      checks: [],
+      checkpoint: 'the parser lands',
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do a thing.', 'Do another.', 'Do a third.'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.', 'Did it.', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
 
   const doc = status(dir)
@@ -269,12 +277,13 @@ test('an aborted checkpoint pause keeps the signal, and the run makes no not-rea
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // ABORTED at the checkpoint's own pause. The advisor signalled and the operator ended the run
   // instead of accepting it -- which is not the same decision as continuing, and must not be
   // recorded as one.
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   input.write('/abort I want to look at this myself\n')
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
 
   const doc = status(dir)
@@ -293,20 +302,25 @@ test('an aborted checkpoint pause keeps the signal, and the run makes no not-rea
 test('a session with no checkpoint produces the document it always produced', async (t) => {
   const dir = repo(t)
   const out = collect()
-  const code = await runSession({
-    cwd: dir,
-    goal: 'Keep the work moving.',
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+  const input = script([])
+  const code = await endAfterRunEnded(
+    runSession({
+      cwd: dir,
+      goal: 'Keep the work moving.',
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+      input,
+      output: out.stream,
     }),
-    input: script([]),
-    output: out.stream,
-  })
+    input,
+    { text: out.text, dir },
+  )
   assert.equal(code, 0)
   const doc = status(dir)
   // ABSENT, not a record saying nothing. A machine reader asks whether the key is there, and a
@@ -344,6 +358,7 @@ test('/checkpoint arms a run already going, and its DONE is then refused', async
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // Written into the input stream, which is what `--operator agent` does through a fifo: one
   // line, one command, and no second dispatcher between the two spellings. Armed once the run is
   // demonstrably going, which is the case this covers.
@@ -351,7 +366,7 @@ test('/checkpoint arms a run already going, and its DONE is then refused', async
   input.write('/checkpoint the parser lands\n')
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   input.write('/continue\n')
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
 
   const text = out.text()
@@ -383,11 +398,12 @@ test('/checkpoint with no milestone is refused, and nothing is armed', async (t)
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the run to be going', out.text, /advisor → implementer/)
   input.write('/checkpoint\n')
   input.write('/checkpoint    \n')
   await untilText('the refusal', out.text, /\/checkpoint needs a milestone/)
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
   assert.ok(!('checkpoint' in status(dir)), 'a refused /checkpoint arms nothing')
   assert.equal((status(dir)['outcome'] as { reason: string }).reason, 'done')
@@ -439,11 +455,12 @@ test('a second /checkpoint replaces the first, and says which it replaced', asyn
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the run to be going', out.text, /advisor → implementer/)
   input.write('/checkpoint the tests pass\n')
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   input.write('/continue\n')
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
   // Two armed checkpoints would need an order and a single MILESTONE: reply names neither, so
   // the second displaces the first -- and an operator not told that has a milestone they believe
@@ -479,6 +496,7 @@ test('/state reads armed, then signalled, then continued — three states, never
     input,
     output: out.stream,
   })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // THE ARMED READING FIRST, before the advisor has signalled anything. Without this the
   // `armed` arm of the renderer is never exercised, and a mutation that deleted it would prove
   // nothing -- which is the same "test that could not fail" this file exists to avoid.
@@ -496,7 +514,7 @@ test('/state reads armed, then signalled, then continued — three states, never
   await untilText('the run to get past the checkpoint', out.text, /Now the tests\./)
   input.write('/state\n')
   await untilText('the continued reading', out.text, /continued; nothing is armed now/)
-  const code = await running
+  const code = await afterRun
   assert.equal(code, 0)
   const text = out.text()
   // BOTH readings, because they answer different questions an operator asks at this command:
@@ -515,6 +533,10 @@ test('/state reads armed, then signalled, then continued — three states, never
 })
 
 test('--checkpoint arms the FIRST run only, not every run the console later starts', async (t) => {
+  // TWO runs, on one held input (#485). This test used to drive ONE: a piped console ended with
+  // its first run, so the second run its name is about never started, and making every run
+  // re-arm the launch checkpoint left it green. Since #472 a piped console outlives its run, so
+  // the second goal is typed into the same session, as an operator at a terminal would type it.
   const dir = repo(t)
   const out = collect()
   const input = new PassThrough()
@@ -529,24 +551,57 @@ test('--checkpoint arms the FIRST run only, not every run the console later star
     checks: [],
     checkpoint: 'the parser lands',
     registry: registryOf({
-      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE'])],
-      claude: [slow('impl', 'claude', ['ack'])],
+      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE', 'Wire it up.', 'DONE'])],
+      claude: [slow('impl', 'claude', ['ack', 'Wired.'])],
     }),
     input,
     output: out.stream,
   })
+  const finished = endAfterRunEnded(running, input, { text: out.text, dir, runs: 2 })
+  // Whatever an assertion below does, the session is not left holding its input open.
+  t.after(async () => {
+    input.end()
+    await finished.catch(() => {})
+  })
+  const armings = () => (out.text().match(/checkpoint armed: the run stops/g) ?? []).length
+  const summaries = () => (out.text().match(/run ended: /g) ?? []).length
+
   await untilText('the console to be up', out.text, /type one to start/)
   input.write('Build the parser.\n')
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   input.write('/continue\n')
-  const code = await running
-  assert.equal(code, 0)
+  await untilText('the first run to end', out.text, /run ended: done/)
+  assert.equal(armings(), 1, 'the launch flag armed the first run')
+
+  input.write('Wire the parser into the CLI.\n')
+  // Read the count once the second run has visibly started -- it announces an arming the moment
+  // it makes one -- or ended, whichever comes first. Asserting before awaiting the end is what
+  // makes a re-arming fail HERE, as a second arming, rather than as a run that cannot finish
+  // because its DONE is refused.
+  await waitFor(() => armings() >= 2 || summaries() >= 2, {
+    within: 10_000,
+    describe: 'the second run to arm a checkpoint or to end',
+  })
   // ARMED EXACTLY ONCE. The console announces an arming when it makes one, so a second
   // announcement is a second arming -- and a second run silently holding the first run's
   // milestone would refuse its DONE for work that milestone was never about.
-  const armings = out.text().match(/checkpoint armed: the run stops/g) ?? []
-  assert.equal(armings.length, 1, `the launch flag arms one run: ${armings.length} armings`)
-  void t
+  assert.equal(armings(), 1, `the launch flag arms one run, not the second: ${armings()} armings`)
+
+  assert.equal(await finished, 0)
+  // And the second run genuinely ran to its own ending, unarmed: its DONE was accepted.
+  const found = resolveSession(dir)
+  assert.ok('session' in found, 'the session recorded itself')
+  const ends = readFileSync(found.session.status.eventsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>)
+    .filter((e) => e['type'] === 'run_end')
+  assert.deepEqual(
+    ends.map((e) => e['reason']),
+    ['done', 'done'],
+    'two runs in one session, the second ending on its DONE',
+  )
 })
 
 /**
@@ -788,6 +843,63 @@ test('with no pause open, the pause commands do not claim one was resolved (#464
   assert.match(said, /no pause is open, and the run is ending/)
 })
 
+test("an abort note lapses with its run: the next run's pause commands describe that run (#464, #472)", async (t) => {
+  // The note `/abort` leaves (`ending`) is matched to its run by HANDLE IDENTITY, so a second run
+  // starts without it. That guard was unreachable until #472: a piped console ended with its first
+  // run, so there was never a second run for a stale note to misdescribe, and dropping the
+  // identity match left every test green. Here the first run is aborted, a second goal is typed
+  // into the same session, and while the second run is working the pause commands must say what
+  // IT is doing -- running, with no pause -- not that "the run is ending" because the first one did.
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'ack', 'Wired it.', 'NONE'])
+  impl.holdTurn = 1
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: [],
+    registry: registryOf({
+      codex: [slow('advisor', 'codex', ['Write the parser.', 'DONE', 'Wire it up.', 'DONE', 'DONE'])],
+      claude: [impl],
+    }),
+    input,
+    output: out.stream,
+  })
+  const finished = endAfterRunEnded(running, input, { text: out.text, dir, runs: 2 })
+  t.after(async () => {
+    if (impl.holding) impl.releaseTurn()
+    input.end()
+    await finished.catch(() => {})
+  })
+
+  // RUN ONE: aborted with no pause open, which leaves the note behind.
+  await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its first-run turn' })
+  await answerTo('/abort', out, input)
+  // The precondition, observed: the note exists and describes the run it belongs to.
+  assert.match(await answerTo('/continue', out, input), /no pause is open, and the run is ending/)
+  impl.releaseTurn()
+  await untilText('the first run to end', out.text, /run ended: /)
+
+  // RUN TWO, in the same session, held mid-turn so it is visibly working.
+  impl.holdTurn = impl.received.length
+  input.write('Wire the parser into the CLI.\n')
+  await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in a second-run turn' })
+  for (const command of ['/continue', '/wait']) {
+    const said = await answerTo(command, out, input)
+    assert.match(said, /no pause is open \(running\)/, `${command} describes the second run: ${JSON.stringify(said)}`)
+    assert.doesNotMatch(said, /ending/, `${command} must not carry the first run's abort note: ${JSON.stringify(said)}`)
+  }
+
+  // And the second run ends on its own terms, so the session closes cleanly after both.
+  await answerTo('/abort', out, input)
+  impl.releaseTurn()
+  assert.equal(await finished, 0)
+})
+
 test('the status document leaves paused once /abort is accepted, not once the run ends (#464)', async (t) => {
   const { dir, out, input, held } = await pausedWithASeatInFlight(t)
   assert.equal(status(dir)['state'], 'paused', 'the document must say paused first, or leaving it proves nothing')
@@ -797,11 +909,12 @@ test('the status document leaves paused once /abort is accepted, not once the ru
 })
 
 test('a report that arrives during an abort teardown is rendered before the run ends (#464)', async (t) => {
-  const { out, input, held, running } = await pausedWithASeatInFlight(t)
+  const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await answerTo('/abort', out, input)
   assert.ok(!out.text().includes(DRAINED_REPORT), 'the report must not have arrived yet')
   held.releaseTurn()
-  assert.equal(await running, 0)
+  assert.equal(await afterRun, 0)
   const text = out.text()
   const report = text.indexOf(DRAINED_REPORT)
   const ended = text.indexOf('run ended:')
@@ -810,14 +923,15 @@ test('a report that arrives during an abort teardown is rendered before the run 
 })
 
 test('an event that arrives during an abort teardown is rendered before the run ends (#464)', async (t) => {
-  const { out, input, held, running } = await pausedWithASeatInFlight(t)
+  const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await answerTo('/abort', out, input)
   // The seat's `turn_end`, which the console renders as this line from the EVENT stream. The
   // report above travels by the routing log, so neither test covers the other's path. Only text
   // from here on counts: the seat's briefing turn printed the same line before the pause.
   const from = out.text().length
   held.releaseTurn()
-  assert.equal(await running, 0)
+  assert.equal(await afterRun, 0)
   const text = out.text().slice(from)
   const finished = text.indexOf('implementer-2 finished in')
   const ended = text.indexOf('run ended:')

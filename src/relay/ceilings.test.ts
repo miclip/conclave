@@ -41,6 +41,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { listSessions, type SessionStatus } from '../workspace/sessionRecord.ts'
 import { concurrentSeats, queueDepth, type SeatExecution, type Task, type TaskRuntime } from './dispatch.ts'
 import { Relay, type RelayOptions } from './relay.ts'
+import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
 
 function repo(t: TestContext): string {
   const dir = tempDir(t, 'conclave-ceilings')
@@ -95,14 +96,6 @@ async function quietly<T>(work: () => Promise<T>): Promise<T> {
     console.log = log
     console.error = error
   }
-}
-
-function sink(): NodeJS.WritableStream {
-  return new Writable({
-    write(_c, _e, cb) {
-      cb()
-    },
-  })
 }
 
 /** An advisor that keeps steering and an implementer that keeps working, so only a ceiling ends it. */
@@ -162,10 +155,16 @@ async function dispatchesVia(t: TestContext, command: 'relay' | 'session', flags
   const registry = registryOf({ 'fake-advisor': [advisor], 'fake-impl': [impl] })
   try {
     process.chdir(dir)
+    const input = new PassThrough()
+    const screen = textSink()
     await quietly(() =>
-      main(
-        [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', '4', ...flags],
-        command === 'session' ? { registry, input: new PassThrough(), output: sink() } : { registry },
+      endAfterRunEnded(
+        main(
+          [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', '4', ...flags],
+          command === 'session' ? { registry, input, output: screen.stream } : { registry },
+        ),
+        input,
+        { text: screen.text, dir },
       ),
     )
   } finally {
@@ -370,9 +369,14 @@ async function launchVia(
     process.chdir(dir)
     console.log = (...a: unknown[]) => void chunks.push(`${a.join(' ')}\n`)
     console.error = (...a: unknown[]) => void chunks.push(`${a.join(' ')}\n`)
-    await main(
-      [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', '2', ...flags],
-      command === 'session' ? { registry, input: new PassThrough(), output: out } : { registry },
+    const input = new PassThrough()
+    await endAfterRunEnded(
+      main(
+        [command, 'Keep the work moving.', '--advisor', 'fake-advisor', '--implementer', 'fake-impl', '--rounds', '2', ...flags],
+        command === 'session' ? { registry, input, output: out } : { registry },
+      ),
+      input,
+      { text: () => chunks.join(''), dir },
     )
     const sessions = listSessions(dir)
     assert.equal(sessions.length, 1, `conclave ${command} must have recorded exactly one session`)
