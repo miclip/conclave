@@ -1278,7 +1278,7 @@ export interface RecordableRelay {
   readonly operator: 'human' | 'agent'
   /** Whether the session has been stopped, as opposed to a run within it having ended (#189). */
   readonly stopped: boolean
-  /** Resolves when another run opens the stream, or when the session ends. See `whenObservable`. */
+  /** Resolves when another run opens the stream. NOT promised at session end: race it (#487). */
   whenObservable(): Promise<void>
   readonly participants: readonly {
     id: string
@@ -1917,8 +1917,14 @@ export function recordSession(
     let written = 0
     let skip = 0
     let it = relay.observe({ replay: true })[Symbol.asyncIterator]()
+    // The loop's own way out of the park below. A session that ends between runs has no run left
+    // to open the stream, and the relay does not promise to say so: its stream closed with the
+    // last run, and stopping it does not close the stream again (#487).
+    let wake!: () => void
+    const woken = new Promise<void>((r) => (wake = r))
     stop = () => {
       detached = true
+      wake()
       void it.return?.()
     }
     for (;;) {
@@ -1927,7 +1933,7 @@ export function recordSession(
         if (detached || relay.stopped) return
         // Parked rather than polled: nothing is observable until another run starts, and a
         // recorder spinning between runs is worse than one waiting to be told.
-        await relay.whenObservable()
+        await Promise.race([relay.whenObservable(), woken])
         if (detached || relay.stopped) return
         skip = written
         it = relay.observe({ replay: true })[Symbol.asyncIterator]()
@@ -2005,8 +2011,9 @@ export function recordSession(
      * no line saying the run had finished. Both front-ends did exactly that, and it was
      * found by reading a recorded file rather than by any test.
      *
-     * The race is a backstop for a caller that never stops the relay at all: teardown that
-     * hangs is worse than teardown that gives up.
+     * The race is a backstop and not a path: `stop` wakes the follow loop itself, parked or not,
+     * whether or not the relay was ever stopped (#487). It stays because teardown that hangs is
+     * worse than teardown that gives up.
      *
      * Then one last snapshot, AWAITED and taken after the stream is done. The last turn of a
      * run is graded at the very end, so a recorder that detached without re-reading would leave

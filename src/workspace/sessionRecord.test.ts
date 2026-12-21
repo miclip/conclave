@@ -150,7 +150,7 @@ function fakeRelay(opts?: {
     //
     // Most doubles here are ONE session with ONE run, so their session ends exactly when their
     // stream does and this reports it -- otherwise the follow loop parks waiting for a run
-    // that is never going to start, and every test pays the two-second detach race.
+    // that is never going to start, until `close()` wakes it (#487).
     //
     // `multiRun` is for the cases that model what a console actually does: close a run, keep
     // the session, start another. There the two are not the same event, and saying so is the
@@ -1781,6 +1781,42 @@ test('#189 a second run reaches the record, and so does anything said between th
     1,
     'run 1 must appear once, not again on every re-attach',
   )
+})
+
+test('#487 closing between runs settles the parked follow loop instead of waiting out the backstop', async (t) => {
+  const root = tempDir(t, 'conclave-record')
+  const relay = fakeRelay({ multiRun: true })
+  let parked = 0
+  const whenObservable = relay.whenObservable
+  relay.whenObservable = () => {
+    parked++
+    return whenObservable()
+  }
+  const recording = recordSession(relay, {
+    repoRoot: root,
+    id: 'between-runs',
+    goal: 'g',
+    front: 'session',
+    startedAt: Date.now(),
+    build: 'test-build',
+  })
+
+  relay.stream.emit({ type: 'run_end', reason: 'done' })
+  relay.stream.close()
+  await until('the follow loop to park between runs', () => (parked > 0 ? true : undefined))
+  // Deliberately neither `endSession()` nor a second `stream.close()`: either would release the
+  // park from the relay's side, and what is under test is that the recorder needs neither.
+  assert.equal(relay.stopped, false)
+
+  // Elapsed time IS the proof that `following` settled, not a proxy for it. `close()` races
+  // exactly two things, `following` and a 2s timer, so returning before the timer can fire leaves
+  // `following` as the only thing that could have won. The bound is half the backstop: far above
+  // what the final refresh costs here, and unreachable by a close that waited the timer out.
+  const began = performance.now()
+  await recording.close()
+  const took = performance.now() - began
+  t.diagnostic(`close() took ${took.toFixed(1)}ms`)
+  assert.ok(took < 1_000, `close() took ${took.toFixed(0)}ms: the parked follow loop did not settle`)
 })
 
 test('#189 late child activity still never reaches the record', async (t) => {

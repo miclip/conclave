@@ -3285,7 +3285,7 @@ export class Relay {
   }
 
   /**
-   * Resolves when the next run opens the stream, or when the session ends (#189).
+   * Resolves when the next run opens the stream (#189). Session end is NOT promised (#487).
    *
    * For a consumer whose subject is the SESSION rather than one run -- the record. Its
    * subscription ends with each run, and `observe()` on a closed stream returns an iterator
