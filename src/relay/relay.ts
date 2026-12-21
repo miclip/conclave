@@ -5621,7 +5621,7 @@ export class Relay {
    * writing down because it points at a different mechanism: the loop is suspended at `await
    * deciding` above for the whole pause, so `#halt` cannot run again, and a watchdog `revision`
    * or replacement `turn_end` arriving meanwhile goes to `#trackSupersession`, which amends THE
-   * SAME `RunPause` in place (`src/relay/run.ts:1145`). There was one pause, read twice. The
+   * SAME `RunPause` in place (`src/relay/run.ts:1167`). There was one pause, read twice. The
    * evidence was not re-derived because nothing had re-derived it since it was captured -- which
    * is the same defect, reached by a shorter path than the report proposed.
    *
@@ -5743,7 +5743,7 @@ export class Relay {
       else if (!shouldWait && offered !== -1) pause.options.splice(offered, 1)
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2848`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2845`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -5830,13 +5830,13 @@ export class Relay {
         // left here is the part only the relay can do -- set the state the loop reads, and tell
         // the advisor, which a checkpoint armed after the briefing has no other way to reach.
         armCheckpoint: (milestone) => {
-          // What is REPLACED, and only an armed one counts. Re-arming after the operator has
-          // already continued past a checkpoint is a fresh checkpoint, not a replacement: the
-          // first one was answered, and reporting it as displaced would tell the operator they
-          // had cancelled something they had in fact completed.
+          // What is REPLACED, and its state: calling a signalled one "armed" would deny the advisor
+          // reported it (#470). Re-arming once the operator has continued past a checkpoint is not
+          // a replacement: that one was answered, and was not cancelled.
+          const live = this.#checkpoint
           const replaced =
-            this.#checkpoint !== undefined && this.#checkpoint.state !== 'continued'
-              ? this.#checkpoint.milestone
+            live !== undefined && live.state !== 'continued'
+              ? { milestone: live.milestone, state: live.state }
               : undefined
           this.#checkpoint = {
             generation: ++this.#checkpointGeneration,
@@ -5854,7 +5854,7 @@ export class Relay {
                 ? `operator armed a checkpoint: the run stops when the advisor reports "${milestone}"`
                 : // Replaced rather than queued, and the record says which was dropped. Two armed
                   // checkpoints would need an order, and a single MILESTONE: reply names neither.
-                  `operator replaced the armed checkpoint "${replaced}" with "${milestone}"`,
+                  `operator replaced the ${replaced.state} checkpoint "${replaced.milestone}" with "${milestone}"`,
           })
           this.#tellLead(checkpointBriefing(milestone))
           return replaced

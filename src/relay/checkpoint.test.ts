@@ -577,7 +577,9 @@ test('arming B while A is paused, then continuing A, leaves B armed and refuses 
   // ARMED WHILE A IS IN FRONT OF THE OPERATOR, which is an ordinary thing to do: they are
   // looking at the tree and have decided where they want to stop next.
   const replaced = run.armCheckpoint('the tests pass')
-  assert.equal(replaced, 'the parser lands', 'B displaces A, and says so')
+  // SIGNALLED, because A's pause is open: the advisor has reported it, and a record calling it
+  // armed would deny that (#470).
+  assert.deepEqual(replaced, { milestone: 'the parser lands', state: 'signalled' }, 'B displaces A, and says so')
   assert.deepEqual(
     { generation: relay.checkpoint?.generation, state: relay.checkpoint?.state, signalledAt: relay.checkpoint?.signalledAt },
     { generation: 2, state: 'armed', signalledAt: undefined },
@@ -599,8 +601,9 @@ test('arming B while A is paused, then continuing A, leaves B armed and refuses 
     `the DONE after the release must have been refused: ${JSON.stringify(advisor.received)}`,
   )
   // And the log says what happened to A, which is where this run's history lives.
-  assert.ok(
-    relay.log.some((m) => m.kind === 'note' && m.text.includes('replaced the armed checkpoint "the parser lands"')),
+  assert.deepEqual(
+    relay.log.filter((m) => m.kind === 'note' && m.text.startsWith('operator replaced')).map((m) => m.text),
+    ['operator replaced the signalled checkpoint "the parser lands" with "the tests pass"'],
     'the replacement is recorded',
   )
   await run.abort()
@@ -688,7 +691,8 @@ test('arming replaces rather than queues, and the record says which was dropped'
   const run = relay.start('Build the parser.', { checkpoint: 'the parser lands' })
   // Two checkpoints would need an order, and a single `MILESTONE:` reply names neither -- the
   // signal reports that the armed one is reached, it does not say which.
-  run.armCheckpoint('the tests pass')
+  // Nothing has been signalled yet, so what is displaced is still ARMED.
+  assert.deepEqual(run.armCheckpoint('the tests pass'), { milestone: 'the parser lands', state: 'armed' })
   const pause = await run.untilPause()
   assert.ok(pause)
 

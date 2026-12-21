@@ -168,7 +168,7 @@ export const CITED: Record<string, string> = {
   // The pause is amended IN PLACE while it is held. #101's report read a repeated status as a
   // second pause replaying the first one's samples; this is the line that says it cannot be
   // one, because there is only ever the one object.
-  'src/relay/run.ts:1145': 'this.#pause.superseded = info',
+  'src/relay/run.ts:1167': 'this.#pause.superseded = info',
   'src/relay/subagents.ts:113': 'export function worktreePaths',
   'src/repl/session.ts:291-303': 'turnWatchdogMs?: number | undefined',
   // The console's liveness seam, cited by the relay's own copy of it (#101). Two front-ends
@@ -188,13 +188,13 @@ export const CITED: Record<string, string> = {
   // #101's refresh -- the module that explains the mechanism and the loop that uses it --
   // because the argument was already written here, for `/wait`, and restating it in two more
   // places is how three copies of a reason drift apart.
-  'src/repl/session.ts:2848': 'so an in-place change like `superseded` reaches the file on the next one',
+  'src/repl/session.ts:2845': 'so an in-place change like `superseded` reaches the file on the next one',
   // The falsifier `/continue <message>` is argued against: two commands that already give
   // their trailing text a meaning, so the new rule is narrow by intent rather than by
   // accident. Pinned to the dispatch lines, which is what makes "these are unchanged"
   // checkable rather than a claim about code nobody re-reads.
-  "src/repl/session.ts:2870": "if (word === '/rotate') {",
-  "src/repl/session.ts:2905": "if (word === '/abort') {",
+  "src/repl/session.ts:2867": "if (word === '/rotate') {",
+  "src/repl/session.ts:2902": "if (word === '/abort') {",
 
   // Live-claim section in docs/NOTES.md: #156's premise and the unverified-generation guards.
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
@@ -245,7 +245,7 @@ export const CITED: Record<string, string> = {
   // reply at a pause, and `>advisor <text>`. The claim they support is that the test drives the
   // same call the front end makes, so a pin on the call itself is the whole point.
   'src/repl/session.ts:1931': "inject(text, 'all')",
-  'src/repl/session.ts:2992': 'inject(rest, { only: who })',
+  'src/repl/session.ts:2989': 'inject(rest, { only: who })',
   'src/adapters/kimi.ts:763': 'compactionGeneration: 0,',
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',

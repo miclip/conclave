@@ -510,6 +510,16 @@ export interface RunOutcome {
 export type Decision = { kind: 'continue' } | { kind: 'abort'; detail: string }
 
 /**
+ * What `armCheckpoint` displaced. The state as well as the milestone, because the two mean
+ * different things to an operator: an `armed` one was still being waited for, a `signalled` one
+ * the advisor had already reported reached. A `continued` one was spent, so it is never displaced.
+ */
+export interface ReplacedCheckpoint {
+  milestone: string
+  state: Exclude<ArmedCheckpoint['state'], 'continued'>
+}
+
+/**
  * What the handle is allowed to do to the relay.
  *
  * Deliberately four verbs rather than the relay itself: a handle holding the whole relay
@@ -539,12 +549,12 @@ export interface RunControl {
    * the relay owns the loop's state and the handle owns none of it, so a checkpoint the handle
    * stored would be a second copy of a fact the loop is the only thing that can act on.
    *
-   * Returns the milestone it REPLACED, when it replaced one, so the caller can say so. The
+   * Returns the checkpoint it REPLACED, when it replaced one, so the caller can say so. The
    * relay is the only thing that knows whether one was armed already, and a front end that
    * re-derived the answer from its own memory would get it wrong the first time two of them
    * armed one.
    */
-  armCheckpoint(milestone: string): string | undefined
+  armCheckpoint(milestone: string): ReplacedCheckpoint | undefined
   /**
    * The checkpoint of THIS generation was continued. Called synchronously from `#release`.
    *
@@ -592,6 +602,11 @@ export class RunHandle {
   #state: RunState = 'running'
   #pause: RunPause | undefined
   #outcome: RunOutcome | undefined
+  /**
+   * Whether `abort()` has asked the loop to stop. The run stays `running` until the turns in
+   * flight are done, which can be minutes, so `#state` cannot say that it is already ending.
+   */
+  #stopRequested = false
   /**
    * How long this run has spent SUSPENDED, waiting for a human to decide: at a pause, or with a
    * seat stopped at a permission prompt (#315).
@@ -949,17 +964,23 @@ export class RunHandle {
    * turn after the resume.
    *
    * REPLACES any checkpoint already armed rather than queueing a second, and RETURNS the
-   * milestone it replaced so the caller can report it. Two checkpoints would need an order, and
+   * checkpoint it replaced so the caller can report it. Two checkpoints would need an order, and
    * there is no answer to which one a single `MILESTONE:` reply meant -- the signal names no
    * milestone, it reports that the armed one is reached. An operator who wants the second one
    * arms it after the first has fired.
    *
-   * Throws on an ended run and on an empty milestone. The second because the milestone is the
+   * Throws on an ended run, on one `abort()` has already asked to stop, and on an empty
+   * milestone. A run being aborted still reads `running` while its turns drain, and arming then
+   * would promise a stop that cannot come and displace a checkpoint the advisor had already
+   * signalled (#470). The empty milestone because the milestone is the
    * whole of what the advisor is told to watch for and what the pause is raised carrying: an
    * empty checkpoint would stop the run at a milestone nobody could state.
    */
-  armCheckpoint(milestone: string): string | undefined {
+  armCheckpoint(milestone: string): ReplacedCheckpoint | undefined {
     if (this.#state === 'ended') throw new Error('the run has ended')
+    if (this.#stopRequested) {
+      throw new Error('/abort was accepted and the run is ending, so no checkpoint can now be reached')
+    }
     const stated = milestone.trim()
     if (!stated) {
       throw new Error(
@@ -985,6 +1006,7 @@ export class RunHandle {
   /** End the run. Safe from either state. */
   async abort(detail = 'aborted by the operator'): Promise<RunOutcome> {
     if (this.#state === 'ended') return this.#outcome!
+    this.#stopRequested = true
     this.#control.requestStop()
     if (this.#state === 'paused') this.#release({ kind: 'abort', detail })
     return this.result()
