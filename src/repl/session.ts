@@ -51,7 +51,7 @@ import type { AgentRegistry } from '../registry/registry.ts'
 import type { ParticipantSpec } from '../registry/types.ts'
 import { boundOf, implementerSpecsFor, Relay, reviewerSpecFor, type SeatRequest } from '../relay/relay.ts'
 import type { RelayMessage } from '../relay/message.ts'
-import type { ForceRecord, RunHandle, RunOutcome, RunPause } from '../relay/run.ts'
+import type { ForceRecord, ReplacedCheckpoint, RunHandle, RunOutcome, RunPause } from '../relay/run.ts'
 import { ensureCodexHooksTrusted } from '../deployment/ensureTrust.ts'
 import { AGENT_KINDS, installConfig, type AgentKind } from '../config/install.ts'
 import { CONFIG_RELATIVE, denialsFrom, launchArgsFor, permissionModeFor, readProjectConfig } from '../config/project.ts'
@@ -2765,13 +2765,10 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // this offers: a checkpoint the operator armed and then silently lost is the failure the
       // whole feature exists to prevent, and `/checkpoint` with nothing after it is far likelier
       // to be a half-typed line than a request to cancel.
-      if (!milestone) {
-        return void write(
-          dim('  /checkpoint needs a milestone: what the advisor should report reaching. ') +
-            dim('e.g. /checkpoint the parser lands and its tests pass'),
-        )
-      }
-      let replaced: string | undefined
+      //
+      // Refused by the HANDLE, not here. A check here would run before the handle could say the
+      // run is ending, and tell the operator how to arm a checkpoint that cannot be armed (#470).
+      let replaced: ReplacedCheckpoint | undefined
       try {
         replaced = run.armCheckpoint(milestone)
       } catch (err) {
@@ -2780,7 +2777,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // WHAT IT REPLACED, named. Two armed checkpoints would need an order and a single
       // MILESTONE: reply names neither, so the second one displaces the first -- and an operator
       // who is not told that has a milestone they believe is still armed and is not.
-      if (replaced !== undefined) write(dim(`  replaced the armed checkpoint: ${replaced}`))
+      if (replaced !== undefined) write(dim(`  replaced the ${replaced.state} checkpoint: ${replaced.milestone}`))
       write(`  checkpoint armed: the run stops when the advisor reports ${bold(milestone)}`)
       write(dim('  until it does, DONE will not end the run. /continue past the pause spends it.'))
       return
@@ -2817,7 +2814,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2870`, `src/repl/session.ts:2905`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2867`, `src/repl/session.ts:2902`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the

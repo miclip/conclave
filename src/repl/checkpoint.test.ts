@@ -402,7 +402,8 @@ test('/checkpoint with no milestone is refused, and nothing is armed', async (t)
   await untilText('the run to be going', out.text, /advisor → implementer/)
   input.write('/checkpoint\n')
   input.write('/checkpoint    \n')
-  await untilText('the refusal', out.text, /\/checkpoint needs a milestone/)
+  // The handle's wording: the console has no check of its own to answer first (#470).
+  await untilText('the refusal', out.text, /a checkpoint needs a milestone stated/)
   const code = await afterRun
   assert.equal(code, 0)
   assert.ok(!('checkpoint' in status(dir)), 'a refused /checkpoint arms nothing')
@@ -804,6 +805,54 @@ test('after /abort, the pause commands say the pause was resolved and the run is
   }
   assert.match(await answerTo('/abort', out, input), /already aborting/)
   assert.ok(held.holding, 'the run must still be ending throughout')
+})
+
+test('/checkpoint after /abort is refused, and the signalled checkpoint stays in the record (#470)', async (t) => {
+  const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
+  await answerTo('/abort', out, input)
+  const said = await answerTo('/checkpoint the docs land', out, input)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run refusal')
+  assert.match(said, /\/abort was accepted and the run is ending, so no checkpoint can now be reached/)
+  // Each line arming prints, separately: any one of them is a promise this run cannot keep.
+  assert.doesNotMatch(said, /replaced the (armed|signalled) checkpoint/)
+  assert.doesNotMatch(said, /checkpoint armed/)
+  assert.doesNotMatch(said, /DONE will not end the run/)
+
+  held.releaseTurn()
+  await untilText('the run to end', out.text, /run ended: /)
+  input.end()
+  assert.equal(await running, 0)
+  // The record, which outlives the console: still the checkpoint the advisor signalled.
+  const checkpoint = status(dir)['checkpoint'] as {
+    milestone: string
+    state: string
+    generation: number
+    signalledAt?: number
+  }
+  assert.equal(checkpoint.generation, 1)
+  assert.equal(checkpoint.milestone, 'the parser lands')
+  assert.equal(checkpoint.state, 'signalled')
+  assert.equal(typeof checkpoint.signalledAt, 'number')
+})
+
+test('a bare /checkpoint after /abort says the run is ending, not how to arm one (#470)', async (t) => {
+  // Two refusals apply, and the ending has to win: asking for a milestone invites the operator to
+  // type one, and no milestone can be armed on this run.
+  const { out, input, held } = await pausedWithASeatInFlight(t)
+  await answerTo('/abort', out, input)
+  const said = await answerTo('/checkpoint', out, input)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run refusal')
+  assert.match(said, /\/abort was accepted and the run is ending, so no checkpoint can now be reached/)
+  assert.doesNotMatch(said, /milestone|e\.g\./)
+})
+
+test('/checkpoint at a checkpoint pause says it replaced a signalled one, not an armed one (#470)', async (t) => {
+  // No abort: the advisor has reported the first checkpoint and the operator, still looking at
+  // that pause, arms the next one. Nothing about it is ending, so the arming is legitimate.
+  const { out, input } = await pausedWithASeatInFlight(t)
+  const lines = (await answerTo('/checkpoint the docs land', out, input)).split('\n')
+  assert.ok(lines.includes('  replaced the signalled checkpoint: the parser lands'), JSON.stringify(lines))
+  await answerTo('/abort', out, input)
 })
 
 test('with no pause open, the pause commands do not claim one was resolved (#464)', async (t) => {
