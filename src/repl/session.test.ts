@@ -11,7 +11,7 @@
 
 import { strict as assert } from 'node:assert'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { acquire as acquireLock } from '../workspace/sessionLock.ts'
 import { formatSessionJson } from '../workspace/sessionView.ts'
@@ -28,6 +28,7 @@ import {
   startFifoRecipe,
 } from '../testkit/fifoRecipe.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { RESOURCES_PREFIX } from '../testkit/unheldTeardown.fixture.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import type { Verdict } from '../contract/outcome.ts'
 import type { ChildLiveness } from '../outcomes/liveness.ts'
@@ -6391,6 +6392,93 @@ test('#274 the console records the ending the relay latched, on an ordering only
   // The channel still went away, and the record still says so. The two facts are independent:
   // #252's field is about the channel, and the outcome is about the run.
   assert.equal(found.session.status.stdin, 'closed', 'the channel is still recorded as gone (#252)')
+})
+
+test('#493 `ended` is written only after a teardown await that nothing keeps the loop alive for', async (t) => {
+  // ORDERING only. Whether the process SURVIVES such an await is a claim about a process with no
+  // other handles, and this one belongs to the test runner; the next test asks that.
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const state = (): string => {
+    const found = resolveSession(dir)
+    assert.ok('session' in found, 'the run recorded a session')
+    return found.session.status.state
+  }
+  const seen: string[] = []
+  const running = runSession({
+    cwd: dir,
+    goal: 'Keep the work moving.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 3,
+    checks: [],
+    registry: registryOf({
+      codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
+      claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
+    }),
+    input,
+    output: out.stream,
+    beforeEndedRecorded: async () => {
+      seen.push(state())
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200).unref()
+      })
+      seen.push(state())
+    },
+  })
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
+
+  // Both sides of the wait: a console that did not await the seam would have written `ended`
+  // by the second reading, and one that called it too late would have by the first.
+  assert.equal(seen.length, 2, `the seam ran once, to its end; saw ${seen.join(', ')}`)
+  assert.ok(!seen.includes('ended'), `ended must not be written before the seam settles; saw ${seen.join(', ')}`)
+  assert.equal(state(), 'ended', 'and it is written once the seam has settled')
+})
+
+test('#493 a process with nothing else on its loop does not exit before `ended` is written', async (t) => {
+  // The console holds the loop open for its whole teardown. Without that the child below exits 0
+  // in the middle of it, having reported nothing, and the record is left saying the run is live.
+  const dir = repo(t)
+  const logs = tempDir(t, 'conclave-unheld')
+  const stdoutPath = join(logs, 'stdout.log')
+  const stderrPath = join(logs, 'stderr.log')
+  const stdout = openSync(stdoutPath, 'w')
+  const stderr = openSync(stderrPath, 'w')
+  // FILES, never pipes or IPC: either is a handle in the child, and would do the console's
+  // holding for it.
+  const child = spawn(
+    process.execPath,
+    [join(import.meta.dirname, '../testkit/unheldTeardown.fixture.ts'), dir],
+    { cwd: dir, stdio: ['ignore', stdout, stderr], timeout: 60_000 },
+  )
+  closeSync(stdout)
+  closeSync(stderr)
+  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('exit', (code, signal) => resolve({ code, signal }))
+  })
+  const said = readFileSync(stdoutPath, 'utf8')
+  const found = resolveSession(dir)
+  const state = 'session' in found ? found.session.status.state : found.error
+  const account =
+    `child exit ${JSON.stringify(exit)}, recorded state: ${state}\n` +
+    `--- child stdout\n${said}\n--- child stderr\n${readFileSync(stderrPath, 'utf8')}`
+
+  // The premises first, so a child that broke some other way is not read as the hazard.
+  assert.deepEqual(exit, { code: 0, signal: null }, `the child must exit by itself; ${account}`)
+  const resources = said.split('\n').find((l) => l.startsWith(RESOURCES_PREFIX))
+  assert.ok(resources, `the teardown must have reached the unreferenced wait; ${account}`)
+
+  assert.equal(state, 'ended', `the child exited before its teardown had finished; ${account}`)
+
+  // And ONLY the console's hold was keeping it alive. Anything else here would let the assertion
+  // above pass with the hold deleted, which is how the last test of it was lost.
+  assert.deepEqual(
+    JSON.parse(resources.slice(RESOURCES_PREFIX.length)),
+    ['Timeout'],
+    `something besides the console's one timer is holding the child open; ${account}`,
+  )
 })
 
 /**

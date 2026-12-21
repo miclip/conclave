@@ -439,6 +439,21 @@ export interface SessionOptions {
    * console given none does what it did before the option existed.
    */
   onControlChannelClosed?: ((seam: { whenRunEnded: Promise<void> }) => void | Promise<void>) | undefined
+  /**
+   * Injected to put ONE MORE AWAIT in the teardown, where a test needs one that nothing else
+   * keeps the event loop alive for (#493).
+   *
+   * Called ONCE per session that reaches its teardown successfully, after `relay.stop()` and
+   * `recording.close()` have both settled and immediately before `ended` is written. Not called
+   * when either of them rejects, because `ended` is not written then either.
+   *
+   * The teardown holds the process open across its WHOLE length, not across one known await in
+   * it, and #487 removed the last await known to need that. This is what lets a test supply one.
+   *
+   * Absent is the default and must stay behaviourless: no production caller passes one, and a
+   * console given none does not so much as yield here.
+   */
+  beforeEndedRecorded?: (() => void | Promise<void>) | undefined
 }
 
 /** Slash commands, for the suggestion row. Kept beside HELP so they cannot drift apart. */
@@ -2802,7 +2817,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2855`, `src/repl/session.ts:2890`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2870`, `src/repl/session.ts:2905`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -3140,6 +3155,10 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // recorder's follow loop, parked between runs. That one now settles by itself (#487) and
     // does not rely on this hold, which is kept because it covers the WHOLE teardown and not one
     // known await in it. Cleared on every way out of this block, so it never outlives it.
+    //
+    // WHAT FAILS IF THIS GOES: `#493 a process with nothing else on its loop does not exit before
+    // `ended` is written` (src/repl/session.test.ts), and it has to run the console in a CHILD to
+    // do it. The same teardown inside the test runner passes with this deleted.
     const holdingOpen = setInterval(() => {}, 60_000)
     try {
       process.off('SIGINT', onInterrupt)
@@ -3219,6 +3238,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // anything still gets `stopped` out of `relay.outcome`, and an `outcome` on a session that
       // never had a run is a key claiming a run ended. Passing `undefined` is exactly the call
       // this line has always made -- `set` carries the last outcome forward when given none.
+      if (opts.beforeEndedRecorded) await opts.beforeEndedRecorded()
       recording.set('ended', closingOutcome ? { outcome: relay.outcome ?? closingOutcome } : undefined)
       tee?.end()
     } finally {
