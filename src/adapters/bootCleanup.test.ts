@@ -26,10 +26,11 @@
  */
 
 import { strict as assert } from 'node:assert'
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { before } from 'node:test'
 
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { HookReceiver } from '../hooks/receiver.ts'
@@ -58,12 +59,17 @@ const TRIPWIRE_MS = 90_000
  * advertises bracketed paste, which is to say it becomes ready by construction -- the thing
  * this file needs it not to do. `ORCH_FAKE_REPORT` is the only knob: pid and hook URL, written
  * before the wait so the test can find them however the boot ends.
+ *
+ * Published atomically: written to a temp name beside the report and renamed into place, so the
+ * report either does not exist or is whole. A reader never sees a half-written file, and so
+ * "absent" is the only failure the reader has to tell apart.
  */
 const NEVER_READY = `#!/usr/bin/env node
-require('node:fs').writeFileSync(
-  process.env.ORCH_FAKE_REPORT,
-  JSON.stringify({ pid: process.pid, url: process.env.ORCH_HOOK_URL }),
-)
+const fs = require('node:fs')
+const report = process.env.ORCH_FAKE_REPORT
+const tmp = report + '.tmp-' + process.pid
+fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, url: process.env.ORCH_HOOK_URL }))
+fs.renameSync(tmp, report)
 setInterval(function () {}, 1 << 30)
 `
 
@@ -77,32 +83,93 @@ interface Report {
 }
 
 /**
- * How long the stand-in gets to write its report: the child Node process booting under a PTY
- * and reaching its first statement. Not `READY_MS` -- that is the adapter's readiness window,
- * and `start()` rejecting when it lapses says nothing about whether the child has got as far
- * as its first line yet. On a loaded runner it may not have (#382).
+ * How long the stand-in took, spawned plainly (no PTY, no adapter), from spawn to its report
+ * existing: what reaching its first statement costs on this machine, right now. Measured once
+ * before the tests so a missing report can be read against it -- a `READY_MS` window that is
+ * shorter than this is a boot the stand-in could not have reported within. A string when the
+ * warm-up itself never saw a report, so that is visible too rather than a number that lies.
  *
- * Generous on purpose, because it bounds only the failure path: a report that is coming is
- * returned the moment it exists, so a large bound costs a passing run nothing, and a report
- * that is missing should fail slowly rather than flakily.
+ * An UPPER BOUND on the stand-in's own boot, not a measurement of it, for two reasons. The
+ * report is seen at `waitFor`'s next poll, 25ms by default, so the figure includes up to one
+ * poll interval. And it is the first spawn of this stand-in in this process, so it is a COLD
+ * start. Measured on a laptop: the first plain spawn wrote its report at ~145ms and was seen at
+ * ~156ms; every spawn after it wrote at ~17-23ms and was seen at ~26ms (at a 1ms poll, ~19ms).
+ * So read it as "a fresh spawn on this machine, right now, took at most this long" -- the
+ * comparator against `READY_MS` -- and not as "node boots in this long".
  */
-const REPORT_MS = 10_000
+let warmupMs: number | string = 'not measured'
+
+/** Bound on the warm-up only. Past this the warm-up records that it never saw a report. */
+const WARMUP_MS = 20_000
+
+before(async () => {
+  const report = join(DIR, 'warmup-report.json')
+  const started = performance.now()
+  const child = spawn(COMMAND, [], { env: { ...process.env, ORCH_FAKE_REPORT: report }, stdio: 'ignore' })
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve())
+    child.once('error', () => resolve())
+  })
+  try {
+    await waitFor(() => existsSync(report), { within: WARMUP_MS, describe: 'the warm-up stand-in to write its report' })
+    warmupMs = Math.round(performance.now() - started)
+  } catch (e) {
+    if (!(e instanceof ConditionNeverMet)) throw e
+    warmupMs = `no report within ${WARMUP_MS}ms`
+  } finally {
+    child.kill('SIGKILL')
+    await exited
+  }
+})
+
+test('#504 the warm-up measured what reaching the stand-in\'s first statement costs', () => {
+  // The measurement is what makes a missing report readable; a suite that silently lost it
+  // would print "not measured" in exactly the failure it exists to explain.
+  assert.equal(typeof warmupMs, 'number', `warm-up spawn-to-report was not measured: ${warmupMs}`)
+})
 
 /**
- * The stand-in's report, once it exists.
+ * The stand-in's report, read exactly once, after `start()` has rejected.
  *
- * Absence after `REPORT_MS` is still not a diagnosis: a spawn that failed and a child that
- * started but never reached its first JS action look the same from here, so the message says
- * only what was observed.
+ * Waiting for it would be futile: a rejected `start()` has already run `terminate()`, which
+ * returns only after the child's exit has been observed. The child is dead by now, so a report
+ * it has not written it never will. And the report is published by rename, so it is either
+ * absent or whole.
+ *
+ * Absent is still not a diagnosis by itself -- a spawn that failed and a child that started but
+ * never reached its first statement look the same from here -- so the failure carries what can
+ * tell them apart: the readiness window, what reaching the first statement cost in the warm-up,
+ * and the boot failure's own message. Claude's says whether the child was alive or had exited
+ * when the window closed; Codex's does not -- its `#boot` throws the same short error for a
+ * lapsed window and an exited child, which is #505. (And for Claude the "exited" case never
+ * reaches here: the earlier `assert.match` on the failure message catches it first.)
+ *
+ * A report that exists and does not parse is a different failure, and says so: the rename is
+ * what makes "exists" imply "whole", so such a report means that invariant is broken -- the
+ * stand-in no longer publishes atomically -- not that the JSON is somehow at fault. It carries
+ * the same facts, because a partial write can also be a child cut off mid-write.
  */
-async function readReport(path: string): Promise<Report> {
+function readReport(path: string, failure: Error): Report {
+  const facts = () =>
+    `READY_MS=${READY_MS}ms; warm-up spawn-to-report=${warmupMs}${typeof warmupMs === 'number' ? 'ms' : ''}; ` +
+    `boot failure: ${failure.message}`
+  let text: string
   try {
-    await waitFor(() => existsSync(path), { within: REPORT_MS, describe: `the stand-in to write ${path}` })
+    text = readFileSync(path, 'utf8')
   } catch (e) {
-    if (e instanceof ConditionNeverMet) assert.fail(`the stand-in never wrote ${path} within ${REPORT_MS}ms`)
-    throw e
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+    assert.fail(`the stand-in never wrote ${path}. ${facts()}`)
   }
-  return JSON.parse(readFileSync(path, 'utf8')) as Report
+  try {
+    return JSON.parse(text) as Report
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e
+    assert.fail(
+      `the stand-in's report at ${path} exists but is not whole (${JSON.stringify(text)}: ${e.message}). ` +
+        `Reports are published by write-to-temp-then-rename so that existing implies whole; that invariant ` +
+        `is broken. ${facts()}`,
+    )
+  }
 }
 
 /** `kill(pid, 0)` asks without sending: ESRCH is the only answer that means "gone". */
@@ -197,7 +264,7 @@ for (const { agent, start, expectedFailure } of CASES) {
     assert.ok(failure instanceof Error, `${agent} start() resolved; the stand-in was never meant to become ready`)
     assert.match(failure.message, expectedFailure)
 
-    const { pid, url } = await readReport(report)
+    const { pid, url } = readReport(report, failure)
     childPids.push(pid)
     assert.ok(url.startsWith('http://'), `stand-in saw ORCH_HOOK_URL=${url}`)
 
@@ -283,7 +350,7 @@ for (const [agent, start] of [
       assert.match(failure.message, agent === 'claude' ? /never reported SessionStart/ : /did not negotiate an interactive terminal/)
       assert.equal(stopped, 1, 'the receiver WAS stopped: swallowing the error is not skipping the work')
 
-      const { pid, url } = await readReport(report)
+      const { pid, url } = readReport(report, failure)
       childPids.push(pid)
       assert.equal(alive(pid), false, `${agent} child ${pid} is still running after start() rejected`)
       childPids.splice(childPids.indexOf(pid), 1)
