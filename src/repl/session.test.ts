@@ -11,7 +11,18 @@
 
 import { strict as assert } from 'node:assert'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from 'node:fs'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { acquire as acquireLock } from '../workspace/sessionLock.ts'
 import { formatSessionJson } from '../workspace/sessionView.ts'
@@ -6441,10 +6452,18 @@ test('#493 a process with nothing else on its loop does not exit before `ended` 
   // in the middle of it, having reported nothing, and the record is left saying the run is live.
   const dir = repo(t)
   const logs = tempDir(t, 'conclave-unheld')
-  const stdoutPath = join(logs, 'stdout.log')
-  const stderrPath = join(logs, 'stderr.log')
-  const stdout = openSync(stdoutPath, 'w')
-  const stderr = openSync(stderrPath, 'w')
+  const stdout = openSync(join(logs, 'stdout.log'), 'w+')
+  const stderr = openSync(join(logs, 'stderr.log'), 'w+')
+  t.after(() => {
+    closeSync(stdout)
+    closeSync(stderr)
+  })
+  // From position 0 explicitly: the child shares these descriptors' offset, so a plain read
+  // would start where its last write ended and find nothing.
+  const logged = (fd: number): string => {
+    const bytes = Buffer.alloc(fstatSync(fd).size)
+    return bytes.toString('utf8', 0, readSync(fd, bytes, 0, bytes.length, 0))
+  }
   // FILES, never pipes or IPC: either is a handle in the child, and would do the console's
   // holding for it.
   const child = spawn(
@@ -6452,18 +6471,16 @@ test('#493 a process with nothing else on its loop does not exit before `ended` 
     [join(import.meta.dirname, '../testkit/unheldTeardown.fixture.ts'), dir],
     { cwd: dir, stdio: ['ignore', stdout, stderr], timeout: 60_000 },
   )
-  closeSync(stdout)
-  closeSync(stderr)
   const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', (code, signal) => resolve({ code, signal }))
   })
-  const said = readFileSync(stdoutPath, 'utf8')
+  const said = logged(stdout)
   const found = resolveSession(dir)
   const state = 'session' in found ? found.session.status.state : found.error
   const account =
     `child exit ${JSON.stringify(exit)}, recorded state: ${state}\n` +
-    `--- child stdout\n${said}\n--- child stderr\n${readFileSync(stderrPath, 'utf8')}`
+    `--- child stdout\n${said}\n--- child stderr\n${logged(stderr)}`
 
   // The premises first, so a child that broke some other way is not read as the hazard.
   assert.deepEqual(exit, { code: 0, signal: null }, `the child must exit by itself; ${account}`)
