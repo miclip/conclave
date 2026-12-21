@@ -24,14 +24,26 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { createReadStream, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { PtyProcess } from '../process/pty.ts'
 import { RelayEventStream } from '../relay/observe.ts'
+import {
+  extractFifoRecipe,
+  isAlive,
+  killHolder,
+  literalPattern,
+  pgrepFull,
+  psArgs,
+  readmeText,
+  renderedHelp,
+  startFifoRecipe,
+} from '../testkit/fifoRecipe.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 import {
   newSessionId,
   readSession,
@@ -399,23 +411,14 @@ function holderLine(text: string, where: string): string {
   return holder
 }
 
-function usage(): string {
-  const r = spawnSync(process.execPath, [join(ROOT, 'bin', 'conclave.ts'), 'help'], {
-    encoding: 'utf8',
-    timeout: 60_000,
-  })
-  assert.equal(r.status, 0, 'conclave help must succeed')
-  return r.stdout
-}
-
 test('#252 no printed recipe holds the fifo open with a timer', () => {
   // Both printed surfaces, RENDERED rather than read as source: the README is what an operator
   // copies, and `conclave help` is what the CLI actually prints. The third -- the EOF warning
   // the console writes -- is rendered by a real run and asserted in `repl/session.test.ts`,
   // where a run can be provoked.
   for (const [where, text] of [
-    ['README.md', readFileSync(join(ROOT, 'README.md'), 'utf8')],
-    ['conclave help', usage()],
+    ['README.md', readmeText()],
+    ['conclave help', renderedHelp()],
   ] as const) {
     const line = holderLine(text, where)
     assert.doesNotMatch(
@@ -423,23 +426,60 @@ test('#252 no printed recipe holds the fifo open with a timer', () => {
       /\bsleep\b|\btimeout\b/,
       `${where} must not hold the fifo with a command that exits on a timer (#252): ${line}`,
     )
-    assert.match(line, /tail -f \/dev\/null/, `${where} must name the holder with no timer: ${line}`)
   }
 })
 
-test('#252 the recommended holder does not exit on its own', async () => {
-  // The claim the recipe makes, checked against the binary on this machine rather than restated
-  // from memory -- the house rule about comments describing another program. `tail -f` on an
-  // empty file that never grows is the whole trick, and a `tail` that treated /dev/null as a
-  // finished file would exit at once and put the fuse straight back.
-  const child = spawn('tail', ['-f', '/dev/null'], { stdio: 'ignore' })
-  try {
-    const exited = await Promise.race([
-      new Promise<'exited'>((r) => child.once('exit', () => r('exited'))),
-      new Promise<'still there'>((r) => setTimeout(() => r('still there'), 500).unref()),
-    ])
-    assert.equal(exited, 'still there', 'tail -f /dev/null must not exit on its own')
-  } finally {
-    child.kill('SIGKILL')
+test('#252 #489 the documented holder, run as printed, holds, is findable by name, and escapes /dev/null cleanup', async (t) => {
+  // The claims the recipe makes, checked against the binary and the process table on this
+  // machine rather than restated from memory -- the house rule about comments describing another
+  // program. The recipe is taken from what each surface RENDERS and run the way an operator runs
+  // it: setup, `holder &`, then `$!`. That pid -- the exact one an operator's `kill $holder`
+  // would get -- is what every assertion below is about.
+  //
+  //   - it does not exit on its own (#252): `tail -f` on a file that never grows is the whole
+  //     trick, and a holder that exits puts the fuse straight back;
+  //   - it can be found by the name the recipe gives it, so an operator can find THEIR holder;
+  //   - it is not matched by `pgrep -f 'tail -f /dev/null$'`, the cleanup that killed a live
+  //     session's control channel in #489. Nothing here claims protection from a broader
+  //     `pkill -f tail`, and nothing should.
+  if (process.platform === 'win32') return
+  for (const [where, text] of [
+    ['README.md', readmeText()],
+    ['conclave help', renderedHelp()],
+  ] as const) {
+    const recipe = extractFifoRecipe(text, where)
+    const dir = tempDir(t, 'fifo-recipe')
+    const pid = await startFifoRecipe(dir, recipe)
+    t.after(() => killHolder(pid))
+
+    // The read end, as `< ctl` opens it. Until it opens the holder is blocked in its redirect
+    // and is still a shell, so the process table has nothing to say about it yet.
+    const reader = createReadStream(join(dir, recipe.fifo))
+    reader.on('error', () => {})
+    t.after(() => reader.destroy())
+    const named = literalPattern(recipe.holderArgv)
+    // Until the holder has exec'd -- or died, which the liveness assertion below reports by name
+    // rather than as a timeout here.
+    await waitFor(() => !isAlive(pid) || pgrepFull(named).includes(pid), {
+      within: 5_000,
+      describe: 'the holder to exec',
+    }).catch(() => {})
+
+    await new Promise((r) => setTimeout(r, 500))
+    assert.ok(isAlive(pid), `${where}: the holder must not exit on its own: ${recipe.holder}`)
+    assert.ok(
+      !pgrepFull('tail -f /dev/null$').includes(pid),
+      `${where}: \`pgrep -f 'tail -f /dev/null$'\` must not match the holder (#489): ${recipe.holder}`,
+    )
+    assert.ok(
+      pgrepFull(named).includes(pid),
+      `${where}: the holder must be findable as \`${recipe.holderArgv}\`: ${recipe.holder}`,
+    )
+    // ...and the two matches above are about the HOLDER, not about whatever carries its text.
+    // The shell that ran the recipe has `tail -f conclave-ctl-holder > ctl &` in its own command
+    // line, so both `pgrep` assertions would pass on ITS pid too. Equality, not a substring:
+    // the pid must be the process the recipe printed. Asserted last so that when it fails, the
+    // two above have already been seen to pass -- which is exactly the case it exists for.
+    assert.equal(psArgs(pid), recipe.holderArgv, `${where}: $! must be the holder itself: ${recipe.holder}`)
   }
 })
