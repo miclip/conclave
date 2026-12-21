@@ -714,7 +714,7 @@ const DECLARED: Record<string, string> = {
     'The sentence is repaired rather than left standing, on this entry’s own rule. Everything ' +
     'else above is still true: the three readings, the wording, the event count as an input, and ' +
     'the pause menu’s `wait` option, which still asks reportsChildOnCpu. No assertion in this ' +
-    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1883). ' +
+    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1898). ' +
     'Covered in src/outcomes/liveness.test.ts on the reported numbers, and end to end through ' +
     'the console’s refusal path in src/repl/session.test.ts.',
   'a paused run keeps measuring the child, and its evidence says when it was measured (#101)':
@@ -1948,7 +1948,8 @@ const DECLARED: Record<string, string> = {
     'NOT BEEN OBSERVED: nothing yields between the EOF race resolving and `stop()` calling ' +
     '`#end`, so no run can finish in that interval, and agreement between the status document ' +
     'and `events.ndjson` remains STRUCTURAL for as long as that holds. ' +
-    'ONE CONSOLE OPTION IS ADDED FOR TESTS ONLY -- `SessionOptions.onControlChannelClosed`, ' +
+    'ONE CONSOLE OPTION IS ADDED FOR TESTS ONLY BY THIS CHANGE -- ' +
+    '`SessionOptions.onControlChannelClosed`, ' +
     'the same kind of seam as `liveness` beside it. No CLI flag exposes it, no production ' +
     'caller passes one, and a console given none behaves exactly as before; it is called at ' +
     'one point on the non-interactive path, after the EOF has won the race and before the ' +
@@ -1961,6 +1962,15 @@ const DECLARED: Record<string, string> = {
     'coverage of a live path: if a yield is ever introduced above, the guarantee is already ' +
     'asserted rather than rediscovered. The stream assertions in the other two console tests ' +
     'remain a regression guard against a future re-split rather than coverage of this line. ' +
+    'A SECOND TEST-ONLY CONSOLE OPTION FOLLOWED, `SessionOptions.beforeEndedRecorded` (#493), and ' +
+    'it is on the same terms: no CLI flag, no production caller, and a console given none does ' +
+    'not so much as yield where it would be called. It is awaited once, after `relay.stop()` and ' +
+    '`recording.close()` have both settled and immediately before `ended` is written. It exists ' +
+    'because the console holds the event loop open across its WHOLE teardown, #487 removed the ' +
+    'last await known to need that, and the hold could then be deleted with the suite green. The ' +
+    'seam supplies such an await, and `#493 a process with nothing else on its loop does not exit ' +
+    'before `ended` is written` (src/repl/session.test.ts) drives it in a child process, where ' +
+    'nothing but the hold keeps the loop alive. ' +
     '`sessions --json` NEEDED NO CHANGE, and #266 asking for one is the stale half of it: the ' +
     'listing spreads the whole status document (bin/conclave.ts:1501), so an outcome written by ' +
     'either front-end has always appeared there. The reason was missing because no run had one ' +
@@ -2363,7 +2373,7 @@ async function defaultRunDocuments(t: TestContext): Promise<{ report: unknown; s
  * blind to that subtree is claiming more than it checks.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1883
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1898
  * with the same object -- a `RunPause` the run handle raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2674,7 +2684,7 @@ async function provoke(
  * The status document of a run paused for one given reason.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1883
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1898
  * with the same object -- a `RunPause` the relay raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2694,7 +2704,7 @@ async function pausedStatusDocument(t: TestContext, reason: PauseReason): Promis
     goal: 'a default goal',
     front: 'session',
     startedAt: Date.now(),
-    // Passed because the console always passes one (src/repl/session.ts:1444), so the status
+    // Passed because the console always passes one (src/repl/session.ts:1459), so the status
     // documents this file pins differ only in what a pause actually changes.
     logPath: join(repo, '.conclave', 'runs', 'session-test.ndjson'),
     build: 'test',
