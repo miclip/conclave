@@ -9,11 +9,12 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
 import test from 'node:test'
+import type { TestContext } from 'node:test'
 import { OpenCodeApiAdapter } from '../adapters/opencodeApi/adapter.ts'
 import { OPENCODE_AGENT } from './builtin.ts'
 import { AgentRegistry } from './registry.ts'
+import { probeOpencodeModels } from '../testkit/opencodeModels.ts'
 
 /**
  * The options the production `create` handed the adapter, with `start` stubbed so no server is
@@ -56,24 +57,29 @@ const seatable = {
  * A model name this machine's OpenCode will accept, because `OPENCODE_MODELS` is graded
  * `enumerated` and refuses one it cannot find. Where OpenCode is absent the list comes back empty
  * and the selection goes unjudged, so any name serves -- which is what CI runs.
+ *
+ * Undefined when the database was locked (#486), and the caller stops there. The any-name
+ * fallback is NOT safe in that case: `createParticipant` asks again, the lock has usually gone
+ * by then, and a made-up name is refused by an installation that does not have it.
  */
-function someInstalledModel(): string {
-  try {
-    const first = execFileSync('opencode', ['models'], { encoding: 'utf8', timeout: 60_000 })
-      .split('\n')
-      .map((l) => l.trim())
-      .find((l) => l.includes('/'))
-    if (first !== undefined) return first
-  } catch {
-    // Not installed, or it did not answer. Either way nothing judges the name below.
-  }
-  return 'anthropic/claude-sonnet-4-5'
+function someInstalledModel(t: TestContext): string | undefined {
+  const probe = probeOpencodeModels(t)
+  if (probe.kind === 'locked') return undefined
+  const first =
+    probe.kind === 'answered'
+      ? probe.stdout
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.includes('/'))
+      : undefined
+  return first ?? 'anthropic/claude-sonnet-4-5'
 }
 
-test('#221 a model in launch args reaches the seat, because the API takes one per prompt', async () => {
+test('#221 a model in launch args reaches the seat, because the API takes one per prompt', async (t) => {
   // `--model` used to work by virtue of the child taking it in argv. The API takes it in the
   // prompt body instead, and the operator's spelling has to keep working across that move.
-  const model = someInstalledModel()
+  const model = someInstalledModel(t)
+  if (model === undefined) return
   const opts = await optionsFor(['--model', model])
   assert.equal(opts['model'], model)
   assert.equal(opts['ignoredArgs'], undefined, 'the model flag and its value are used, not ignored')
@@ -93,10 +99,12 @@ test('#221 a run that sets nothing is told nothing', async () => {
   assert.equal(opts['model'], undefined)
 })
 
-test('#221 the args reported as undeliverable never include the ones the model came from', async () => {
+test('#221 the args reported as undeliverable never include the ones the model came from', async (t) => {
   // The two lists have to agree. `modelFromArgs` reads `-c model=X` as well as `-m` and
   // `--model`, so a seat that filtered only the latter would use the model AND report it as
   // undeliverable in the same breath -- a self-contradicting notice, worse than staying quiet.
+  const model = someInstalledModel(t)
+  if (model === undefined) return
   for (const spelling of [
     ['--model', 'MODEL'],
     ['-m', 'MODEL'],
@@ -104,7 +112,7 @@ test('#221 the args reported as undeliverable never include the ones the model c
     ['-m=MODEL'],
     ['-c', 'model=MODEL'],
   ]) {
-    const opts = await optionsFor([...spelling.map((a) => a.replace('MODEL', someInstalledModel())), '--other'])
+    const opts = await optionsFor([...spelling.map((a) => a.replace('MODEL', model)), '--other'])
     assert.deepEqual(opts['ignoredArgs'], ['--other'], `for ${spelling.join(' ')}`)
   }
 })

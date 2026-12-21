@@ -13,10 +13,11 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
 import test from 'node:test'
+import type { TestContext } from 'node:test'
 import type { AgentEvent, TurnEndEvent } from '../../contract/session.ts'
 import { defaultRegistry } from '../../registry/builtin.ts'
+import { probeOpencodeModels } from '../../testkit/opencodeModels.ts'
 import { OpenCodeApiAdapter } from './adapter.ts'
 
 const CWD = process.cwd()
@@ -25,14 +26,18 @@ const skip =
     ? false
     : 'set ORCH_LIVE_OPENCODE=1 (spawns a real opencode server, uses quota)'
 
-/** A model this install actually offers, so a refusal means the SHAPE was wrong, not the name. */
-function installedModel(): string {
-  const out = execFileSync('opencode', ['models'], { encoding: 'utf8', timeout: 60_000 })
-  const first = out
+/** A model this install actually offers, so a refusal means the SHAPE was wrong, not the name.
+ *  Undefined when the database was locked (#486). An absent `opencode` still fails: this file
+ *  only runs where someone asked for the real one. */
+function installedModel(t: TestContext): string | undefined {
+  const probe = probeOpencodeModels(t)
+  if (probe.kind === 'locked') return undefined
+  assert.ok(probe.kind === 'answered', 'ORCH_LIVE_OPENCODE=1 needs `opencode` on PATH')
+  const first = probe.stdout
     .split('\n')
     .map((l) => l.trim())
     .find((l) => l.includes('/'))
-  assert.ok(first, `opencode models named nothing usable: ${out.slice(0, 200)}`)
+  assert.ok(first, `opencode models named nothing usable: ${probe.stdout.slice(0, 200)}`)
   return first
 }
 
@@ -48,7 +53,8 @@ test('#221 a model set in launch args is accepted by the real server', { skip },
   // The whole probe-derived claim, checked against the thing it was probed from. `prompt_async`
   // refuses a `model` string with 400; if `splitModel` were wrong in any other way the turn would
   // fail here rather than in a fake that echoes whatever it is sent.
-  const model = installedModel()
+  const model = installedModel(t)
+  if (model === undefined) return
   const adapter = await seat(['--model', model, '--not-a-real-flag'])
   t.after(async () => {
     await adapter.close('graceful')
