@@ -3134,12 +3134,12 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // callbacks that check it.
     done = true
     // The console holds the process open until its own teardown has finished (#472). Nothing
-    // else is guaranteed to: the seats' children are gone once `relay.stop()` returns, readline
-    // is closed, and the recorder's drain waits on an UNREFERENCED timer by design -- so a
-    // session ending between runs, with its follow loop parked and nothing left holding the
-    // event loop, drained and exited 0 halfway through, before `ended` was written. That shape
-    // was unreachable while a piped console always ended mid-run; the in-process demo is what
-    // found it. Cleared on every way out of this block, so it never outlives the teardown.
+    // else is guaranteed to: the seats' children are gone once `relay.stop()` returns and
+    // readline is closed, so any await below that no handle backs would let the process drain
+    // and exit 0 halfway through, before `ended` was written. The in-process demo found one: the
+    // recorder's follow loop, parked between runs. That one now settles by itself (#487) and
+    // does not rely on this hold, which is kept because it covers the WHOLE teardown and not one
+    // known await in it. Cleared on every way out of this block, so it never outlives it.
     const holdingOpen = setInterval(() => {}, 60_000)
     try {
       process.off('SIGINT', onInterrupt)

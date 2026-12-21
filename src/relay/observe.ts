@@ -288,7 +288,7 @@ export class RelayEventStream {
   #seq = 0
   #closed = false
   #droppedAfterClose = 0
-  /** Waiters for the next epoch. Released by `reopen()`, and by `close()` so teardown cannot hang. */
+  /** Waiters for the next epoch. Released by `reopen()`, and by a repeat `close()`. */
   #reopened: (() => void)[] = []
 
   get closed(): boolean {
@@ -355,7 +355,11 @@ export class RelayEventStream {
   }
 
   /**
-   * Resolves when a new run opens the stream, or when the session ends.
+   * Resolves when a new run opens the stream, or when an already-closed stream is closed again.
+   *
+   * NOT when the session ends. A session that ends between runs closed its stream with the last
+   * run and need not close it again, so a consumer that has to let go at teardown brings its own
+   * way out and races it against this (#487).
    *
    * A session-level consumer -- the record -- has to re-attach for the next run, and
    * `observe()` on a closed stream hands back an already-ended iterator, so it cannot simply
@@ -369,9 +373,9 @@ export class RelayEventStream {
 
   /** Ends every subscription. Emit the terminal `run_end` before calling this. */
   close(): void {
-    // Waiters are released whether or not this is a repeat close: a consumer parked on
-    // `whenReopened()` when the session ends must be let go, or teardown waits on a run that
-    // is never going to start.
+    // Before the guard, so a REPEAT close releases waiters: only a closed stream has any. That
+    // is all this promises. Nothing obliges a session's end to close a stream its last run
+    // already closed, so this is not how a parked consumer learns the session is over (#487).
     for (const w of this.#reopened.splice(0)) w()
     if (this.#closed) return
     this.#closed = true
