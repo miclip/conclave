@@ -26,7 +26,6 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
@@ -49,6 +48,7 @@ import { Relay } from '../relay/relay.ts'
 import { AgentRegistry } from './registry.ts'
 import { NO_DEADLINE_CLOCKS, type AgentDefinition } from './types.ts'
 import { endAfterRunEnded, textSink } from '../testkit/afterRun.ts'
+import { assertCompleteEnumeration, probeOpencodeModels } from '../testkit/opencodeModels.ts'
 
 /**
  * `claude --help` as it prints on 2.1.227, wrapped exactly as the terminal wrapped it.
@@ -583,7 +583,7 @@ for (const front of ['relay', 'session'] as const) {
   })
 }
 
-test('#237 opencode models still enumerates: every line provider/model shaped, exit 0', () => {
+test('#237 opencode models still enumerates: every line provider/model shaped, exit 0', (t) => {
   // What the `enumerated` grade actually rests on, checked against the installed binary rather
   // than restated in a comment. NOT the count: it was 60 when the grade was chosen and is 69 on
   // 1.18.27, and three comments carried the old number in the present tense until #237.
@@ -592,17 +592,10 @@ test('#237 opencode models still enumerates: every line provider/model shaped, e
   // `provider/model`, nothing else printed, exit 0 — because that is what makes absence a fact
   // about the installation and the strict refusal honest. A count would go stale by design;
   // this does not.
-  const probe = spawnSync('opencode', ['models'], { encoding: 'utf8', timeout: 60_000 })
-  // No opencode installed is not a failure — it is a machine that cannot answer.
-  if (probe.error || probe.status === null) return
+  const probe = probeOpencodeModels(t)
+  // No opencode installed is not a failure — it is a machine that cannot answer. Nor is a locked
+  // database (#486). Any other nonzero exit has already failed inside the probe.
+  if (probe.kind !== 'answered') return
 
-  assert.equal(probe.status, 0, '`opencode models` must succeed for the enumerated grade to hold')
-  const lines = probe.stdout.split('\n').filter((l) => l.trim().length > 0)
-  assert.ok(lines.length > 0, 'an empty enumeration would make every name absent')
-  const malformed = lines.filter((l) => !/^[^/\s]+\/\S+$/.test(l.trim()))
-  assert.deepEqual(
-    malformed,
-    [],
-    'every line must be `provider/model`, or absence is not a fact about the installation (#237)',
-  )
+  assertCompleteEnumeration(probe.stdout)
 })
