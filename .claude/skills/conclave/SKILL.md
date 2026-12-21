@@ -85,8 +85,14 @@ it. **So a missing signal is never something you have to notice by its absence**
 
 `generation` numbers the armings within the run, and the `operator_checkpoint` pause carries
 `checkpoint: {generation, milestone}` of its own. After a re-arm those two deliberately differ —
-the pause is about the one you were shown, the block is about the one now live — and the routing
-log carries what became of the earlier ones.
+the pause is about the one you were shown, the block is about the one now live.
+
+`checkpointHistory` holds the older generations, oldest first, and says what became of each. It is
+absent until one checkpoint has succeeded another. Its states read as above: an `armed` one has
+neither stamp, a `signalled` one has `signalledAt`, and only a `continued` one has `continuedAt`
+as well. An entry can still change: if you arm B while A's pause is open, the `/continue` that
+answers A marks A's entry `continued` and leaves B armed. To ask whether a milestone was ever reached, read both: `checkpoint` alone answers only
+for the latest.
 
 ## Reading a run without scraping the console
 

@@ -327,6 +327,7 @@ test('a session with no checkpoint produces the document it always produced', as
   // block claiming `state: 'none'` on every run that never armed one would make the question
   // unanswerable in the direction that matters.
   assert.ok(!('checkpoint' in doc), `a run with no checkpoint must carry no checkpoint key: ${Object.keys(doc)}`)
+  assert.ok(!('checkpointHistory' in doc), `nor a history of none: ${Object.keys(doc)}`)
   assert.doesNotMatch((doc['outcome'] as { detail?: string } | undefined)?.detail ?? '', /checkpoint/)
   // The console says nothing about one either. Matched on the LINES a checkpoint would produce
   // rather than on the bare word: the scratch directory this run works in has `checkpoint` in

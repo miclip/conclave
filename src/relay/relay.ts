@@ -2106,6 +2106,13 @@ export class Relay {
    * different coordinate entirely. See `ArmedCheckpoint.generation`.
    */
   #checkpointGeneration = 0
+  /**
+   * What became of every checkpoint a later arming succeeded, oldest first (#496). Not a snapshot:
+   * one replaced while its pause was open can still be continued, by the `/continue` that answers
+   * that pause, and `checkpointContinued` marks it here. Nothing else changes an entry, because
+   * only the live checkpoint can be signalled. Reset with `#checkpoint`, per run.
+   */
+  #checkpointHistory: ArmedCheckpoint[] = []
   /** The pause currently in front of a human, when it rests on a verdict. See `#trackSupersession`. */
   #verdictPause: VerdictPause | undefined
   #stream = new RelayEventStream()
@@ -3412,6 +3419,14 @@ export class Relay {
    */
   get checkpoint(): ArmedCheckpoint | undefined {
     return this.#checkpoint === undefined ? undefined : { ...this.#checkpoint }
+  }
+
+  /**
+   * The checkpoints this run armed before the live one, oldest first. Empty until one succeeds
+   * another. Copies, as `rotationRecords()` returns.
+   */
+  checkpointHistory(): ArmedCheckpoint[] {
+    return this.#checkpointHistory.map((c) => ({ ...c }))
   }
 
   /**
@@ -5794,6 +5809,7 @@ export class Relay {
     // milestone is the whole of what the advisor is told to watch for and what the pause carries.
     this.#checkpoint = undefined
     this.#checkpointGeneration = 0
+    this.#checkpointHistory = []
     if (opts.checkpoint !== undefined) {
       const stated = opts.checkpoint.trim()
       if (!stated) {
@@ -5838,6 +5854,9 @@ export class Relay {
             live !== undefined && live.state !== 'continued'
               ? { milestone: live.milestone, state: live.state }
               : undefined
+          // The WHOLE record, and a spent one too: `replaced` answers what was cancelled, this
+          // answers what happened, and a continued checkpoint happened (#496).
+          if (live !== undefined) this.#checkpointHistory.push({ ...live })
           this.#checkpoint = {
             generation: ++this.#checkpointGeneration,
             milestone,
@@ -5868,9 +5887,13 @@ export class Relay {
           // in front of them, so their `/continue` is an answer to a question that has since been
           // displaced. The one that is live was never signalled and must stay armed -- stamping it
           // here is how a run came to finish at a checkpoint the operator had just set and never
-          // seen. What happened to this generation is in the routing log; the top-level block is
-          // the LIVE checkpoint, and it is B.
+          // seen. The one they ANSWERED is in the history, and is marked there: left `signalled`,
+          // it would say the advisor reported it and nobody accepted, when the operator just did.
           if (live === undefined || live.generation !== generation) {
+            const continuedAt = this.#now()
+            this.#checkpointHistory = this.#checkpointHistory.map((c) =>
+              c.generation === generation ? { ...c, state: 'continued', continuedAt } : c,
+            )
             this.#record({
               from: 'orchestrator',
               fromRank: 'human',

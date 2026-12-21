@@ -232,6 +232,22 @@ test('the checkpoint section names the three states the status document actually
   )
 })
 
+test('the checkpoint section says what the history holds, and when it is there at all', () => {
+  // Four things a reader of the document gets wrong if they are not said: which end of the list
+  // is the latest, whether a missing key means "none" or "not supported", whether an entry
+  // without `signalledAt` is damaged or was simply never signalled, and whether an entry read
+  // while its pause is open is final.
+  const flat = section(SKILL, '### What `status --json` says about it').replace(/\s+/g, ' ')
+  assert.match(flat, /`checkpointHistory` holds the older generations, oldest first/, 'what it holds, in what order')
+  assert.match(flat, /It is absent until one checkpoint has succeeded another/, 'and when the key exists')
+  assert.match(
+    flat,
+    /an `armed` one has neither stamp, a `signalled` one has `signalledAt`, and only a `continued` one has `continuedAt` as well/,
+    'and which stamps each state carries',
+  )
+  assert.match(flat, /answers A marks A's entry `continued` and leaves B armed/, 'and that an entry can still be answered')
+})
+
 test('the checkpoint section says the three things an operator cannot infer', () => {
   // Not a spell-check of the prose. These are the three properties that decide whether an agent
   // operator uses a checkpoint correctly, and every one of them is counter-intuitive enough that

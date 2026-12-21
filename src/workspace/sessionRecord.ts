@@ -797,6 +797,19 @@ export interface SessionStatus {
    */
   checkpoint?: ArmedCheckpoint | undefined
   /**
+   * What became of the checkpoints this run armed BEFORE the one in `checkpoint`, oldest first
+   * (#496). An outcome record, not a snapshot of the moment each was replaced: arming B while A's
+   * pause is open and then continuing answers A, so A's entry becomes `continued`.
+   *
+   * So `state` reads as it does on `checkpoint`. `armed` was replaced before anything signalled
+   * it; `signalled` was reported by the advisor and the operator has not continued past it, which
+   * once the run has ended means they never did; `continued` was reported and accepted.
+   *
+   * Absent until one checkpoint has succeeded another, so every other run's document is the one
+   * it was before. The live checkpoint is never in here.
+   */
+  checkpointHistory?: ArmedCheckpoint[] | undefined
+  /**
    * Whether the control channel this run takes commands from is still open. See
    * `SessionStdinStatus` for what each value means and why absence is a fourth reading.
    *
@@ -1388,6 +1401,13 @@ export interface RecordableRelay {
    */
   readonly checkpoint?: ArmedCheckpoint | undefined
   /**
+   * The checkpoints armed before the live one, oldest first.
+   *
+   * A method for the same reason `rotationRecords` is one: it GROWS during the run. OPTIONAL and
+   * structural like the rest, so a stand-in that predates it gets the document it got before.
+   */
+  checkpointHistory?(): readonly ArmedCheckpoint[]
+  /**
    * Every accepted rotation and WHY, as the relay recorded it at the moment it accepted one.
    *
    * A method rather than a property because it grows during the run, and the recorder rewrites
@@ -1720,6 +1740,19 @@ export function recordSession(
     return c === undefined ? {} : { checkpoint: { ...c } }
   }
 
+  /**
+   * The checkpoints before the live one, re-read on every write because the list grows.
+   *
+   * An empty answer is an explicit `undefined`, not a missing key. `recorder.update` MERGES and
+   * a session outlives its runs, so leaving the key out would keep the previous run's history in
+   * the next run's document. `undefined` clears it, and is not serialised.
+   */
+  const checkpointHistory = (): { checkpointHistory?: ArmedCheckpoint[] | undefined } => {
+    const records = relay.checkpointHistory?.()
+    if (records === undefined) return {}
+    return { checkpointHistory: records.length === 0 ? undefined : records.map((c) => ({ ...c })) }
+  }
+
   const targeting = (): { targeting: ReportedTargeting } | Record<string, never> => {
     const w = relay.targeting?.()
     // TWO reasons to write nothing, and they are different facts that happen to look alike from
@@ -1766,6 +1799,8 @@ export function recordSession(
     // After `targeting`, for the same reason it comes after `forces`: appended to the document
     // rather than inserted among the keys already there.
     ...checkpoint(),
+    // Beside the record it is the past of.
+    ...checkpointHistory(),
     // After `checkpoint`, for the same reason it comes after `forces`: appended to the document
     // rather than inserted among the keys already there. Spread away when the caller did not
     // say, because a caller with no control channel to describe has not said it is gone (#252).
@@ -1826,7 +1861,7 @@ export function recordSession(
     applied = gen
     for (const [id, ts] of fresh) turns.set(id, ts)
     for (const [id, vs] of freshVersions) cliVersions.set(id, vs)
-    recorder.update({ messages: relay.log.length, participants: seats(), ...rotations(), ...forces(), ...targeting(), ...checkpoint() })
+    recorder.update({ messages: relay.log.length, participants: seats(), ...rotations(), ...forces(), ...targeting(), ...checkpoint(), ...checkpointHistory() })
   }
 
   /**
@@ -1860,6 +1895,7 @@ export function recordSession(
       ...forces(),
       ...targeting(),
       ...checkpoint(),
+      ...checkpointHistory(),
       // The state being SET, not the one on the record: this is the transition itself, and
       // reading the old value here would date every pause one write late. The same argument
       // now covers the ending: `set('ended')` is the write that has to carry `abandoned`, and
@@ -1979,6 +2015,7 @@ export function recordSession(
         ...forces(),
         ...targeting(),
         ...checkpoint(),
+        ...checkpointHistory(),
         ...progressOf(e.at, recorder.status.state),
       })
     }
