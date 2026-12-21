@@ -46,6 +46,7 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { readMilestone } from './dispatch.ts'
+import { readSession, recordSession } from '../workspace/sessionRecord.ts'
 import { Relay, type RelayOptions } from './relay.ts'
 import type { RunHandle } from './run.ts'
 
@@ -609,7 +610,7 @@ test('arming B while A is paused, then continuing A, leaves B armed and refuses 
   await run.abort()
 })
 
-test('a continuation whose checkpoint was replaced resolves nothing, and says so', async (t) => {
+test('a continuation whose checkpoint was replaced says so in the log', async (t) => {
   const dir = repo(t)
   const advisor = new FakeRotationSession('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE', 'DONE'])
   const impl = new FakeRotationSession('impl', 'claude', ['ack'])
@@ -622,9 +623,8 @@ test('a continuation whose checkpoint was replaced resolves nothing, and says so
   await run.continue()
   await run.untilPause()
 
-  // The routing log is where A's fate is recorded: the top-level block is the LIVE checkpoint
-  // and it is B, so a reader who needs to know what became of A reads the log rather than
-  // finding A's signal attributed to B.
+  // The top-level block is the LIVE checkpoint and it is B, so the log must say which one the
+  // operator's `/continue` answered. A's own record is in the history, tested below (#496).
   assert.ok(
     relay.log.some(
       (m) => m.kind === 'note' && /continued past checkpoint 1, which had already been replaced/.test(m.text),
@@ -705,4 +705,160 @@ test('arming replaces rather than queues, and the record says which was dropped'
     'the log must name the checkpoint that was dropped',
   )
   await run.abort()
+})
+
+// ---------------------------------------------------------------------------
+// What the status document keeps of a checkpoint once the next one is armed (#496).
+// ---------------------------------------------------------------------------
+
+/** A recorded relay on a clock that ticks once per read, and its document as a poller reads it. */
+async function recorded(t: TestContext, advisorSays: string[], implSays: string[] = ['ack']) {
+  // Registered before `repo` registers the directory's removal, because hooks run in order and a
+  // recorder closed after its directory has gone reports a failed write.
+  let teardown = async (): Promise<void> => {}
+  t.after(() => teardown())
+  const dir = repo(t)
+  let clock = 1000
+  const relay = await relayOf(
+    dir,
+    new FakeRotationSession('advisor', 'codex', advisorSays),
+    new FakeRotationSession('impl', 'claude', implSays),
+    { now: () => ++clock },
+  )
+  const recording = recordSession(relay, {
+    repoRoot: dir,
+    id: 'history',
+    goal: 'g',
+    front: 'session',
+    startedAt: Date.now(),
+    build: 'test-build',
+  })
+  teardown = async () => {
+    await relay.stop()
+    await recording.close()
+  }
+  const doc = () => {
+    recording.set('running')
+    return readSession(dir, 'history')!.status
+  }
+  return { relay, doc }
+}
+
+test('a checkpoint replaced at its own pause and then continued is recorded as continued', async (t) => {
+  const { relay, doc } = await recorded(t, ['MILESTONE: A landed.', ...Array<string>(8).fill('DONE')])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  assert.ok(await run.untilPause())
+  const signalled = doc().checkpoint!
+  assert.equal(typeof signalled.signalledAt, 'number')
+
+  // The `/continue` answers A's pause, though B is what is live by then. Left `signalled`, A's
+  // entry would say the advisor reported it and nobody accepted it.
+  run.armCheckpoint('B')
+  await run.continue()
+  // B holds every DONE back, so the run ends on its turn budget with B never signalled.
+  assert.equal((await run.result()).reason, 'budget')
+  const end = doc()
+  const continuedAt = end.checkpointHistory?.[0]?.continuedAt
+  assert.equal(typeof continuedAt, 'number')
+  assert.deepEqual(end.checkpointHistory, [{ ...signalled, state: 'continued', continuedAt }])
+  assert.deepEqual(end.checkpoint, { generation: 2, milestone: 'B', state: 'armed', at: end.checkpoint?.at })
+})
+
+test('a checkpoint replaced at its own pause and then aborted is not recorded as continued', async (t) => {
+  const { relay, doc } = await recorded(t, ['MILESTONE: A landed.'])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  assert.ok(await run.untilPause())
+  run.armCheckpoint('B')
+  await run.abort()
+  const [a] = doc().checkpointHistory ?? []
+  assert.deepEqual([a?.state, a?.continuedAt], ['signalled', undefined], 'reported, and never accepted')
+})
+
+test('continuing a replaced checkpoint marks that generation and no other', async (t) => {
+  const { relay, doc } = await recorded(t, ['MILESTONE: A landed.', 'DONE'])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  assert.ok(await run.untilPause())
+  run.armCheckpoint('B')
+  run.armCheckpoint('C')
+  await run.continue()
+  const b = doc().checkpointHistory?.find((c) => c.milestone === 'B')
+  assert.deepEqual([b?.state, b?.continuedAt], ['armed', undefined], 'nobody was ever asked about B')
+  await run.abort()
+})
+
+test('a continued checkpoint keeps both its stamps after the next is armed', async (t) => {
+  const { relay, doc } = await recorded(t, ['MILESTONE: the parser lands.', 'DONE'])
+  const run = relay.start('Build the parser.', { checkpoint: 'the parser lands' })
+  assert.ok(await run.untilPause())
+  await run.continue()
+  const continued = doc().checkpoint
+  assert.equal(continued?.state, 'continued')
+  assert.equal(typeof continued?.signalledAt, 'number')
+  assert.equal(typeof continued?.continuedAt, 'number')
+
+  // Spent, so not REPLACED -- and still history.
+  assert.equal(run.armCheckpoint('the tests pass'), undefined)
+  assert.deepEqual(doc().checkpointHistory, [continued])
+  await run.abort()
+})
+
+test('checkpoint history is oldest first, and a checkpoint never signalled has no stamps', async (t) => {
+  const { relay, doc } = await recorded(t, ['Do a thing.', 'DONE'], ['ack', 'Did it.'])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  run.armCheckpoint('B')
+  run.armCheckpoint('C')
+  const history = doc().checkpointHistory ?? []
+  assert.deepEqual(
+    history.map((c) => [c.generation, c.milestone]),
+    [
+      [1, 'A'],
+      [2, 'B'],
+    ],
+  )
+  for (const c of history) assert.deepEqual(Object.keys(c).sort(), ['at', 'generation', 'milestone', 'state'])
+  assert.equal(doc().checkpoint?.milestone, 'C')
+  await run.abort()
+})
+
+test('handing out the checkpoint history does not hand out the relay\'s own record', async (t) => {
+  const { relay } = await recorded(t, ['Do a thing.', 'DONE'], ['ack', 'Did it.'])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  run.armCheckpoint('B')
+  const held = relay.checkpointHistory()
+  held[0]!.milestone = 'edited'
+  held.push({ ...held[0]! })
+  assert.deepEqual(
+    relay.checkpointHistory().map((c) => c.milestone),
+    ['A'],
+    'neither the edit nor the extra entry reached the relay',
+  )
+  await run.abort()
+})
+
+// A run that arms NONE is `a session with no checkpoint produces the document it always produced`
+// in `src/repl/checkpoint.test.ts`. This is the run that arms one.
+test('a checkpoint nothing has succeeded leaves the history key absent', async (t) => {
+  const { relay, doc } = await recorded(t, ['MILESTONE: A.', 'DONE'])
+  const run = relay.start('Build the parser.', { checkpoint: 'A' })
+  assert.ok(!('checkpointHistory' in doc()), 'a first arming succeeds nothing')
+  assert.ok(await run.untilPause())
+  await run.continue()
+  assert.equal((await run.result()).reason, 'done')
+  assert.equal(doc().checkpoint?.state, 'continued')
+  assert.ok(!('checkpointHistory' in doc()), 'and neither does continuing past it')
+})
+
+test('a second run does not inherit the first run\'s checkpoint history', async (t) => {
+  const { relay, doc } = await recorded(t, ['Do a thing.', 'DONE'], ['ack', 'Did it.'])
+  const first = relay.start('Build the parser.', { checkpoint: 'A' })
+  first.armCheckpoint('B')
+  await first.abort()
+  const before = doc().checkpointHistory
+  assert.ok(before?.some((c) => c.milestone === 'A'))
+
+  // The same session's document, so the first run's entries have to be CLEARED and not merely
+  // left unwritten. Whether an empty history is a missing key is the two absence tests' claim.
+  const second = relay.start('Now the tests.', { checkpoint: 'C' })
+  assert.deepEqual(doc().checkpointHistory ?? [], [])
+  await second.abort()
 })

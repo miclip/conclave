@@ -376,7 +376,7 @@ export interface ArmedCheckpoint {
    *
    * So the pause carries the generation it was raised for (`RunPause.checkpoint`) and the
    * release names it. A continuation whose generation is not the live one resolves a checkpoint
-   * that is no longer current, which is exactly right: A is gone, and B is untouched.
+   * that is no longer live: A is marked continued in `checkpointHistory`, and B is untouched.
    *
    * PER RUN, and deliberately not the routing log's `seq`. That number orders MESSAGES and is
    * the coordinate `atSeq`, `audit()` and every pause already use; a second meaning for it here

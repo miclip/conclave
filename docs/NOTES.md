@@ -527,13 +527,13 @@ it appears again, keep the assertion text and the file it came from before anyth
 
 2. Every consumer of a snapshot's `compactionGeneration` on main, and whether a pre-view snapshot can reach it:
 
-   - `#considerRotation` (`src/relay/relay.ts:5921`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6145-6149, :6191-6195, :6217, :6273-6283, :6288-6291`): runs only after a completed implementer turn (`src/relay/relay.ts:9358`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:712-718`); Claude's view is created at boot (`src/adapters/claude.ts:1488-1492`). Cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2775`) and `assess()` would see no delta.
+   - `#considerRotation` (`src/relay/relay.ts:5944`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6168-6172, :6214-6218, :6240, :6296-6306, :6311-6314`): runs only after a completed implementer turn (`src/relay/relay.ts:9381`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:712-718`); Claude's view is created at boot (`src/adapters/claude.ts:1488-1492`). Cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2782`) and `assess()` would see no delta.
 
    - `runReport` (`src/relay/report.ts:311-321`): reachable — a never-prompted Codex participant is snapshotted pre-view and the report records 0. But a session that never received a turn has no context and nothing to compact, so a verified read would also return 0; the report is descriptive, nothing acts on it, and it already carries the documented permanent-0 limitation from `KimiPrintAdapter`/`OpenCodeRunAdapter` (`src/adapters/kimi.ts:763`; the OpenCode run-per-turn adapter carried the same limitation and was replaced in #217).
 
    - `rotate` (`src/rotation/rotate.ts:412`): reachable — both adapters initialize `#state = 'running'` (`src/adapters/claude.ts:2204`, `src/adapters/codex.ts:1304`), so rotating an idle never-prompted Codex seat records `handoff.compactionGeneration: 0` from a pre-view snapshot. On main that field is written once and read nowhere in production (`src/rotation/handoff.ts:79` is the definition; only tests read it). Dead data unless an external embedder reads it — and again the value equals what a verified read of a never-prompted session would produce.
 
-   - Snapshot reads at `src/workspace/sessionRecord.ts:1808` and `src/relay/relay.ts:4766` consume only `snap.turns`; unaffected.
+   - Snapshot reads at `src/workspace/sessionRecord.ts:1843` and `src/relay/relay.ts:4781` consume only `snap.turns`; unaffected.
 
    **Conclusion:** there is no live misstatement of fact on main today. What is missing is provenance — a 0 meaning "not looked" is indistinguishable from "looked, none" — and no consumer on main acts on that distinction.
 
