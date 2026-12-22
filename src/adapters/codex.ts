@@ -414,12 +414,15 @@ export function codexBootFailureMessage(state: {
     // The status by #505's rule, in `exitStatusPhrase`: a signal wins over node-pty's filler 0.
     const status = exitStatusPhrase(state.exit)
     if (state.negotiated) {
+      // WHY it exited is not guessed at. An earlier draft said "commonly an expired credential or
+      // a config it rejects", which was a frequency claim nobody had measured -- and a redundant
+      // one, since `codex doctor` and `codex login status` below are exactly the credential and
+      // config checks. The message says what was observed and names where to look.
       return (
         `codex negotiated an interactive terminal and then exited (${status}) before boot finished, ` +
-        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own -- ' +
-        'commonly an expired credential or a config it rejects -- not a launch failure or a slow ' +
-        `seat: raising --ready-timeout will not help. ${diagnose}` +
-        `${showed || ' Its terminal showed no text before it exited.'}`
+        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own, ' +
+        'not a launch failure or a slow seat: raising --ready-timeout will not help. ' +
+        `${diagnose}${showed || ' Its terminal showed no text before it exited.'}`
       )
     }
     return (

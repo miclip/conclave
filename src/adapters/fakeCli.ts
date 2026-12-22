@@ -102,7 +102,9 @@ function onComposerSubmit(handler) {
 
 /**
  * Stands in for `claude` / `codex` on PATH. Extensionless and shebanged, so Node runs it
- * as CJS -- it therefore uses no import or require at all.
+ * as CJS -- `require` works in it and `import` does not, which is why the few things it needs
+ * from the standard library are required rather than imported. The header used to claim it used
+ * neither, which had been false since it first read a file.
  *
  * ORCH_FAKE_STOP_MS makes it well-behaved instead: it sends Stop after that delay. That
  * is the control case, and it is what stops "always report timed_out" from passing.

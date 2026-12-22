@@ -123,10 +123,9 @@ test('#508 start(): a child that negotiates, prints an error and exits is reject
     assert.equal(
       m,
       'codex negotiated an interactive terminal and then exited (exit code 3) before boot finished, ' +
-        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own -- ' +
-        'commonly an expired credential or a config it rejects -- not a launch failure or a slow ' +
-        `seat: raising --ready-timeout will not help. ${DIAGNOSE} ` +
-        'Its terminal last showed: "Error: your access token has expired".',
+        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own, ' +
+        'not a launch failure or a slow seat: raising --ready-timeout will not help. ' +
+        `${DIAGNOSE} Its terminal last showed: "Error: your access token has expired".`,
     )
   } finally {
     delete process.env['ORCH_FAKE_DIE_AFTER_READY']
