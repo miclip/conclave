@@ -16,7 +16,7 @@
  * marker that arrives later makes it usable.
  */
 import { strict as assert } from 'node:assert'
-import { chmodSync, writeFileSync } from 'node:fs'
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
@@ -24,6 +24,7 @@ import { ClaudePtyHookAdapter } from './claude.ts'
 import { FAKE_CLI } from './fakeCli.ts'
 import { PtyProcess } from '../process/pty.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 
 containAdapterRunDirs()
 const DIR = suiteTempDir('orch-claude-boot-failure')
@@ -183,3 +184,63 @@ test('#511 start(): boot gives the interactive wait 30s, not the 60s left of a 6
     PtyProcess.prototype.waitForOutput = original
   }
 })
+
+test('#511 start(): once the un-negotiated child is dead, the refusal stops promising recovery', { timeout: 30_000 }, async () => {
+  // The liveness guard in `#notAcceptingInput`, which nothing covered: `#onExit` does not touch
+  // `#state`, so a child that dies after boot returned leaves a `running` session with
+  // `acceptsInput` false, and it reaches the same branch. Saying it "becomes usable without a
+  // restart if it negotiates later" would be a promise about a process that no longer exists.
+  //
+  // The child is killed from outside rather than told to die, because what is under test is the
+  // state AFTER boot returned, and every die-on-its-own knob the stand-in has fires before that.
+  // Its pid comes from ORCH_FAKE_REPORT, which exists for exactly this -- asking about a child the
+  // adapter will not hand over.
+  const report = join(DIR, 'dies-after-boot-report.json')
+  process.env['ORCH_FAKE_REPORT'] = report
+  try {
+    await withLateMarker('never', async () => {
+      const session = await ClaudePtyHookAdapter.start({
+        cwd: DIR,
+        role: 'implementer',
+        command: COMMAND,
+        readyTimeoutMs: 1_000,
+      })
+      try {
+        // While it is alive, the refusal explains itself. Asserted here so this test proves the
+        // guard DECIDES between the two, rather than only that a dead child gets the short one.
+        const live = await session.send('while alive', { kind: 'orchestrator' }).then(
+          () => undefined,
+          (e: unknown) => e,
+        )
+        assert.ok(live instanceof Error)
+        assert.match(live.message, /^session is not accepting input: boot waited /)
+
+        const { pid } = JSON.parse(readFileSync(report, 'utf8')) as { pid: number }
+        process.kill(pid, 'SIGKILL')
+        await waitFor(() => !alive(pid), { within: 10_000, describe: `the stand-in (pid ${pid}) to exit` })
+
+        const dead = await session.send('while dead', { kind: 'orchestrator' }).then(
+          () => undefined,
+          (e: unknown) => e,
+        )
+        assert.ok(dead instanceof Error)
+        assert.equal(dead.message, 'session is not accepting input')
+        assert.doesNotMatch(dead.message, /without a restart/, 'a dead child is not going to negotiate later')
+      } finally {
+        await session.close('abandoned')
+      }
+    })
+  } finally {
+    delete process.env['ORCH_FAKE_REPORT']
+  }
+})
+
+/** Whether a pid still exists. Signal 0 tests for the process without touching it. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}

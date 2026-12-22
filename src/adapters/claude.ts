@@ -1321,10 +1321,24 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * The refusal for a running session whose `acceptsInput` is false (#511). When the cause is the
    * one boot already recorded -- a live child that never negotiated an interactive terminal by
    * the deadline -- it says so; any other cause keeps the ordinary refusal.
+   *
+   * LIVENESS IS THE WHOLE GUARD, and it is load-bearing: `#onExit` does not touch `#state`, so a
+   * child that dies after boot returned leaves a session that is still `running` with
+   * `acceptsInput` false, and it reaches here. Telling that operator the seat "becomes usable
+   * without a restart if it negotiates later" would be a promise about a process that is gone.
+   *
+   * A third conjunct, `!this.#pty.isInteractive`, used to stand here and was REMOVED rather than
+   * covered: both callers reach this only when `!acceptsInput`, which is
+   * `!alive || !isInteractive`, so with `alive === true` the negation of the marker already
+   * follows. No test could have made it the difference between a pass and a failure -- verified
+   * by mutating it away and watching every test still pass -- and a condition that cannot be
+   * wrong is not a safeguard, it is a sentence. The derivation holds as long as `acceptsInput`
+   * is `alive && isInteractive`; it is three screens up, and it is the thing to re-read if that
+   * changes.
    */
   #notAcceptingInput(): Error {
     const atBoot = this.#interactiveAtBoot
-    if (atBoot?.negotiated === false && this.#pty?.alive === true && !this.#pty.isInteractive) {
+    if (atBoot?.negotiated === false && this.#pty?.alive === true) {
       return new Error(`session is not accepting input: ${notNegotiatedAtBootMessage(atBoot.waitedMs)}`)
     }
     return new Error('session is not accepting input')
