@@ -55,6 +55,20 @@ export function squash(s: string): string {
   return stripAnsi(s).replace(/\s+/g, '')
 }
 
+/**
+ * A pty buffer with escape sequences removed and whitespace collapsed.
+ *
+ * Shared, because there were two copies and they had already drifted: one wrote the OSC
+ * alternative as an EMPTY character class followed by a literal bracket, which matches
+ * nothing, so terminal-title writes survived into text that was then pattern-matched. A
+ * title containing "trust this folder" would have been read as the folder-trust dialog.
+ */
+export function plainScreen(raw: string): string {
+  return raw
+    .replace(/\u001b\[[0-9;?]*[a-zA-Z]|\u001b[()][A-Z0-9]|\u001b[\]][^\u0007]*\u0007/g, ' ')
+    .replace(/[^\S\n]+/g, ' ')
+}
+
 export interface PtyOptions {
   file: string
   args: string[]

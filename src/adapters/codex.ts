@@ -41,7 +41,7 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
-import { PtyProcess } from '../process/pty.ts'
+import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
 import { CODEX_PERMISSION_ENCODING, InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
@@ -374,6 +374,68 @@ function toolIdOf(payload: Record<string, unknown>): string | undefined {
   return typeof v === 'string' && v !== '' ? v : undefined
 }
 
+/**
+ * Why a Codex seat never negotiated an interactive terminal (#505).
+ *
+ * `waitForOutput` resolves false for two reasons that have opposite remedies: the window
+ * lapsed with the child still running, or the child EXITED. One fixed sentence covered both,
+ * so an operator could not tell a broken install or bad command from a CLI sitting alive on
+ * some screen of its own. Liveness and the exit status are already in hand at the throw site;
+ * this only says them.
+ *
+ *   exited                 exit code and signal, plus whatever the terminal last showed --
+ *                          a CLI that dies at startup usually prints why first.
+ *   alive, with output     the screen tail IS the diagnosis: it is up, showing something that
+ *                          is not a composer (a login prompt, an update notice, an error).
+ *   alive, nothing shown   produced no output at all, which is itself the symptom.
+ *
+ * Remedies named are the ones that exist: `codex doctor` (installation, config, auth and runtime
+ * health) and `codex login status` were both checked against codex-cli 0.153.4's own `--help`,
+ * and `--ready-timeout SECONDS` is conclave's flag. Re-check the first two against the installed
+ * binary before trusting this comment; it is a claim about another program.
+ */
+export function codexBootFailureMessage(state: {
+  screen: string
+  alive: boolean
+  exit?: ExitInfo | undefined
+}): string {
+  const tail = plainScreen(state.screen)
+    .split('\n')
+    // Both ends: `plainScreen` turns each escape into a space, so a line that began with a
+    // colour or cursor move would otherwise be quoted with a stray leading blank.
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(-3)
+  const showed =
+    tail.length > 0 ? ` Its terminal last showed: ${tail.map((l) => JSON.stringify(l)).join(' / ')}.` : ''
+  const diagnose =
+    'Run `codex doctor` to check the installation, config, auth and runtime, and ' +
+    '`codex login status` to check its credentials.'
+  if (!state.alive) {
+    const status = state.exit
+      ? `exit code ${state.exit.exitCode}, ${state.exit.signal ? `signal ${state.exit.signal}` : 'no signal'}`
+      : 'exit status not recorded'
+    return (
+      `codex exited (${status}) before negotiating an interactive terminal, so the seat never ` +
+      `became ready. This is a launch failure, not a slow seat: raising --ready-timeout will not help. ` +
+      `${diagnose}${showed || ' It printed nothing before exiting.'}`
+    )
+  }
+  const slow = 'Raise the window with --ready-timeout SECONDS if the seat is merely slow.'
+  if (tail.length > 0) {
+    return (
+      'codex started and stayed alive but never negotiated an interactive terminal: it is up ' +
+      `and showing something other than its composer, and what it shows is the diagnosis.${showed} ` +
+      `${diagnose} ${slow}`
+    )
+  }
+  return (
+    'codex started and stayed alive but never negotiated an interactive terminal. Its terminal ' +
+    'showed nothing at all, which is itself the symptom: the CLI produced no output. ' +
+    `${diagnose} ${slow}`
+  )
+}
+
 export class CodexPtyHookAdapter implements AgentSession {
   readonly agent = 'codex'
   readonly guarantees: Guarantees
@@ -552,7 +614,15 @@ export class CodexPtyHookAdapter implements AgentSession {
       () => this.#pty.isInteractive,
       this.#opts.readyTimeoutMs ?? 60_000,
     )
-    if (!interactive) throw new Error('codex did not negotiate an interactive terminal')
+    if (!interactive) {
+      throw new Error(
+        codexBootFailureMessage({
+          screen: this.#pty.output,
+          alive: this.#pty.alive,
+          exit: this.#pty.exitInfo,
+        }),
+      )
+    }
     this.#interactive = true
     await this.#pty.waitQuiet(1200, 25_000)
   }

@@ -199,8 +199,8 @@ export const CITED: Record<string, string> = {
   // Live-claim section in docs/NOTES.md: #156's premise and the unverified-generation guards.
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
   // though the rest of docs/** is frozen design record.
-  'src/adapters/claude.ts:2661-2674': 'containedFallback: true,',
-  'src/adapters/codex.ts:1769-1782': 'containedFallback: true,',
+  'src/adapters/claude.ts:2649-2662': 'containedFallback: true,',
+  'src/adapters/codex.ts:1839-1852': 'containedFallback: true,',
   'src/rotation/rotate.ts:484':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
   'src/relay/relay.ts:5944': 'async #considerRotation(',
@@ -236,8 +236,8 @@ export const CITED: Record<string, string> = {
     "    return halted ?? this.#acknowledge(impl, (await impl.session.snapshot()).compactionGeneration)",
   'src/relay/relay.ts:9381':
     'const rotated = await this.#considerRotation(seat, report.prose, handle)',
-  'src/adapters/codex.ts:712-718': 'this.#view = new TranscriptSessionView({',
-  'src/adapters/claude.ts:1488-1492': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/codex.ts:782-788': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/claude.ts:1476-1480': 'this.#view = new TranscriptSessionView({',
   'src/relay/relay.ts:2782':
     'const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }',
   'src/relay/report.ts:311-321': 'const snap = await p.session.snapshot()',
@@ -250,8 +250,8 @@ export const CITED: Record<string, string> = {
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:412': 'export async function rotate(',
-  'src/adapters/claude.ts:2204': "#state: SessionState = 'running'",
-  'src/adapters/codex.ts:1304': "#state: SessionState = 'running'",
+  'src/adapters/claude.ts:2192': "#state: SessionState = 'running'",
+  'src/adapters/codex.ts:1374': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:79': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1843': 'snap.turns.map(',
   // Re-pinned on #300's spelling: the read moved from the LAST turn to the exchange's OWN
