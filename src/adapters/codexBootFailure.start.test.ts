@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { CodexPtyHookAdapter } from './codex.ts'
+import { FAKE_CLI } from './fakeCli.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
 
 containAdapterRunDirs()
@@ -106,4 +107,29 @@ test('#505 start(): a child that stays alive and silent is reported as producing
     'codex started and stayed alive but never negotiated an interactive terminal. Its terminal showed ' +
       `nothing at all, which is itself the symptom: the CLI produced no output. ${DIAGNOSE} ${SLOW}`,
   )
+})
+
+test('#508 start(): a child that negotiates, prints an error and exits is rejected, not handed back', { timeout: 30_000 }, async () => {
+  // The shared stand-in, which becomes ready by construction -- it advertises bracketed paste,
+  // the decisive marker -- told to print a line and exit 3 once it has. Before #508 this
+  // `start()` RESOLVED, with a session that had no process behind it.
+  const command = join(DIR, 'ready-then-exits')
+  writeFileSync(command, FAKE_CLI)
+  chmodSync(command, 0o755)
+  process.env['ORCH_FAKE_DIE_AFTER_READY'] = '3'
+  process.env['ORCH_FAKE_DIE_SAYING'] = 'Error: your access token has expired'
+  try {
+    const m = await bootFailure(command)
+    assert.equal(
+      m,
+      'codex negotiated an interactive terminal and then exited (exit code 3) before boot finished, ' +
+        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own -- ' +
+        'commonly an expired credential or a config it rejects -- not a launch failure or a slow ' +
+        `seat: raising --ready-timeout will not help. ${DIAGNOSE} ` +
+        'Its terminal last showed: "Error: your access token has expired".',
+    )
+  } finally {
+    delete process.env['ORCH_FAKE_DIE_AFTER_READY']
+    delete process.env['ORCH_FAKE_DIE_SAYING']
+  }
 })

@@ -41,7 +41,8 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
-import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
+import { PtyProcess, type ExitInfo } from '../process/pty.ts'
+import { exitStatusPhrase, lastShowed, terminalTail } from './bootDiagnostics.ts'
 import { CODEX_PERMISSION_ENCODING, InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
@@ -375,7 +376,7 @@ function toolIdOf(payload: Record<string, unknown>): string | undefined {
 }
 
 /**
- * Why a Codex seat never negotiated an interactive terminal (#505).
+ * Why a Codex seat did not finish booting (#505, #508).
  *
  * `waitForOutput` resolves false for two reasons that have opposite remedies: the window
  * lapsed with the child still running, or the child EXITED. One fixed sentence covered both,
@@ -383,8 +384,11 @@ function toolIdOf(payload: Record<string, unknown>): string | undefined {
  * some screen of its own. Liveness and the exit status are already in hand at the throw site;
  * this only says them.
  *
- *   exited                 exit code and signal, plus whatever the terminal last showed --
- *                          a CLI that dies at startup usually prints why first.
+ *   exited                 exit status, plus whatever the terminal last showed -- a CLI that
+ *                          dies at startup usually prints why first.
+ *   negotiated, then       the child DID negotiate a terminal and died before `#boot` returned
+ *   exited                 (#508). Its own state, because the "before negotiating" sentence
+ *                          would be false here: readiness was reached, and lost.
  *   alive, with output     the screen tail IS the diagnosis: it is up, showing something that
  *                          is not a composer (a login prompt, an update notice, an error).
  *   alive, nothing shown   produced no output at all, which is itself the symptom.
@@ -398,30 +402,26 @@ export function codexBootFailureMessage(state: {
   screen: string
   alive: boolean
   exit?: ExitInfo | undefined
+  /** It negotiated an interactive terminal before dying (#508). Meaningful only when dead. */
+  negotiated?: boolean | undefined
 }): string {
-  const tail = plainScreen(state.screen)
-    .split('\n')
-    // Both ends: `plainScreen` turns each escape into a space, so a line that began with a
-    // colour or cursor move would otherwise be quoted with a stray leading blank.
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0)
-    .slice(-3)
-  const showed =
-    tail.length > 0 ? ` Its terminal last showed: ${tail.map((l) => JSON.stringify(l)).join(' / ')}.` : ''
+  const tail = terminalTail(state.screen)
+  const showed = lastShowed(tail)
   const diagnose =
     'Run `codex doctor` to check the installation, config, auth and runtime, and ' +
     '`codex login status` to check its credentials.'
   if (!state.alive) {
-    // A signal and an exit code are not both facts. A child terminated by a signal has no exit
-    // status at all, and node-pty reports `exitCode: 0` for one -- measured: a stand-in that
-    // SIGTERMs itself arrives here as `{ exitCode: 0, signal: 15 }`. Printing "exit code 0" beside
-    // it invites exactly the misreading this message exists to prevent, since 0 is success
-    // everywhere else an operator looks. So the signal wins and the filler is not shown.
-    const status = !state.exit
-      ? 'exit status not recorded'
-      : state.exit.signal
-        ? `killed by signal ${state.exit.signal}`
-        : `exit code ${state.exit.exitCode}`
+    // The status by #505's rule, in `exitStatusPhrase`: a signal wins over node-pty's filler 0.
+    const status = exitStatusPhrase(state.exit)
+    if (state.negotiated) {
+      return (
+        `codex negotiated an interactive terminal and then exited (${status}) before boot finished, ` +
+        'so the seat is not usable. It did reach readiness, so this is the CLI ending on its own -- ' +
+        'commonly an expired credential or a config it rejects -- not a launch failure or a slow ' +
+        `seat: raising --ready-timeout will not help. ${diagnose}` +
+        `${showed || ' Its terminal showed no text before it exited.'}`
+      )
+    }
     return (
       `codex exited (${status}) before negotiating an interactive terminal, so the seat never ` +
       `became ready. This is a launch failure, not a slow seat: raising --ready-timeout will not help. ` +
@@ -632,6 +632,25 @@ export class CodexPtyHookAdapter implements AgentSession {
     }
     this.#interactive = true
     await this.#pty.waitQuiet(1200, 25_000)
+    // Boot concludes only on a live child (#508). The marker above is a latch over the child's
+    // HISTORY: `waitForOutput` answers `predicate(buffer)` when the child exits, which is right
+    // for its other caller (`codexHookTrust` asks "did it ask", and a dead child did), and wrong
+    // here, where the question is "is there a session to hand back". `waitQuiet` returns false on
+    // a dead pty and that answer was discarded too. So the one caller that means liveness checks
+    // it, here, after every wait -- one property read, no new wait on a healthy boot. Throwing is
+    // also what routes this through `start`'s `#abandonFailedBoot`, so nothing is leaked (#303).
+    if (!this.#pty.alive) {
+      throw new Error(
+        codexBootFailureMessage({
+          screen: this.#pty.output,
+          alive: false,
+          exit: this.#pty.exitInfo,
+          // Observed, not asserted: the latched marker set, which is what would go false if this
+          // check were ever moved ahead of the marker's arrival.
+          negotiated: this.#pty.isInteractive,
+        }),
+      )
+    }
   }
 
   #next(): number {

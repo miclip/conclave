@@ -18,6 +18,10 @@
  * how the test can ask, after `start()` has rejected, whether the child and the receiver are
  * gone -- neither can be asked through the adapter, because the caller never gets one.
  *
+ * A second shape (#508) is the opposite: a child that DOES become ready and then exits. There
+ * the child is gone by its own hand, so "the child is dead" holds whatever cleanup does and
+ * cannot fail; the receiver and the run directory are what that shape actually tests.
+ *
  * BOUNDED, and the bound is the whole point: the defect this covers is a hang, so the test that
  * covers it must not become one. Each test has a timeout, and beneath that a tripwire that
  * fires only if the file's own end-of-run never arrives -- it kills the stand-in, names the
@@ -35,6 +39,7 @@ import test, { before } from 'node:test'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { HookReceiver } from '../hooks/receiver.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
+import { FAKE_CLI } from './fakeCli.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
 import { ConditionNeverMet, waitFor } from '../testkit/waitFor.ts'
 
@@ -76,6 +81,17 @@ setInterval(function () {}, 1 << 30)
 const COMMAND = join(DIR, 'never-ready')
 writeFileSync(COMMAND, NEVER_READY)
 chmodSync(COMMAND, 0o755)
+
+/**
+ * The second shape (#508): a child that becomes ready by every latch the adapters have and then
+ * exits. The shared stand-in, which posts a real `SessionStart` and advertises bracketed paste,
+ * told by `ORCH_FAKE_DIE_AFTER_READY` to exit once it has; it writes the same `ORCH_FAKE_REPORT`.
+ * Before #508 this boot did not fail at all, so there was nothing for cleanup to run on: the
+ * caller got a session over a dead child, and the receiver and run directory with it.
+ */
+const READY_THEN_EXITS = join(DIR, 'ready-then-exits')
+writeFileSync(READY_THEN_EXITS, FAKE_CLI)
+chmodSync(READY_THEN_EXITS, 0o755)
 
 interface Report {
   pid: number
@@ -233,31 +249,66 @@ setTimeout(() => {
   process.exit(1)
 }, TRIPWIRE_MS).unref()
 
+const NEVER_READY_TITLE = 'a boot that fails terminates its child and stops its receiver before rethrowing'
+const READY_THEN_EXITS_TITLE = 'a boot whose child became ready and then exited terminates it and stops its receiver'
+
 const CASES = [
   {
     agent: 'claude',
+    title: `#303 claude: ${NEVER_READY_TITLE}`,
     start: () =>
       ClaudePtyHookAdapter.start({ cwd: DIR, role: 'implementer', command: COMMAND, readyTimeoutMs: READY_MS }),
     expectedFailure: /never reported SessionStart/,
+    dieAfterReady: undefined,
   },
   {
     agent: 'codex',
+    title: `#303 codex: ${NEVER_READY_TITLE}`,
     start: () =>
       CodexPtyHookAdapter.start({ cwd: DIR, role: 'implementer', command: COMMAND, readyTimeoutMs: READY_MS }),
     expectedFailure: /codex started and stayed alive but never negotiated an interactive terminal\. Its terminal showed nothing at all/,
+    dieAfterReady: undefined,
+  },
+  // The window is not what fails these, so it is generous: readiness arrives well inside it, and
+  // a lapsed window would fail the message assertion rather than pass for the wrong reason.
+  {
+    agent: 'claude',
+    title: `#508 claude: ${READY_THEN_EXITS_TITLE}`,
+    start: () =>
+      ClaudePtyHookAdapter.start({ cwd: DIR, role: 'implementer', command: READY_THEN_EXITS, readyTimeoutMs: 10_000 }),
+    expectedFailure: /^claude reported SessionStart and then exited \(exit code 4\) before boot finished/,
+    dieAfterReady: '4',
+  },
+  {
+    agent: 'codex',
+    title: `#508 codex: ${READY_THEN_EXITS_TITLE}`,
+    start: () =>
+      CodexPtyHookAdapter.start({ cwd: DIR, role: 'implementer', command: READY_THEN_EXITS, readyTimeoutMs: 10_000 }),
+    expectedFailure: /^codex negotiated an interactive terminal and then exited \(exit code 4\) before boot finished/,
+    dieAfterReady: '4',
   },
 ] as const
 
-for (const { agent, start, expectedFailure } of CASES) {
-  test(`#303 ${agent}: a boot that fails terminates its child and stops its receiver before rethrowing`, { timeout: TEST_MS }, async () => {
-    const report = join(DIR, `${agent}-report.json`)
+for (const { agent, title, start, expectedFailure, dieAfterReady } of CASES) {
+  test(title, { timeout: TEST_MS }, async () => {
+    const report = join(DIR, `${agent}-${dieAfterReady ? 'ready-then-exits' : 'never-ready'}-report.json`)
     process.env['ORCH_FAKE_REPORT'] = report
+    if (dieAfterReady) process.env['ORCH_FAKE_DIE_AFTER_READY'] = dieAfterReady
     const before = readdirSync(RUN_ROOT).filter((n) => n.startsWith('orch-'))
 
-    const failure = await start().then(
-      () => undefined,
-      (e: unknown) => e,
-    )
+    const failure = await start()
+      .then(
+        // A session handed back is the #508 defect itself; closed here so the failure below is
+        // read rather than held open by the leak it reports.
+        async (s) => {
+          await s.close('abandoned').catch(() => {})
+          return undefined
+        },
+        (e: unknown) => e,
+      )
+      .finally(() => {
+        delete process.env['ORCH_FAKE_DIE_AFTER_READY']
+      })
 
     // The boot failed for the reason the readiness window gives, and THAT is what the caller
     // sees: cleanup does not get to replace the diagnosis with its own.

@@ -39,7 +39,8 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
-import { plainScreen, PtyProcess } from '../process/pty.ts'
+import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
+import { exitStatusPhrase, lastShowed, terminalTail } from './bootDiagnostics.ts'
 import { InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import { PINNED_HOOKS_VAR } from '../hooks/client.ts'
@@ -821,13 +822,36 @@ export async function acceptFolderTrustDialog(
  *                           broken.
  *   visible, never answered the acceptance did not run at all -- an older build, or a code path
  *                           that skipped it.
+ *
+ * And one that reads as success from outside, which is worse (#508):
+ *
+ *   ready, then exited      SessionStart arrived and the child died before `#boot` returned.
+ *                           Checked first because readiness makes every other branch false: no
+ *                           dialog was blocking it, and the registration demonstrably worked.
  */
 export function bootFailureMessage(state: {
   screen: string
   cwd: string
   alive: boolean
   trust?: FolderTrustAcceptance | undefined
+  exit?: ExitInfo | undefined
+  /** SessionStart had arrived (#508). Meaningful only when dead. */
+  ready?: boolean | undefined
 }): string {
+  const tail = terminalTail(state.screen)
+  if (state.ready && !state.alive) {
+    // NOT `conclave config check`. SessionStart arrived, so the registration worked; naming it
+    // would make conclave look at fault for the CLI's own crash -- the #271 mistake in a new
+    // place. The status by #505's rule, in `exitStatusPhrase`: a signal wins over the filler 0.
+    return (
+      `claude reported SessionStart and then exited (${exitStatusPhrase(state.exit)}) before boot ` +
+      'finished, so the session is not usable. The hook registration worked -- SessionStart ' +
+      'arrived -- so this is the CLI ending on its own after starting, not a registration problem ' +
+      'or a slow seat: raising --ready-timeout will not help. Run `claude` in ' +
+      `${state.cwd} by hand to see why it exits.` +
+      `${lastShowed(tail) || ' Its terminal showed no text before it exited.'}`
+    )
+  }
   // `claude -p` is named because it is the first thing anyone reaches for, and it is the one
   // check that cannot see this: headless mode never shows the dialog, so it returns a cheerful
   // OK in the very directory where every interactive session is stuck (#108).
@@ -866,7 +890,12 @@ export function bootFailureMessage(state: {
     )
   }
   if (!state.alive) {
-    return 'claude exited before reporting SessionStart; run `conclave config check` to verify the hook registration'
+    // With its status (#508), for #505's reason: the adapter knows it, and the operator cannot
+    // get it any other way once the child is gone.
+    return (
+      `claude exited (${exitStatusPhrase(state.exit)}) before reporting SessionStart; run ` +
+      '`conclave config check` to verify the hook registration'
+    )
   }
   // ALIVE AND SILENT is its own diagnosis (#271). The old message said "the hooks may not be
   // registered" for every case that reached here, and sent an operator to `conclave config
@@ -878,21 +907,12 @@ export function bootFailureMessage(state: {
   // What the seat actually showed is EVIDENCE and goes in the message. The trust-dialog branches
   // above win where they match; this one is what is left, so the terminal is the only thing that
   // knows why -- and an operator reading "waiting on onboarding" needs no further hint.
-  // THROUGH `plainScreen` FIRST. A raw pty buffer is mostly cursor moves, and quoting it at an
-  // operator produces `\u001b[2G>\u001b[4GTry\u001b[8G"fix` -- which is not evidence, it is
-  // noise wearing evidence's clothes. Caught by a test asserting the old wording, which failed
-  // showing exactly that string.
-  const tail = plainScreen(state.screen)
-    .split('\n')
-    // Both ends: `plainScreen` turns each escape into a space, so a line that began with a
-    // cursor move was quoted with a synthetic leading blank (#505).
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0)
-    .slice(-3)
+  // `tail` came from `terminalTail` at the top: through `plainScreen` first, because quoting a
+  // raw buffer of cursor moves is noise wearing evidence's clothes (caught by a test that failed
+  // showing exactly that string).
   const showed =
-    tail.length > 0
-      ? ` Its terminal last showed: ${tail.map((l) => JSON.stringify(l)).join(' / ')}.`
-      : ' Its terminal showed nothing at all, which is itself the symptom: the CLI produced no output.'
+    lastShowed(tail) ||
+    ' Its terminal showed nothing at all, which is itself the symptom: the CLI produced no output.'
   return (
     'claude started and stayed alive but never reported SessionStart, so the run has no ' +
     'turn-completion signal. This is NOT necessarily a registration problem -- if `conclave ' +
@@ -1175,6 +1195,14 @@ export class ClaudePtyHookAdapter implements AgentSession {
     // Readiness is not the same as being able to type; wait for both.
     await this.#pty.waitForOutput(() => this.#pty.isInteractive, 30_000)
     await this.#pty.waitQuiet(700, 20_000)
+    // Boot concludes only on a live child (#508). `#ready` is a latch over the child's HISTORY --
+    // a hook that arrived -- and the loop's `alive` guard above only decides whether to keep
+    // WAITING; once `#ready` latches nothing looks at the child again, and both waits since
+    // return on a dead pty with their answers discarded. One property read after every wait: a
+    // healthy boot gains no wait and no poll. Throwing routes this through `start`'s
+    // `#abandonFailedBoot`, so the receiver, run directory and child are not leaked (#303).
+    // The interactive-marker result stays non-fatal on purpose: this is about liveness only.
+    if (!this.#pty.alive) throw new Error(this.#whyNotReady())
   }
 
   /**
@@ -1220,6 +1248,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
       cwd: this.#opts.cwd,
       alive: this.#pty?.alive === true,
       trust: this.#folderTrust,
+      exit: this.#pty?.exitInfo,
+      ready: this.#ready,
     })
   }
 
