@@ -39,6 +39,13 @@ test('#271 the message carries what the terminal showed, because that is the evi
   assert.doesNotMatch(m, /"\s*"/, 'blank lines are dropped rather than quoted as evidence')
 })
 
+test('#505 a line that began with a cursor move is quoted without the space the escape left', () => {
+  // `plainScreen` replaces each escape with a space, so `\u001b[2GSign in` renders as " Sign in".
+  // That blank is the renderer's, not the screen's, and quoting it is the same noise as the escape.
+  const m = bootFailureMessage({ screen: 'one\n\u001b[2GSign in\n', cwd: '/w', alive: true })
+  assert.match(m, /Its terminal last showed: "one" \/ "Sign in"\./)
+})
+
 test('#271 a seat that showed nothing at all says so, rather than quoting emptiness', () => {
   const m = bootFailureMessage({ screen: '   \n\n  ', cwd: '/w', alive: true })
   assert.match(m, /showed nothing at all, which is itself the symptom/)

@@ -39,7 +39,7 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
-import { PtyProcess } from '../process/pty.ts'
+import { plainScreen, PtyProcess } from '../process/pty.ts'
 import { InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import { PINNED_HOOKS_VAR } from '../hooks/client.ts'
@@ -560,20 +560,6 @@ const SUBMIT_LANDED_MS = 6_000
 const SUBMIT_REPAIR_MS = 6_000
 
 /**
- * A pty buffer with escape sequences removed and whitespace collapsed.
- *
- * Shared, because there were two copies and they had already drifted: one wrote the OSC
- * alternative as an EMPTY character class followed by a literal bracket, which matches
- * nothing, so terminal-title writes survived into text that was then pattern-matched. A
- * title containing "trust this folder" would have been read as the folder-trust dialog.
- */
-function plainScreen(raw: string): string {
-  return raw
-    .replace(/\u001b\[[0-9;?]*[a-zA-Z]|\u001b[()][A-Z0-9]|\u001b[\]][^\u0007]*\u0007/g, ' ')
-    .replace(/[^\S\n]+/g, ' ')
-}
-
-/**
  * The folder-trust dialog, in the two phrasings Claude Code has used for it.
  *
  * Matched against a screen that has been through `plainScreen`: the raw buffer carries
@@ -898,7 +884,9 @@ export function bootFailureMessage(state: {
   // showing exactly that string.
   const tail = plainScreen(state.screen)
     .split('\n')
-    .map((l) => l.trimEnd())
+    // Both ends: `plainScreen` turns each escape into a space, so a line that began with a
+    // cursor move was quoted with a synthetic leading blank (#505).
+    .map((l) => l.trim())
     .filter((l) => l.length > 0)
     .slice(-3)
   const showed =

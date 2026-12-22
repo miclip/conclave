@@ -244,7 +244,7 @@ const CASES = [
     agent: 'codex',
     start: () =>
       CodexPtyHookAdapter.start({ cwd: DIR, role: 'implementer', command: COMMAND, readyTimeoutMs: READY_MS }),
-    expectedFailure: /did not negotiate an interactive terminal/,
+    expectedFailure: /codex started and stayed alive but never negotiated an interactive terminal\. Its terminal showed nothing at all/,
   },
 ] as const
 
@@ -347,7 +347,7 @@ for (const [agent, start] of [
       )
       assert.ok(failure instanceof Error, `${agent} start() resolved; the stand-in was never meant to become ready`)
       assert.doesNotMatch(failure.message, /receiver stop failed/, "the cleanup's error must not replace the boot's")
-      assert.match(failure.message, agent === 'claude' ? /never reported SessionStart/ : /did not negotiate an interactive terminal/)
+      assert.match(failure.message, agent === 'claude' ? /never reported SessionStart/ : /codex started and stayed alive but never negotiated an interactive terminal\. Its terminal showed nothing at all/)
       assert.equal(stopped, 1, 'the receiver WAS stopped: swallowing the error is not skipping the work')
 
       const { pid, url } = readReport(report, failure)
