@@ -20,12 +20,12 @@ import { suiteTempDir } from '../testkit/tempDir.ts'
 /**
  * A composer that honours BRACKETED PASTE, for pasting into a stand-in that advertises it.
  *
- * Every one of these fakes writes `ESC[?2004h`, which is the marker `PtyProcess` reads as "a
- * real interactive raw-mode UI" -- and, since #174, the marker `InputQueue.submit()` gates its
- * paste framing on. A stand-in that advertises the capability has to implement it, or it is
- * not standing in for anything: text between `ESC[200~` and `ESC[201~` is inserted into the
- * composer LITERALLY, newlines inside it are characters rather than Enter, and the Enter that
- * arrives after the paste is the one submission.
+ * Every one of these fakes writes `ESC[?2004h` (unless told to hold it back, #511), which is
+ * the marker `PtyProcess` reads as "a real interactive raw-mode UI" -- and, since #174, the
+ * marker `InputQueue.submit()` gates its paste framing on. A stand-in that advertises the
+ * capability has to implement it, or it is not standing in for anything: text between
+ * `ESC[200~` and `ESC[201~` is inserted into the composer LITERALLY, newlines inside it are
+ * characters rather than Enter, and the Enter that arrives after the paste is the one submission.
  *
  * Typed text keeps the old behaviour, because that is also still real: without the framing a
  * newline IS Enter, which is the defect #174 is about.
@@ -177,7 +177,18 @@ function post(event, extra) {
 
 // Bracketed paste: what PtyProcess reads as "a real interactive raw-mode UI", and what
 // InputQueue.submit() frames its payloads with. COMPOSER_JS implements the other half.
-process.stdout.write('\\x1b[?2004h')
+//
+// ORCH_FAKE_LATE_MARKER: a child that reports SessionStart but has NOT negotiated an interactive
+// terminal (#511). Set to "never", it writes no marker at all and stays alive. Set to a number of
+// milliseconds, it writes the marker that long after starting, so a test can put the negotiation
+// after boot's deadline and ask whether the seat recovers. Any other value is treated as "never"
+// rather than guessed at.
+const lateMarker = process.env.ORCH_FAKE_LATE_MARKER
+if (lateMarker === undefined || lateMarker === '') {
+  process.stdout.write('\\x1b[?2004h')
+} else if (Number(lateMarker) > 0) {
+  setTimeout(function () { process.stdout.write('\\x1b[?2004h') }, Number(lateMarker))
+}
 ${COMPOSER_JS}
 let turns = 0
 // ORCH_FAKE_DEFER_SLASH: a slash command's prompt hook that lands LATE -- after the next real

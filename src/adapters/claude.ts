@@ -436,6 +436,51 @@ const SEND_NOT_ACCEPTED =
   "the text was typed but never became a prompt: it is absent from the child's transcript after a bare Enter and a full re-type, each checked against that transcript, so this is swallowed input rather than a hook failure. Nothing is wrong with the hooks -- `conclave config check` and `--settle` will not help. The turn was not started, so no work was lost."
 
 /**
+ * The most boot waits for an interactive terminal once SessionStart has arrived (#511). A
+ * ceiling under the overall `readyTimeoutMs` deadline, never added to it; see `#boot`.
+ */
+const INTERACTIVE_WAIT_CAP_MS = 30_000
+
+/**
+ * How long boot's interactive-terminal wait is given (#511): what is left before `deadline`, at
+ * most `INTERACTIVE_WAIT_CAP_MS`, and never negative. Pure so the cap is pinned by a unit test
+ * rather than by a boot that sits out 30s. The reasoning for the cap is in `#boot`.
+ */
+export function interactiveWaitBudget(deadline: number, now: number): number {
+  return Math.min(INTERACTIVE_WAIT_CAP_MS, Math.max(0, deadline - now))
+}
+
+/** `1500` -> `1.5s`, `30000` -> `30s`, `250` -> `250ms`. */
+function waitPhrase(ms: number): string {
+  if (ms < 1_000) return `${ms}ms`
+  return `${Number((ms / 1_000).toFixed(1))}s`
+}
+
+/**
+ * A live child that reported SessionStart but had not negotiated an interactive terminal when
+ * boot stopped waiting for one (#511). Used twice: as the startup notice, and as the reason on a
+ * refusal while that is still true. Says the seat may recover, because a late negotiation does
+ * make it usable.
+ *
+ * `waitedMs` is the budget the wait was GIVEN, not a measured elapsed time. `--ready-timeout` is
+ * named as a remedy only when it was what cut the wait short: when the wait had its full
+ * `INTERACTIVE_WAIT_CAP_MS`, raising the flag changes nothing and the advice would be false.
+ */
+export function notNegotiatedAtBootMessage(waitedMs: number): string {
+  const capped = waitedMs >= INTERACTIVE_WAIT_CAP_MS
+  const waited = capped
+    ? `boot waited ${waitPhrase(waitedMs)} for claude to negotiate an interactive terminal and it had not`
+    : `boot waited ${waitPhrase(waitedMs)} -- what remained of --ready-timeout -- for claude to negotiate an interactive terminal and it had not`
+  const remedy = capped
+    ? `${waitPhrase(INTERACTIVE_WAIT_CAP_MS)} is the most boot waits for an interactive terminal, and raising --ready-timeout will not extend it: run \`claude\` by hand in the seat's directory to see what it is showing.`
+    : "If this persists, raise --ready-timeout, or run `claude` by hand in the seat's directory to see what it is showing."
+  return (
+    `${waited}, so the seat cannot be typed into yet. SessionStart arrived and the child is still ` +
+    `running; if it negotiates later the seat becomes usable without a restart. ${remedy}`
+  )
+}
+
+/**
  * A second `send()` while the first has not yet become a turn.
  *
  * `#pendingPrompt` is ONE slot and the second send overwrote it, so the first caller's promise
@@ -963,6 +1008,13 @@ export class ClaudePtyHookAdapter implements AgentSession {
   #folderTrust: FolderTrustAcceptance | undefined
   #notices: string[] = []
   /**
+   * What boot's interactive-terminal wait found and how long it was given (#511). `undefined`
+   * until boot reaches that wait. Kept only to word the notice and the refusal: `acceptsInput`
+   * still reads the live pty, so a child that negotiates after boot returned becomes usable on
+   * its own.
+   */
+  #interactiveAtBoot: { negotiated: boolean; waitedMs: number } | undefined
+  /**
    * The per-session scratch directory, kept so it can be given back (#203).
    *
    * Was `#settingsDir`, written and never read -- one of the dead fields #212 counted. It is the
@@ -1088,6 +1140,24 @@ export class ClaudePtyHookAdapter implements AgentSession {
   }
 
   async #boot(): Promise<void> {
+    // ONE READINESS BUDGET (#511). `readyTimeoutMs` is a single deadline shared by the two
+    // readiness waits -- SessionStart, then the interactive terminal beneath it -- so they cannot
+    // spend the configured budget independently. It does not bound all of `#boot`: the
+    // `waitQuiet` settle after them has its own allowance. Rejected: giving each readiness wait its
+    // own full `readyTimeoutMs`, which lets a failing boot spend twice the configured timeout on
+    // them.
+    //
+    // The interactive wait is ALSO capped, at `INTERACTIVE_WAIT_CAP_MS`, so it gets
+    // min(30s, what is left). The flag can make a failing boot shorter but cannot stretch this
+    // phase past the 30s it has always had. Measured by the operator on 2026-12-22, from spawn
+    // through `PtyProcess` to the first decisive marker: claude 2.1.355 took 103-117ms (median
+    // 108ms, advertising bracketedPaste and focusEvents -- either one satisfies `isInteractive`),
+    // codex-cli 0.153.4 took 33-59ms. Those numbers belong to those versions. The conditions that
+    // actually exhaust this wait -- onboarding, an unanswered dialog, a crash -- never negotiate,
+    // so letting the default 60s budget stretch the phase would mostly delay the diagnosis. 30s
+    // is kept on purpose, as margin for a cold CI runner on a fresh install (#271 came from one),
+    // and not because a healthy seat comes anywhere near it.
+    const deadline = Date.now() + (this.#opts.readyTimeoutMs ?? 60_000)
     const runDir = mkdtempSync(join(tmpdir(), 'orch-claude-'))
     this.#runDir = runDir
 
@@ -1183,7 +1253,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
     this.#input = new InputQueue(this.#pty)
     this.#pty.on('exit', (info) => void this.#onExit(info.reason))
 
-    const deadline = Date.now() + (this.#opts.readyTimeoutMs ?? 60_000)
     while (!this.#ready && Date.now() < deadline && this.#pty.alive) {
       // Inside the readiness wait rather than before it: the dialog is drawn by the very
       // process we are waiting on, and until it is answered no hook fires, so waiting and
@@ -1192,8 +1261,14 @@ export class ClaudePtyHookAdapter implements AgentSession {
       await new Promise((r) => setTimeout(r, 100))
     }
     if (!this.#ready) throw new Error(this.#whyNotReady())
-    // Readiness is not the same as being able to type; wait for both.
-    await this.#pty.waitForOutput(() => this.#pty.isInteractive, 30_000)
+    // Readiness is not the same as being able to type; wait for both, within the budget above.
+    // Non-fatal on purpose (#511): a child that negotiates AFTER boot returned is usable --
+    // measured, a marker at +35s made the seat accept a send -- because `acceptsInput` reads the
+    // live pty rather than this answer. So the answer is kept to explain the refusal, and the
+    // operator is told now rather than at the first turn, where it reads as the wrong problem.
+    const waitedMs = interactiveWaitBudget(deadline, Date.now())
+    const negotiated = await this.#pty.waitForOutput(() => this.#pty.isInteractive, waitedMs)
+    this.#interactiveAtBoot = { negotiated, waitedMs }
     await this.#pty.waitQuiet(700, 20_000)
     // Boot concludes only on a live child (#508). `#ready` is a latch over the child's HISTORY --
     // a hook that arrived -- and the loop's `alive` guard above only decides whether to keep
@@ -1203,6 +1278,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
     // `#abandonFailedBoot`, so the receiver, run directory and child are not leaked (#303).
     // The interactive-marker result stays non-fatal on purpose: this is about liveness only.
     if (!this.#pty.alive) throw new Error(this.#whyNotReady())
+    if (!negotiated) this.#notices.push(notNegotiatedAtBootMessage(waitedMs))
   }
 
   /**
@@ -1239,6 +1315,19 @@ export class ClaudePtyHookAdapter implements AgentSession {
   /** See `#answerFolderTrust`: what happened at boot that the operator must be told about. */
   get startupNotices(): readonly string[] {
     return this.#notices
+  }
+
+  /**
+   * The refusal for a running session whose `acceptsInput` is false (#511). When the cause is the
+   * one boot already recorded -- a live child that never negotiated an interactive terminal by
+   * the deadline -- it says so; any other cause keeps the ordinary refusal.
+   */
+  #notAcceptingInput(): Error {
+    const atBoot = this.#interactiveAtBoot
+    if (atBoot?.negotiated === false && this.#pty?.alive === true && !this.#pty.isInteractive) {
+      return new Error(`session is not accepting input: ${notNegotiatedAtBootMessage(atBoot.waitedMs)}`)
+    }
+    return new Error('session is not accepting input')
   }
 
   /** Why the session never became ready. See `bootFailureMessage`. */
@@ -2297,7 +2386,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
     if (this.#state !== 'running') {
       throw new Error(`session is ${this.#state}; it is not accepting input`)
     }
-    if (!this.acceptsInput) throw new Error('session is not accepting input')
+    if (!this.acceptsInput) throw this.#notAcceptingInput()
     // BEFORE the keystrokes, not after: the hook for this text can land while `submit` is still
     // resolving, and an echo that arrives before it was recorded is the bug itself.
     this.#rawSubmissions.push(text.trim())
@@ -2309,7 +2398,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
     if (this.#state !== 'running') {
       throw new Error(`session is ${this.#state}; it is not accepting work`)
     }
-    if (!this.acceptsInput) throw new Error('session is not accepting input')
+    if (!this.acceptsInput) throw this.#notAcceptingInput()
     this.#refuseOverlappingSend()
     // Held for the turn this send is about to open; see `#pendingBudget`.
     this.#pendingBudget = budget
