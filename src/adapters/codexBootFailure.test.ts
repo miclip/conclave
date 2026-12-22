@@ -72,3 +72,36 @@ test('#505 alive and empty is its own diagnosis', () => {
   assert.match(m, /`codex login status`/)
   assert.doesNotMatch(m, /Its terminal last showed/)
 })
+
+/**
+ * Negotiated, then exited (#508): the child reached readiness and died before `#boot` returned.
+ *
+ * The defect in the prose would be reusing the "before negotiating" sentence, which is false
+ * here -- so that is what the `doesNotMatch` pins.
+ */
+test('#508 a child that negotiated and then exited says so, with its exit code and tail', () => {
+  const m = codexBootFailureMessage({
+    screen: '\u001b[?2004h\u001b[2GError: token expired\n',
+    alive: false,
+    exit: { exitCode: 3, reason: 'spontaneous' },
+    negotiated: true,
+  })
+  assert.match(m, /^codex negotiated an interactive terminal and then exited \(exit code 3\) before boot finished/)
+  assert.doesNotMatch(m, /before negotiating/)
+  assert.match(m, /raising --ready-timeout will not help/)
+  assert.match(m, /`codex doctor`/)
+  assert.match(m, /Its terminal last showed: "Error: token expired"\./)
+})
+
+test('#508 negotiated then signalled: the signal, not the filler exit code', () => {
+  const m = codexBootFailureMessage({
+    screen: '\u001b[?2004h',
+    alive: false,
+    exit: { exitCode: 0, signal: 9, reason: 'spontaneous' },
+    negotiated: true,
+  })
+  assert.match(m, /^codex negotiated an interactive terminal and then exited \(killed by signal 9\)/)
+  assert.doesNotMatch(m, /exit code/)
+  assert.doesNotMatch(m, /before negotiating/)
+  assert.match(m, /Its terminal showed no text before it exited\.$/, 'an escape-only buffer is not text')
+})

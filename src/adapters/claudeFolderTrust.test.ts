@@ -260,7 +260,7 @@ test('the pre-existing diagnostics survive, including the unanswered-dialog one'
   assert.match(unknown, /run `claude` in that directory once and accept/, 'the remedy still stands')
 
   const dead = bootFailureMessage({ screen: COMPOSER, cwd: '/Users/x/repo', alive: false })
-  assert.match(dead, /exited before reporting SessionStart/)
+  assert.match(dead, /exited \(exit status not recorded\) before reporting SessionStart/)
   assert.match(dead, /conclave config check/)
 
   const slow = bootFailureMessage({ screen: COMPOSER, cwd: '/Users/x/repo', alive: true })

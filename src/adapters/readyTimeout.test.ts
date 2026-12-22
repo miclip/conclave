@@ -55,7 +55,7 @@ test('#271 a dead seat keeps its own diagnosis', () => {
   // The alive/dead split predates this and is the more informative distinction; widening the
   // new message over it would have lost that.
   const m = bootFailureMessage({ screen: 'anything', cwd: '/w', alive: false })
-  assert.match(m, /exited before reporting SessionStart/)
+  assert.match(m, /exited \(exit status not recorded\) before reporting SessionStart/)
 })
 
 test('#271 --ready-timeout is a declared flag on both front-ends, not just documented', () => {

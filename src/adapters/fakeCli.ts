@@ -102,7 +102,9 @@ function onComposerSubmit(handler) {
 
 /**
  * Stands in for `claude` / `codex` on PATH. Extensionless and shebanged, so Node runs it
- * as CJS -- it therefore uses no import or require at all.
+ * as CJS -- `require` works in it and `import` does not, which is why the few things it needs
+ * from the standard library are required rather than imported. The header used to claim it used
+ * neither, which had been false since it first read a file.
  *
  * ORCH_FAKE_STOP_MS makes it well-behaved instead: it sends Stop after that delay. That
  * is the control case, and it is what stops "always report timed_out" from passing.
@@ -376,7 +378,27 @@ if (process.env.ORCH_FAKE_ESC_TURN) {
   })
 }
 
-post('SessionStart', { transcript_path: process.env.ORCH_FAKE_TRANSCRIPT })
+// ORCH_FAKE_REPORT: where the child is, for a test that must ask after a failed boot whether the
+// child and the receiver are gone (#303) -- neither is reachable through an adapter whose start()
+// rejected. Published by write-then-rename, so the report is either absent or whole.
+if (process.env.ORCH_FAKE_REPORT) {
+  const fs = require('node:fs')
+  const tmp = process.env.ORCH_FAKE_REPORT + '.tmp-' + process.pid
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, url: url }))
+  fs.renameSync(tmp, process.env.ORCH_FAKE_REPORT)
+}
+
+// ORCH_FAKE_DIE_AFTER_READY=<code>: a child that becomes ready by every latch either adapter has
+// -- the marker above, a SessionStart that ARRIVED -- and then exits with that code (#508), after
+// printing ORCH_FAKE_DIE_SAYING if set. A CLI that starts, registers, and then dies on an expired
+// credential. The exit waits for the hook to land and then briefly, so the line reaches the pty
+// before the hangup does: what is under test is the diagnosis, not node-pty's ordering.
+post('SessionStart', { transcript_path: process.env.ORCH_FAKE_TRANSCRIPT }).then(function () {
+  const code = process.env.ORCH_FAKE_DIE_AFTER_READY
+  if (code === undefined || code === '') return
+  if (process.env.ORCH_FAKE_DIE_SAYING) process.stdout.write(process.env.ORCH_FAKE_DIE_SAYING + '\\r\\n')
+  setTimeout(function () { process.exit(Number(code)) }, 200)
+})
 setInterval(function () {}, 1 << 30)
 `
 
