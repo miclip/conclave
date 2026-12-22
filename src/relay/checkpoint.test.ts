@@ -862,3 +862,18 @@ test('a second run does not inherit the first run\'s checkpoint history', async 
   assert.deepEqual(doc().checkpointHistory ?? [], [])
   await second.abort()
 })
+
+// #502. The relay test above (`a second run does not inherit a checkpoint an abort left armed`)
+// reads `relay.checkpoint`, which was always right; the DOCUMENT is what kept the old value,
+// because the recorder merges and an omitted key keeps whatever it held before.
+test('a second run with no checkpoint leaves the document\'s checkpoint key absent', async (t) => {
+  const { relay, doc } = await recorded(t, ['Do a thing.', 'DONE'], ['ack', 'Did it.'])
+  const first = relay.start('Build the parser.', { checkpoint: 'A' })
+  await first.abort()
+  assert.equal(doc().checkpoint?.milestone, 'A', 'the first run\'s checkpoint was recorded')
+
+  const second = relay.start('Now the tests.')
+  assert.equal(relay.checkpoint, undefined, 'the relay holds none')
+  assert.ok(!('checkpoint' in doc()), `the document must hold none either: ${JSON.stringify(doc().checkpoint)}`)
+  await second.abort()
+})

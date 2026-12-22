@@ -253,7 +253,7 @@ export const CITED: Record<string, string> = {
   'src/adapters/claude.ts:2325': "#state: SessionState = 'running'",
   'src/adapters/codex.ts:1403': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:79': 'compactionGeneration: CompactionGeneration',
-  'src/workspace/sessionRecord.ts:1843': 'snap.turns.map(',
+  'src/workspace/sessionRecord.ts:1847': 'snap.turns.map(',
   // Re-pinned on #300's spelling: the read moved from the LAST turn to the exchange's OWN
   // turn (`turnOf`), and still consumes only `snap.turns`, which is what NOTES cites it for.
   'src/relay/relay.ts:4781':

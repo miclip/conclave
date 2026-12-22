@@ -1731,13 +1731,17 @@ export function recordSession(
    * accepts -- so a block captured once would report `armed` for the whole life of a run whose
    * checkpoint had already been answered, which is the same staleness #75 fixed for rotations.
    *
-   * `undefined` when the relay does not answer OR when no checkpoint was armed, spread away
-   * rather than written as a record claiming nothing: absence is what a machine reader asks
-   * about, and every default run has to keep producing the document it produced before.
+   * No checkpoint is an explicit `undefined`, not a missing key, for the reason
+   * `checkpointHistory` gives below: `recorder.update` MERGES and a session outlives its runs, so
+   * leaving the key out would keep the previous run's checkpoint in the next run's document
+   * (#502) -- an armed one there tells a reader that run is holding DONE back for a milestone it
+   * does not have. `undefined` clears it and is not serialised, so absence is still what a
+   * machine reader sees and a default run's document is the one it always was. A relay without
+   * the property reads as `undefined` the same way, and so writes nothing either.
    */
-  const checkpoint = (): { checkpoint: ArmedCheckpoint } | Record<string, never> => {
+  const checkpoint = (): { checkpoint?: ArmedCheckpoint | undefined } => {
     const c = relay.checkpoint
-    return c === undefined ? {} : { checkpoint: { ...c } }
+    return { checkpoint: c === undefined ? undefined : { ...c } }
   }
 
   /**
