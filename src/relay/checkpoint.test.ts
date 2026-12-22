@@ -249,9 +249,13 @@ test('an empty milestone is refused at both arming sites rather than stored', as
   // The detail is the whole of what the advisor is briefed to watch for and what the pause is
   // raised carrying. An empty one would stop the run at a milestone nobody could state -- and it
   // would do so having briefed the advisor with a blank line.
-  assert.throws(() => relay.start('Build it.', { checkpoint: '   ' }), /needs a milestone stated/)
+  //
+  // Each site is asserted on its own: the refusal names what is missing AND shows what a milestone
+  // looks like, and a site that kept a private copy of the wording would drop the example silently.
+  const example = /needs a milestone stated, e\.g\. "the parser lands and its tests pass"/
+  assert.throws(() => relay.start('Build it.', { checkpoint: '   ' }), example)
   const run = relay.start('Build it.')
-  assert.throws(() => run.armCheckpoint(''), /needs a milestone stated/)
+  assert.throws(() => run.armCheckpoint(''), example)
   await run.abort()
 })
 

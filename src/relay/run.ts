@@ -591,6 +591,16 @@ export interface RunHandleOptions {
 }
 
 /**
+ * The refusal for an empty milestone, shared by both arming sites (`RunHandle.armCheckpoint` and
+ * `Relay.start`) so the two cannot drift. The example is there because an operator refused
+ * without one is told what is missing but not what a milestone looks like.
+ */
+export const EMPTY_CHECKPOINT_REFUSAL =
+  `a checkpoint needs a milestone stated, e.g. "the parser lands and its tests pass". It is what ` +
+  `the advisor is told to watch for and what the pause is raised carrying, so an empty one would ` +
+  `stop the run at a milestone nobody could name.`
+
+/**
  * The `RunHandle.hold` reason a pause holds the run under. Exported so a test can name it
  * beside the relay's `permission:<seat>` holds; nothing outside this file opens one.
  */
@@ -983,11 +993,7 @@ export class RunHandle {
     }
     const stated = milestone.trim()
     if (!stated) {
-      throw new Error(
-        `a checkpoint needs a milestone stated. It is what the advisor is told to watch for and ` +
-          `what the pause is raised carrying, so an empty one would stop the run at a milestone ` +
-          `nobody could name.`,
-      )
+      throw new Error(EMPTY_CHECKPOINT_REFUSAL)
     }
     return this.#control.armCheckpoint(stated)
   }

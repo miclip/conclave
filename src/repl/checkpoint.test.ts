@@ -405,6 +405,8 @@ test('/checkpoint with no milestone is refused, and nothing is armed', async (t)
   input.write('/checkpoint    \n')
   // The handle's wording: the console has no check of its own to answer first (#470).
   await untilText('the refusal', out.text, /a checkpoint needs a milestone stated/)
+  // And it shows what one looks like, so the operator refused can type one rather than guess.
+  assert.match(out.text(), /e\.g\. "the parser lands and its tests pass"/)
   const code = await afterRun
   assert.equal(code, 0)
   assert.ok(!('checkpoint' in status(dir)), 'a refused /checkpoint arms nothing')
