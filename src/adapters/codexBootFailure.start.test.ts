@@ -50,7 +50,7 @@ const DIAGNOSE =
   '`codex login status` to check its credentials.'
 const SLOW = 'Raise the window with --ready-timeout SECONDS if the seat is merely slow.'
 
-test('#505 start(): a child that prints a credential error and exits 1 is reported dead, with its status and tail', { timeout: 30_000 }, async () => {
+test('#505 start(): a child that prints a credential error and exits 1 is reported dead, with its code and tail', { timeout: 30_000 }, async () => {
   const command = standIn(
     'exits-1',
     `process.stdout.write('\\u001b[31mError: not logged in.\\u001b[0m Run codex login.\\r\\n')
@@ -59,9 +59,27 @@ setTimeout(() => process.exit(1), 300)`,
   const m = await bootFailure(command)
   assert.equal(
     m,
-    'codex exited (exit code 1, no signal) before negotiating an interactive terminal, so the seat never ' +
+    'codex exited (exit code 1) before negotiating an interactive terminal, so the seat never ' +
       'became ready. This is a launch failure, not a slow seat: raising --ready-timeout will not help. ' +
       `${DIAGNOSE} Its terminal last showed: "Error: not logged in. Run codex login.".`,
+  )
+})
+
+test('#505 start(): a child killed by a signal is reported by the signal, not by an exit code of 0', { timeout: 30_000 }, async () => {
+  // The reachability proof for the signal branch, and the reason it does not print a code.
+  // node-pty reports a signalled child as `{ exitCode: 0, signal: N }` -- the 0 is filler, and a
+  // unit case pairing a NONZERO code with a signal pins a state no child can be in.
+  const command = standIn(
+    'self-sigterm',
+    `process.stdout.write('starting up\\r\\n')
+setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300)`,
+  )
+  const m = await bootFailure(command)
+  assert.equal(
+    m,
+    'codex exited (killed by signal 15) before negotiating an interactive terminal, so the seat never ' +
+      'became ready. This is a launch failure, not a slow seat: raising --ready-timeout will not help. ' +
+      `${DIAGNOSE} Its terminal last showed: "starting up".`,
   )
 })
 

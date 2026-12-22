@@ -9,13 +9,13 @@ import test from 'node:test'
 
 import { codexBootFailureMessage } from './codex.ts'
 
-test('#505 a child that exited is reported as exited, with its exit code and signal', () => {
+test('#505 a child that exited is reported as exited, with its exit code', () => {
   const m = codexBootFailureMessage({
     screen: '\u001b[31mError: unknown flag --nope\u001b[0m\n',
     alive: false,
-    exit: { exitCode: 2, signal: 15, reason: 'spontaneous' },
+    exit: { exitCode: 2, reason: 'spontaneous' },
   })
-  assert.match(m, /^codex exited \(exit code 2, signal 15\) before negotiating an interactive terminal/)
+  assert.match(m, /^codex exited \(exit code 2\) before negotiating an interactive terminal/)
   assert.match(m, /raising --ready-timeout will not help/, 'a dead seat is not a slow one')
   assert.match(m, /`codex doctor`/)
   assert.match(m, /`codex login status`/)
@@ -24,11 +24,27 @@ test('#505 a child that exited is reported as exited, with its exit code and sig
   assert.doesNotMatch(m, /stayed alive/)
 })
 
-test('#505 an exit with no signal says so, and a silent death says it printed nothing', () => {
+test('#505 a silent death says it printed nothing', () => {
   const m = codexBootFailureMessage({ screen: '', alive: false, exit: { exitCode: 127, reason: 'spontaneous' } })
-  assert.match(m, /exit code 127, no signal/)
+  assert.match(m, /exit code 127/)
   assert.match(m, /It printed nothing before exiting\./)
   assert.doesNotMatch(m, /Its terminal last showed/)
+})
+
+/**
+ * A signal and an exit code are not both facts, and the input that pairs them cannot occur.
+ *
+ * This case asserted `{ exitCode: 2, signal: 15 }` and got `exit code 2, signal 15`. No child
+ * reaches that state: one terminated by a signal has no exit status, and node-pty reports
+ * `exitCode: 0` for it -- `codexBootFailure.start.test.ts` drives a real one and gets
+ * `{ exitCode: 0, signal: 15 }`. So the old expectation was a shape the system never produces,
+ * and the message it pinned put "exit code 0" in front of an operator for whom 0 means success
+ * everywhere else.
+ */
+test('#505 a child killed by a signal is reported by the signal, without the exit code that is not a fact', () => {
+  const m = codexBootFailureMessage({ screen: '', alive: false, exit: { exitCode: 0, signal: 15, reason: 'spontaneous' } })
+  assert.match(m, /^codex exited \(killed by signal 15\) before negotiating an interactive terminal/)
+  assert.doesNotMatch(m, /exit code/, 'the 0 beside a signal is node-pty filler, not a status')
 })
 
 test('#505 a dead child with no recorded exit says that rather than inventing one', () => {

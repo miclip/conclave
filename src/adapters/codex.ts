@@ -412,9 +412,16 @@ export function codexBootFailureMessage(state: {
     'Run `codex doctor` to check the installation, config, auth and runtime, and ' +
     '`codex login status` to check its credentials.'
   if (!state.alive) {
-    const status = state.exit
-      ? `exit code ${state.exit.exitCode}, ${state.exit.signal ? `signal ${state.exit.signal}` : 'no signal'}`
-      : 'exit status not recorded'
+    // A signal and an exit code are not both facts. A child terminated by a signal has no exit
+    // status at all, and node-pty reports `exitCode: 0` for one -- measured: a stand-in that
+    // SIGTERMs itself arrives here as `{ exitCode: 0, signal: 15 }`. Printing "exit code 0" beside
+    // it invites exactly the misreading this message exists to prevent, since 0 is success
+    // everywhere else an operator looks. So the signal wins and the filler is not shown.
+    const status = !state.exit
+      ? 'exit status not recorded'
+      : state.exit.signal
+        ? `killed by signal ${state.exit.signal}`
+        : `exit code ${state.exit.exitCode}`
     return (
       `codex exited (${status}) before negotiating an interactive terminal, so the seat never ` +
       `became ready. This is a launch failure, not a slow seat: raising --ready-timeout will not help. ` +
