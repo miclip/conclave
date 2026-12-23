@@ -21,6 +21,7 @@ import type { AgentSession } from '../contract/session.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 import type { RelayEvent } from './observe.ts'
 import { Relay, type RelayOptions } from './relay.ts'
 import { RunHandle, type RunControl } from './run.ts'
@@ -297,6 +298,45 @@ test('aborting from a pause ends the run and does not take another turn', async 
   assert.equal(outcome.detail, 'operator ended the task')
   assert.equal(run.state, 'ended')
   assert.equal(impl.received.length, sentBefore, 'no further work was requested')
+})
+
+test('a constraint after abort() is refused while the run drains, and nothing is queued or recorded (#498)', async (t) => {
+  // The window is between `abort()` and the end: the run still reads `running` while a turn in
+  // flight drains, and a constraint accepted there was promised to a next exchange that the
+  // implementers never get. `holdTurn` keeps that window open exactly until the release.
+  const dir = repo(t)
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it.', 'NONE'])
+  impl.holdTurn = 1
+  const relay = await relayOf(dir, new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE', 'DONE']), [impl])
+  t.after(() => {
+    if (impl.holding) impl.releaseTurn()
+    return relay.stop()
+  })
+
+  const run = relay.start('Keep the work moving.')
+  await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be inside its first work turn' })
+  const ending = run.abort('operator ended the task')
+  assert.equal(run.state, 'running', 'the run must still be draining, or this is the ended-run refusal')
+
+  const said = 'Touch nothing under src/adapters.'
+  for (const audience of ['all', { only: 'implementer' }, { only: 'advisor' }] as const) {
+    assert.throws(
+      () => run.injectConstraint(said, audience),
+      { message: '/abort was accepted and the run is ending, so nothing was queued' },
+      JSON.stringify(audience),
+    )
+  }
+  assert.deepEqual(relay.pending(), [], 'a refused constraint must not be queued for anyone')
+  assert.deepEqual(
+    relay.log.filter((m) => m.text.includes(said)),
+    [],
+    'nor recorded as something the human said',
+  )
+
+  impl.releaseTurn()
+  assert.equal((await ending).reason, 'stopped')
+  assert.deepEqual(relay.pending(), [])
+  assert.ok(!impl.received.some((m) => m.includes(said)), 'and the implementer is never sent it')
 })
 
 test('an advisor escalation is a pause, and continuing asks it again rather than replaying it', async (t) => {
