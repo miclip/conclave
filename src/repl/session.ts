@@ -1928,7 +1928,13 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // Before the delivery and before the resume, because the EOF race reads it and this
     // function does not return until after that race can have been decided. See `answeredPause`.
     answeredPause = true
-    inject(text, 'all')
+    // Refused means not answered: no delivery, no resume, and the EOF race must not read it
+    // as a pause answer. Not normally reachable after `/abort`, which releases the pause before
+    // it returns its promise, so the run is no longer `paused` by the time a line arrives (#498).
+    if (!inject(text, 'all')) {
+      answeredPause = false
+      return
+    }
     write(dim('  delivered, and resuming — the run was paused'))
     await resumeRun()
   }
@@ -2110,10 +2116,29 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    */
   const injectedHere = new Set<string>()
 
-  function inject(text: string, audience: Parameters<NonNullable<typeof run>['injectConstraint']>[1]) {
-    if (!run) return
+  /**
+   * Queue a constraint on the run, or say why it was refused. TRUE only when it was queued.
+   *
+   * Every caller writes its acknowledgement, or resumes, only on TRUE: a refused message that
+   * is still answered `queued for … at the next exchange` is the false promise #498 was. The
+   * refusal is the handle's own wording, so the console has no check of its own to disagree
+   * with it (as for `/checkpoint`, #470).
+   *
+   * `injectedHere` is filled BEFORE the call because `onLog` fires from inside it; a refused
+   * call records nothing, so its entry is taken back out rather than left to suppress a later
+   * message with the same text.
+   */
+  function inject(text: string, audience: Parameters<NonNullable<typeof run>['injectConstraint']>[1]): boolean {
+    if (!run) return false
     injectedHere.add(text)
-    return run.injectConstraint(text, audience)
+    try {
+      run.injectConstraint(text, audience)
+      return true
+    } catch (err) {
+      injectedHere.delete(text)
+      write(dim(`  ${(err as Error).message}`))
+      return false
+    }
   }
 
   // This is a render callback that WRITES: a message leaving every queue is how the console
@@ -2814,7 +2839,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2867`, `src/repl/session.ts:2902`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2892`, `src/repl/session.ts:2927`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -2955,8 +2980,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
         begin(rest)
         return
       }
-      inject(rest, 'all')
-      queued('everyone')
+      if (inject(rest, 'all')) queued('everyone')
       return
     }
 
@@ -2986,7 +3010,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // and the things you want between runs are exactly the ones that are not a new goal:
       // start the server so I can try it, explain what you changed, tidy that up.
       if (!run) return void askDirectly(who, rest)
-      inject(rest, { only: who })
+      if (!inject(rest, { only: who })) return
       // Nothing written about the exclusion. The pinned row says `→ implementer` while the
       // message waits and the speaker block says it again when it lands, so a line stating
       // who did NOT get it is a third telling of the same fact — and the one that reads
@@ -3012,8 +3036,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // Through `answerPause`, which `/continue <message>` also calls: same delivery, same
     // order, same resume, whichever spelling the operator reached for.
     if (run.state === 'paused') return void (await answerPause(message))
-    inject(message, 'all')
-    queued('everyone')
+    if (inject(message, 'all')) queued('everyone')
   }
 
   try {

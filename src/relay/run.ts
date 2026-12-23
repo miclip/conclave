@@ -1003,9 +1003,16 @@ export class RunHandle {
    *
    * Usable while paused *and* while running, because the case that motivated the whole
    * intervention-gap discussion is a human reacting to something mid-session.
+   *
+   * Throws on an ended run and on one `abort()` has already asked to stop. A run being aborted
+   * still reads `running` while its turns drain, and a constraint queued then is promised to a
+   * next exchange the implementers never get; the advisor's one more exchange, carrying the held
+   * seat's report, is not acted on either (#498). Refused before anything is recorded, so
+   * nothing is queued and nothing is logged as said.
    */
   injectConstraint(text: string, audience: Audience = 'all'): RelayMessage {
     if (this.#state === 'ended') throw new Error('the run has ended')
+    if (this.#stopRequested) throw new Error('/abort was accepted and the run is ending, so nothing was queued')
     return this.#control.constrain(text, audience)
   }
 

@@ -849,6 +849,33 @@ test('a bare /checkpoint after /abort says the run is ending, not how to arm one
   assert.doesNotMatch(said, /milestone|e\.g\./)
 })
 
+test('a message typed after /abort is refused, not promised at a next exchange that will not come (#498)', async (t) => {
+  // The implementers have no next exchange once an abort is accepted, and the advisor's one more
+  // exchange (the held seat's report) is not acted on. So every addressing form is refused, and
+  // nothing joins the queue: `/queue` prints `relay.pending()` verbatim, so it is the console's
+  // reading of the relay's queue.
+  const { out, input, held } = await pausedWithASeatInFlight(t)
+  const queueBefore = await answerTo('/queue', out, input)
+  await answerTo('/abort', out, input)
+  // `abort()` releases the pause before it returns its promise, so a bare line typed now is NOT
+  // a pause answer: it cannot take `answerPause` and say it is resuming. Pinned, so a change that
+  // left the pause open across the drain shows up here instead of as a second promise.
+  assert.match(await answerTo('/state', out, input), /run: running\n/, 'the pause must be released by /abort')
+  const answers: Record<string, string> = {}
+  for (const line of ['>both keep the public API as it is', 'plain words', '>advisor hello advisor']) {
+    answers[line] = await answerTo(line, out, input)
+  }
+  const queueAfter = await answerTo('/queue', out, input)
+  assert.ok(held.holding, 'the run must still be ending throughout, or this is the ended-run case')
+  const shown = JSON.stringify(answers, null, 2)
+  for (const [line, said] of Object.entries(answers)) {
+    assert.doesNotMatch(said, /queued for|at the next exchange/, `${line} was promised a delivery:\n${shown}`)
+    assert.match(said, /\/abort was accepted and the run is ending, so nothing was queued/, `${line} must be refused:\n${shown}`)
+    assert.doesNotMatch(said, /delivered, and resuming/, `${line} must not be taken as a pause answer:\n${shown}`)
+  }
+  assert.equal(queueAfter, queueBefore, 'nothing typed after /abort may join the queue')
+})
+
 test('/checkpoint at a checkpoint pause says it replaced a signalled one, not an armed one (#470)', async (t) => {
   // No abort: the advisor has reported the first checkpoint and the operator, still looking at
   // that pause, arms the next one. Nothing about it is ending, so the arming is legitimate.
