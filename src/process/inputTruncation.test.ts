@@ -54,7 +54,7 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { suiteTempDir } from '../testkit/tempDir.ts'
@@ -124,6 +124,9 @@ function submit() {
   submits += 1
 }
 function onData(b) {
+  // Every read as it arrived, boundaries kept, so a failure can show WHERE a byte landed and not
+  // only what was submitted (#525). latin1 keeps each byte one char, whatever it is.
+  appendFileSync(outfile + '.reads', JSON.stringify(b.toString('latin1')) + '\\n')
   pending += b.toString('utf8')
   readBytes += b.length
   for (;;) {
@@ -231,6 +234,8 @@ function payload(n: number): string {
 
 interface Child {
   pty: PtyProcess
+  /** The recording's path; the composer also writes `${out}.reads` beside it (#525). */
+  out: string
   read: () => string
 }
 
@@ -259,7 +264,7 @@ async function spawnChild(script: string, opts: ChildOptions = {}): Promise<Chil
   assert.ok(await pty.waitForOutput((s) => s.includes('READY'), 10_000), 'child never announced READY')
   // utf8, not latin1: the payloads here carry an em dash and non-BMP characters, and a
   // decoding difference must not be reported as a lost byte.
-  return { pty, read: () => readFileSync(out, 'utf8') }
+  return { pty, out, read: () => readFileSync(out, 'utf8') }
 }
 
 async function settle(ms: number): Promise<void> {
@@ -394,11 +399,25 @@ async function composerQuiescent(pty: PtyProcess, waitMs = 10_000): Promise<void
 }
 
 /** Every message a composer submitted, in order. */
+/**
+ * The raw reads the composer saw on the last `submitToComposer`, one entry per read, for failure
+ * messages. #525: an extra EMPTY submission ahead of a whole message was seen once on CI and not
+ * reproduced in 110 local runs, and the submissions alone cannot say where the Enter that made it
+ * sat. The reads can.
+ */
+let lastReads: string[] = []
+function readsOf(): string {
+  return JSON.stringify(lastReads)
+}
+
 async function submitToComposer(text: string, opts: ChildOptions = {}): Promise<string[]> {
-  const { pty, read } = await spawnChild(composerPath, opts)
+  const { pty, read, out } = await spawnChild(composerPath, opts)
   try {
     await new InputQueue(pty).submit(text)
     await composerQuiescent(pty)
+    lastReads = existsSync(`${out}.reads`)
+      ? readFileSync(`${out}.reads`, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string)
+      : []
     return read()
       .trim()
       .split('\n')
@@ -1012,7 +1031,11 @@ test('#174 a message with embedded newlines reaches the composer as ONE message'
   // part of this message at all.
   const text = [payload(100), payload(100), payload(100)].join('\n')
   const messages = await submitToComposer(text)
-  assert.equal(messages.length, 1, `arrived as ${messages.length} messages: ${JSON.stringify(messages.map((m) => m.length))}`)
+  assert.equal(
+    messages.length,
+    1,
+    `arrived as ${messages.length} messages: ${JSON.stringify(messages.map((m) => m.length))}; the composer's reads were ${readsOf()}`,
+  )
   assertWholeMessageArrived(text, messages[0]!, 'a 302 B message with embedded newlines')
 })
 
