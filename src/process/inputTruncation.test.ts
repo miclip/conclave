@@ -118,15 +118,19 @@ let pending = ''    // bytes not yet interpreted
 let pasting = false
 let readBytes = 0   // reported, so the harness can watch for input to STOP arriving
 let submits = 0
+const reads = []
 function submit() {
+  writeFileSync(outfile + '.reads', reads.map((r) => JSON.stringify(r)).join('\\n') + '\\n')
   appendFileSync(outfile, JSON.stringify({ text: composer }) + '\\n')
   composer = ''
   submits += 1
 }
 function onData(b) {
   // Every read as it arrived, boundaries kept, so a failure can show WHERE a byte landed and not
-  // only what was submitted (#525). latin1 keeps each byte one char, whatever it is.
-  appendFileSync(outfile + '.reads', JSON.stringify(b.toString('latin1')) + '\\n')
+  // only what was submitted (#525). latin1 keeps each byte one char, whatever it is. Held in
+  // memory and written only at a submit, which already writes: a file write per READ slowed the
+  // child enough to matter to \`composerQuiescent\`'s timing on the slowest CI runner.
+  reads.push(b.toString('latin1'))
   pending += b.toString('utf8')
   readBytes += b.length
   for (;;) {
