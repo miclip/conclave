@@ -1086,6 +1086,114 @@ test('the status document leaves paused once /abort is accepted, not once the ru
   assert.notEqual(status(dir)['state'], 'paused', 'the pause was resolved, so a poller must not be told it is open')
 })
 
+test('/exit at a checkpoint resolves the pause while teardown runs, and the summary prints before the console exits', async (t) => {
+  const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
+  assert.equal(status(dir)['state'], 'paused', 'the document must say paused first, or leaving it proves nothing')
+  // Not `answerTo`: its `/help` barrier is queued behind `/exit`, and what follows is read only
+  // while `/exit` is still waiting on the teardown.
+  input.write('/exit\n')
+  await untilText('/exit to be acknowledged', out.text, /aborting the run and stopping participants/)
+  assert.ok(held.holding, 'teardown must still be waiting, or this says nothing about the ending')
+  await waitFor(() => status(dir)['state'] !== 'paused', { within: 3_000, describe: `the status document to leave paused after /exit (it says ${String(status(dir)['state'])})` })
+  const said = await answerTo('/continue', out, input)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run answer')
+  assert.doesNotMatch(said, /no pause is open \(running\)/, `/continue after /exit said ${JSON.stringify(said)}`)
+  // Named for the action that resolved it: this pause was never answered by `/abort`.
+  assert.match(said, /that pause was already resolved by \/exit, and the run is ending/, `/continue after /exit said ${JSON.stringify(said)}`)
+
+  held.releaseTurn()
+  await running
+  assert.match(out.text(), /run ended: /, 'the closing summary must be printed before the console exits')
+})
+
+test('an interrupt at a checkpoint resolves the pause while teardown runs, and the summary prints before the console exits', async (t) => {
+  // The session's own `onInterrupt`, called directly: `process.emit('SIGINT')` would reach every
+  // other SIGINT listener in the test runner too. It is found as the one listener the fixture
+  // added, so this is the handler the session registered and not a stand-in for it.
+  const before = new Set(process.listeners('SIGINT'))
+  const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
+  const added = process.listeners('SIGINT').filter((l) => !before.has(l))
+  // The session removes it itself when it closes. This is for the run that never gets there: a
+  // failed assertion must not leave a live handler on the runner's process.
+  t.after(() => {
+    for (const l of added) process.off('SIGINT', l)
+  })
+  assert.equal(added.length, 1, 'the session must add exactly one SIGINT listener')
+  assert.equal(status(dir)['state'], 'paused', 'the document must say paused first, or leaving it proves nothing')
+  added[0]!('SIGINT')
+  await untilText('the interrupt to be acknowledged', out.text, /interrupt — aborting the run and stopping participants/)
+  assert.ok(held.holding, 'teardown must still be waiting, or this says nothing about the ending')
+  await waitFor(() => status(dir)['state'] !== 'paused', {
+    within: 3_000,
+    describe: `the status document to leave paused after an interrupt (it says ${String(status(dir)['state'])})`,
+  })
+  const said = await answerTo('/continue', out, input)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run answer')
+  assert.match(said, /that pause was already resolved by an interrupt, and the run is ending/, `/continue after an interrupt said ${JSON.stringify(said)}`)
+
+  held.releaseTurn()
+  await running
+  assert.match(out.text(), /run ended: /, 'the closing summary must be printed before the console exits')
+})
+
+test('a pause raised during an /abort drain and resolved by /exit is named for /exit (#469)', async (t) => {
+  // The one way a second abort action meets a pause: `/abort` lands MID-TURN, so the relay has
+  // not reached its stop boundary and `#end` has not run, and a seat still in its turn comes back
+  // with a halt during the drain. #471's guard is on `#ended`, which is not set yet, so the run
+  // pauses with the abort already accepted. `/exit` at that pause is what resolves it, and a
+  // second seat still in flight keeps the run ending long enough for `/continue` to be asked.
+  // That the run pauses at all after an accepted abort is #523; when it is fixed, this setup is
+  // unreachable, the `else if` in `abortRun` goes with it, and this asserts no pause opens.
+  const dir = repo(t)
+  execFileSync('sh', ['-c', 'printf ".conclave/\\n.claude/\\n.codex/\\n" > .gitignore'], { cwd: dir })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'ignore hooks'], { cwd: dir })
+  const out = collect()
+  const input = new PassThrough()
+  const asking = slow('alpha', 'alpha', ['ack', 'UNANSWERED: which grammar should the parser take?', 'NONE'])
+  const held = slow('beta', 'beta', ['ack', DRAINED_REPORT, 'NONE'])
+  asking.holdTurn = 1
+  held.holdTurn = 1
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'alpha',
+    implementers: [
+      { agent: 'alpha', args: [] },
+      { agent: 'beta', args: [] },
+    ],
+    rounds: 6,
+    checks: [],
+    registry: registryOf({
+      codex: [slow('advisor', 'codex', ['@seat implementer: Write the parser.\n@seat implementer-2: Rewrite the docs.', 'DONE', 'DONE'])],
+      alpha: [asking],
+      beta: [held],
+    }),
+    input,
+    output: out.stream,
+  })
+  t.after(async () => {
+    if (asking.holding) asking.releaseTurn()
+    if (held.holding) held.releaseTurn()
+    input.end()
+    await running
+  })
+  await waitFor(() => asking.holding && held.holding, { within: 10_000, describe: 'both seats to be in their turns' })
+  input.write('/abort\n')
+  await untilText('/abort to be acknowledged', out.text, /aborting — the run is ending/)
+  asking.releaseTurn()
+  await waitFor(() => status(dir)['state'] === 'paused', { within: 10_000, describe: 'the drain to raise a pause' })
+  input.write('/exit\n')
+  await untilText('/exit to be acknowledged', out.text, /aborting the run and stopping participants/)
+  const said = await answerTo('/continue', out, input)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run answer')
+  assert.match(said, /that pause was already resolved by \/exit, and the run is ending/, `/continue said ${JSON.stringify(said)}`)
+
+  held.releaseTurn()
+  await running
+  assert.match(out.text(), /run ended: /, 'the closing summary must be printed before the console exits')
+})
+
 test('a report that arrives during an abort teardown is rendered before the run ends (#464)', async (t) => {
   const { dir, out, input, held, running } = await pausedWithASeatInFlight(t)
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })

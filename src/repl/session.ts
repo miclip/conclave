@@ -1666,7 +1666,10 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     if (r) r()
   }
   /**
-   * The run `/abort` was accepted for, and whether a pause was open when it was.
+   * The run an abort was accepted for, whether a pause was open when it was, and which action
+   * asked: `/abort`, `/exit` or `/quit`, or an interrupt. All three go through `abortRun`, so
+   * none of them can leave the pause open in the status document or have the pause commands
+   * answer `no pause is open (running)` while it ends.
    *
    * The handle reads `running` from the abort until the last turn in flight is back, so `state`
    * cannot tell a run that is ending from one that is working (#464). Matched against `run` by
@@ -1678,13 +1681,47 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * Since #472 a piped console outlives its run as a terminal one does, so the second run is
    * reachable from a scripted stdin.
    */
-  let ending: { handle: RunHandle; resolvedPause: boolean } | undefined
+  let ending: { handle: RunHandle; resolvedPause: boolean; by: string } | undefined
   /** Why a command that needs an open pause cannot act, when the run is not at one. */
   const noPause = (handle: RunHandle): string => {
     if (ending?.handle !== handle) return `  no pause is open (${handle.state})`
     return ending.resolvedPause
-      ? '  that pause was already resolved by /abort, and the run is ending'
-      : '  no pause is open, and the run is ending: /abort was accepted'
+      ? `  that pause was already resolved by ${ending.by}, and the run is ending`
+      : `  no pause is open, and the run is ending: ${ending.by} was accepted`
+  }
+  /**
+   * The one way any operator action aborts a run (`/abort`, `/exit`, an interrupt).
+   *
+   * `/exit` and the interrupt used to call `run.abort()` directly. At a pause that released the
+   * handle but never woke the pause loop, so the status document said `paused` until the run
+   * ended, `/continue` said `no pause is open (running)`, and the closing summary was never
+   * printed. Recording `ending` and waking here is what makes the three paths agree.
+   *
+   * The first action to end a run keeps its name: a later `/exit` during an `/abort` teardown
+   * does not rewrite which action was accepted. The exception is a later action that itself
+   * resolves a pause, which is reachable: an `/abort` accepted MID-TURN has not reached the relay's
+   * stop boundary, so `#end` has not run and #471's guard (on `#ended`) does not apply, and a seat
+   * still in its turn can halt during the drain. The run pauses with the abort already accepted,
+   * and the `/exit` or interrupt at that pause is what resolved it, so it is named. That the run
+   * can pause there at all is #523.
+   */
+  const abortRun = (
+    handle: RunHandle,
+    detail: string,
+    by: string,
+    announce?: (at: { atPause: boolean; already: boolean }) => void,
+  ): Promise<RunOutcome> => {
+    const atPause = handle.state === 'paused'
+    const already = ending?.handle === handle
+    if (!already) ending = { handle, resolvedPause: atPause, by }
+    else if (atPause) ending = { handle, resolvedPause: true, by }
+    // Before `abort()`, so the acknowledgement is on screen ahead of anything the abort prints.
+    announce?.({ atPause, already })
+    const ended = handle.abort(detail)
+    // `abort` has released the pause by the time it returns its promise, so the pause loop goes
+    // now. Left until the run ended, it kept `paused` in the status document throughout.
+    if (atPause) wake()
+    return ended
   }
   /**
    * The single way out of a pause.
@@ -2481,7 +2518,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     // Abort the run AND close the console. The session outliving a run is right when the
     // run ends on its own — you carry on with the next task — but an interrupt is a request
     // to leave, and aborting while staying at the prompt is not what Ctrl-C means.
-    if (run) void run.abort('interrupted at the console').then(leave, leave)
+    if (run) void abortRun(run, 'interrupted at the console', 'an interrupt').then(leave, leave)
     else leave()
   }
   rl?.on('SIGINT', onInterrupt)
@@ -2839,7 +2876,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2892`, `src/repl/session.ts:2927`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2929`, `src/repl/session.ts:2964`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -2930,21 +2967,12 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // when nothing was running, which made "abort" mean two different things depending on
       // state the operator could not see.
       if (!run) return void write(dim('  nothing is running — /exit to leave'))
-      const atPause = run.state === 'paused'
       // Said before anything is awaited. The abort waits for every turn in flight, which can be
       // minutes, and a silent wait looks exactly like a line that never arrived (#464).
-      if (ending?.handle === run && !atPause) {
-        write('  already aborting — the run is ending')
-      } else {
-        ending = { handle: run, resolvedPause: atPause }
-        write('  aborting — the run is ending')
-      }
-      write(dim('  any turn already in flight has to finish first, so this may take a while'))
-      const ended = run.abort(rest || 'aborted by the operator')
-      // `abort` has released the pause by the time it returns its promise, so the pause loop goes
-      // now. Left until the run ended, it kept `paused` in the status document throughout.
-      if (atPause) wake()
-      await ended
+      await abortRun(run, rest || 'aborted by the operator', '/abort', ({ atPause, already }) => {
+        write(already && !atPause ? '  already aborting — the run is ending' : '  aborting — the run is ending')
+        write(dim('  any turn already in flight has to finish first, so this may take a while'))
+      })
       return
     }
 
@@ -2960,7 +2988,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     if (word === '/exit' || word === '/quit') {
       if (run) {
         write('  aborting the run and stopping participants')
-        await run.abort(rest || 'exited at the console')
+        await abortRun(run, rest || 'exited at the console', word)
       }
       leave()
       return
