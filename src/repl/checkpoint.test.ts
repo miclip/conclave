@@ -41,7 +41,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { main } from '../../bin/conclave.ts'
-import { HELP, runSession } from './session.ts'
+import { HELP, runSession, type SessionOptions } from './session.ts'
 
 const CONSOLE_COLUMNS = 100
 
@@ -149,16 +149,66 @@ async function untilText(what: string, text: () => string, re: RegExp, ms = 10_0
   }
 }
 
+/** A run this file started, with what its teardown waits on. */
+interface Started {
+  dir: string
+  out: ReturnType<typeof collect>
+  input: PassThrough
+  running: Promise<number>
+  /**
+   * What the teardown awaits before the scratch directory may go: `running` unless a test says
+   * otherwise. Settable, because a test that awaits `endAfterRunEnded` waits on that instead.
+   */
+  settled: Promise<unknown>
+}
+
+/**
+ * Every `runSession` in this file starts here, and the order of the first two lines is the point.
+ *
+ * `t.after` hooks run in the order they were registered, and `tempDir` registers the directory's
+ * removal when it creates it. A teardown registered after `repo(t)` -- which is where this file
+ * used to put every one -- therefore ran AFTER the directory was gone, and the run it was ending
+ * wrote its status document and run log into nothing: `could not write session status ...
+ * ENOENT` on stderr, from runs whose tests were green. Registered first, the run has ended before
+ * anything removes the place it writes to.
+ *
+ * `release` is the test's own way of letting a held run go (a held turn, an `/abort`), run before
+ * the input is ended. The teardown does not tolerate what it awaits failing: a run that rejects
+ * fails its test here, as it would have in the body.
+ */
+function startSession(
+  t: TestContext,
+  launch: Omit<SessionOptions, 'cwd' | 'input' | 'output'>,
+  opts: { prepare?: (dir: string) => void; release?: () => void; input?: PassThrough } = {},
+): Started {
+  let started: Started | undefined
+  t.after(async () => {
+    if (!started) return
+    opts.release?.()
+    started.input.end()
+    await started.settled
+  })
+  const dir = repo(t)
+  opts.prepare?.(dir)
+  const out = collect()
+  const input = opts.input ?? new PassThrough()
+  const running = runSession({ ...launch, cwd: dir, input, output: out.stream })
+  started = { dir, out, input, running, settled: running }
+  return started
+}
+
+/** Seat worktrees are cut from a commit, so the hook files the console installs must not read as uncommitted work. */
+function ignoreHooks(dir: string): void {
+  execFileSync('sh', ['-c', 'printf ".conclave/\\n.claude/\\n.codex/\\n" > .gitignore'], { cwd: dir })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'ignore hooks'], { cwd: dir })
+}
+
 // ---------------------------------------------------------------------------
 // --checkpoint at launch.
 // ---------------------------------------------------------------------------
 
 test('--checkpoint arms the first run, and the run stops at the milestone rather than on DONE', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -171,8 +221,6 @@ test('--checkpoint arms the first run, and the run stops at the milestone rather
       codex: [slow('advisor', 'codex', ['DONE', 'MILESTONE: the parser lands.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // `/continue` releases the checkpoint pause; the run then ends on the advisor's own DONE,
@@ -213,14 +261,11 @@ test('--checkpoint arms the first run, and the run stops at the milestone rather
 })
 
 test('a run that ends without the signal says so in its outcome, rather than reading as finished', async (t) => {
-  const dir = repo(t)
-  const out = collect()
   // The advisor never signals and the round budget runs out. Every way a run can end has to say
   // this, and the budget is the one an unattended checkpoint most often meets.
-  const input = script([])
-  const code = await endAfterRunEnded(
-    runSession({
-      cwd: dir,
+  const { dir, out, input, running } = startSession(
+    t,
+    {
       goal: 'Build the parser.',
       lead: 'codex',
       implementer: 'claude',
@@ -231,12 +276,10 @@ test('a run that ends without the signal says so in its outcome, rather than rea
         codex: [new FakeRotationSession('advisor', 'codex', ['Do a thing.', 'Do another.', 'Do a third.'])],
         claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.', 'Did it.', 'Did it.'])],
       }),
-      input,
-      output: out.stream,
-    }),
-    input,
-    { text: out.text, dir },
+    },
+    { input: script([]) },
   )
+  const code = await endAfterRunEnded(running, input, { text: out.text, dir })
   assert.equal(code, 0)
 
   const doc = status(dir)
@@ -259,11 +302,7 @@ test('a run that ends without the signal says so in its outcome, rather than rea
 })
 
 test('an aborted checkpoint pause keeps the signal, and the run makes no not-reached claim', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -274,8 +313,6 @@ test('an aborted checkpoint pause keeps the signal, and the run makes no not-rea
       codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // ABORTED at the checkpoint's own pause. The advisor signalled and the operator ended the run
@@ -300,12 +337,9 @@ test('an aborted checkpoint pause keeps the signal, and the run makes no not-rea
 })
 
 test('a session with no checkpoint produces the document it always produced', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = script([])
-  const code = await endAfterRunEnded(
-    runSession({
-      cwd: dir,
+  const { dir, out, input, running } = startSession(
+    t,
+    {
       goal: 'Keep the work moving.',
       lead: 'codex',
       implementer: 'claude',
@@ -315,12 +349,10 @@ test('a session with no checkpoint produces the document it always produced', as
         codex: [new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])],
         claude: [new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])],
       }),
-      input,
-      output: out.stream,
-    }),
-    input,
-    { text: out.text, dir },
+    },
+    { input: script([]) },
   )
+  const code = await endAfterRunEnded(running, input, { text: out.text, dir })
   assert.equal(code, 0)
   const doc = status(dir)
   // ABSENT, not a record saying nothing. A machine reader asks whether the key is there, and a
@@ -342,11 +374,7 @@ test('a session with no checkpoint produces the document it always produced', as
 // ---------------------------------------------------------------------------
 
 test('/checkpoint arms a run already going, and its DONE is then refused', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -356,8 +384,6 @@ test('/checkpoint arms a run already going, and its DONE is then refused', async
       codex: [slow('advisor', 'codex', ['Write the parser.', 'DONE', 'MILESTONE: the parser lands.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'Wrote it.'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // Written into the input stream, which is what `--operator agent` does through a fifo: one
@@ -379,11 +405,7 @@ test('/checkpoint arms a run already going, and its DONE is then refused', async
 })
 
 test('/checkpoint with no milestone is refused, and nothing is armed', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Keep the work moving.',
     lead: 'codex',
     implementer: 'claude',
@@ -396,8 +418,6 @@ test('/checkpoint with no milestone is refused, and nothing is armed', async (t)
       codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'Did it.'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the run to be going', out.text, /advisor → implementer/)
@@ -414,24 +434,24 @@ test('/checkpoint with no milestone is refused, and nothing is armed', async (t)
 })
 
 test('/checkpoint with no run is refused, and says how to arm one before a run', async (t) => {
-  const dir = repo(t)
-  const out = collect()
   // No goal, so the console waits and there is no run to stop. A checkpoint accepted here would
   // sit in a field nothing reads: the advisor learns about one from a notice on its next prompt,
   // and with no run there is no prompt.
-  const code = await runSession({
-    cwd: dir,
-    lead: 'codex',
-    implementer: 'claude',
-    rounds: 3,
-    checks: [],
-    registry: registryOf({
-      codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
-      claude: [slow('impl', 'claude', ['ack', 'Did it.'])],
-    }),
-    input: script(['/checkpoint the parser lands', '/exit']),
-    output: out.stream,
-  })
+  const { out, running } = startSession(
+    t,
+    {
+      lead: 'codex',
+      implementer: 'claude',
+      rounds: 3,
+      checks: [],
+      registry: registryOf({
+        codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])],
+        claude: [slow('impl', 'claude', ['ack', 'Did it.'])],
+      }),
+    },
+    { input: script(['/checkpoint the parser lands', '/exit']) },
+  )
+  const code = await running
   assert.equal(code, 0)
   const text = out.text()
   assert.match(text, /nothing is running/)
@@ -441,11 +461,7 @@ test('/checkpoint with no run is refused, and says how to arm one before a run',
 })
 
 test('a second /checkpoint replaces the first, and says which it replaced', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -456,8 +472,6 @@ test('a second /checkpoint replaces the first, and says which it replaced', asyn
       codex: [slow('advisor', 'codex', ['Write it.', 'MILESTONE: the tests pass.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'Wrote it.'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the run to be going', out.text, /advisor → implementer/)
@@ -477,12 +491,8 @@ test('a second /checkpoint replaces the first, and says which it replaced', asyn
 // What the advisor is TOLD next is the whole of what it knows is armed, so this reads the prompt
 // the fake advisor actually received rather than anything the console printed.
 test('/checkpoint at a checkpoint pause, then /continue, tells the advisor the new one is armed (#497)', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
   const advisor = slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'Write the docs.', 'MILESTONE: the docs land.'])
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -490,8 +500,6 @@ test('/checkpoint at a checkpoint pause, then /continue, tells the advisor the n
     checks: [],
     checkpoint: 'the parser lands',
     registry: registryOf({ codex: [advisor], claude: [slow('impl', 'claude', ['ack', 'Wrote them.'])] }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   await untilText('the first checkpoint pause', out.text, /paused operator_checkpoint/)
@@ -521,11 +529,7 @@ test('/checkpoint at a checkpoint pause, then /continue, tells the advisor the n
 // ---------------------------------------------------------------------------
 
 test('/state reads armed, then signalled, then continued — three states, never one for another', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -540,8 +544,6 @@ test('/state reads armed, then signalled, then continued — three states, never
       codex: [slow('advisor', 'codex', ['Write it.', 'MILESTONE: the parser lands.', 'Now the tests.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'Wrote it.', 'Wrote the tests.'])],
     }),
-    input,
-    output: out.stream,
   })
   const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
   // THE ARMED READING FIRST, before the advisor has signalled anything. Without this the
@@ -584,11 +586,7 @@ test('--checkpoint arms the FIRST run only, not every run the console later star
   // its first run, so the second run its name is about never started, and making every run
   // re-arm the launch checkpoint left it green. Since #472 a piped console outlives its run, so
   // the second goal is typed into the same session, as an operator at a terminal would type it.
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  const s = startSession(t, {
     // No goal, so BOTH runs are started by typing one -- which is the shape that exposes this.
     // A console outlives its runs, and a flag typed once at launch is a statement about the run
     // it launched rather than a standing policy over everything the operator does afterwards.
@@ -601,15 +599,11 @@ test('--checkpoint arms the FIRST run only, not every run the console later star
       codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'DONE', 'Wire it up.', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'Wired.'])],
     }),
-    input,
-    output: out.stream,
   })
+  const { dir, out, input, running } = s
   const finished = endAfterRunEnded(running, input, { text: out.text, dir, runs: 2 })
   // Whatever an assertion below does, the session is not left holding its input open.
-  t.after(async () => {
-    input.end()
-    await finished.catch(() => {})
-  })
+  s.settled = finished.catch(() => {})
   const armings = () => (out.text().match(/checkpoint armed: the run stops/g) ?? []).length
   const summaries = () => (out.text().match(/run ended: /g) ?? []).length
 
@@ -755,18 +749,10 @@ const DRAINED_REPORT = 'The docs are rewritten.'
  * `delayMs`, so teardown lasts exactly until `releaseTurn()` and no assertion races a timer.
  */
 async function pausedWithASeatInFlight(t: TestContext) {
-  const dir = repo(t)
-  // Seat worktrees are cut from a commit, so the hook files the console installs must not read
-  // as uncommitted work.
-  execFileSync('sh', ['-c', 'printf ".conclave/\\n.claude/\\n.codex/\\n" > .gitignore'], { cwd: dir })
-  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'ignore hooks'], { cwd: dir })
-  const out = collect()
-  const input = new PassThrough()
   const held = slow('beta', 'beta', ['ack', DRAINED_REPORT, 'NONE'])
   // Turn 0 is the briefing, so 1 is the first turn that does work.
   held.holdTurn = 1
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'alpha',
@@ -789,15 +775,13 @@ async function pausedWithASeatInFlight(t: TestContext) {
       alpha: [slow('alpha', 'alpha', ['ack', 'Wrote it.', 'NONE'])],
       beta: [held],
     }),
-    input,
-    output: out.stream,
-  })
-  // A failed assertion must not leave the run parked behind the gate, which would hang the suite
-  // in place of reporting the failure.
-  t.after(async () => {
-    if (held.holding) held.releaseTurn()
-    input.end()
-    await running
+  }, {
+    prepare: ignoreHooks,
+    // A failed assertion must not leave the run parked behind the gate, which would hang the suite
+    // in place of reporting the failure.
+    release: () => {
+      if (held.holding) held.releaseTurn()
+    },
   })
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   assert.ok(held.holding, 'the second seat must still be in its turn, or teardown is not slow')
@@ -929,13 +913,9 @@ test('/checkpoint at a checkpoint pause says it replaced a signalled one, not an
 })
 
 test('with no pause open, the pause commands do not claim one was resolved (#464)', async (t) => {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
   const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'NONE'])
   impl.holdTurn = 1
-  const running = runSession({
-    cwd: dir,
+  const { out, input } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -945,13 +925,10 @@ test('with no pause open, the pause commands do not claim one was resolved (#464
       codex: [slow('advisor', 'codex', ['Write the parser.', 'DONE', 'DONE'])],
       claude: [impl],
     }),
-    input,
-    output: out.stream,
-  })
-  t.after(async () => {
-    if (impl.holding) impl.releaseTurn()
-    input.end()
-    await running
+  }, {
+    release: () => {
+      if (impl.holding) impl.releaseTurn()
+    },
   })
   await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its turn' })
   for (const command of ['/continue', '/wait']) {
@@ -972,13 +949,9 @@ test("an abort note lapses with its run: the next run's pause commands describe 
   // identity match left every test green. Here the first run is aborted, a second goal is typed
   // into the same session, and while the second run is working the pause commands must say what
   // IT is doing -- running, with no pause -- not that "the run is ending" because the first one did.
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
   const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'ack', 'Wired it.', 'NONE'])
   impl.holdTurn = 1
-  const running = runSession({
-    cwd: dir,
+  const s = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -988,15 +961,14 @@ test("an abort note lapses with its run: the next run's pause commands describe 
       codex: [slow('advisor', 'codex', ['Write the parser.', 'DONE', 'Wire it up.', 'DONE', 'DONE'])],
       claude: [impl],
     }),
-    input,
-    output: out.stream,
+  }, {
+    release: () => {
+      if (impl.holding) impl.releaseTurn()
+    },
   })
+  const { dir, out, input, running } = s
   const finished = endAfterRunEnded(running, input, { text: out.text, dir, runs: 2 })
-  t.after(async () => {
-    if (impl.holding) impl.releaseTurn()
-    input.end()
-    await finished.catch(() => {})
-  })
+  s.settled = finished.catch(() => {})
 
   // RUN ONE: aborted with no pause open, which leaves the note behind.
   await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its first-run turn' })
@@ -1028,13 +1000,9 @@ test('after /abort mid-turn, the next goal typed into the session is instructed 
   // never-cleared flag ended the second run there as `stopped` before anything was dispatched.
   // This one lets the second run go: it must reach the implementer, end `done`, and say so both
   // on the screen and in the status document a poller reads off disk.
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
   const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'ack', 'Wired it.', 'NONE', 'NONE'])
   impl.holdTurn = 1
-  const running = runSession({
-    cwd: dir,
+  const s = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -1045,14 +1013,13 @@ test('after /abort mid-turn, the next goal typed into the session is instructed 
       codex: [slow('advisor', 'codex', ['Write the parser.', 'Noted.', 'Wire it up.', 'DONE', 'DONE'])],
       claude: [impl],
     }),
-    input,
-    output: out.stream,
+  }, {
+    release: () => {
+      if (impl.holding) impl.releaseTurn()
+    },
   })
-  t.after(async () => {
-    if (impl.holding) impl.releaseTurn()
-    input.end()
-    await running.catch(() => {})
-  })
+  const { dir, out, input, running } = s
+  s.settled = running.catch(() => {})
 
   // RUN ONE: aborted while the implementer is in its instructed turn, then let the turn finish.
   await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its first-run turn' })
@@ -1144,17 +1111,11 @@ test('a pause raised during an /abort drain and resolved by /exit is named for /
   // second seat still in flight keeps the run ending long enough for `/continue` to be asked.
   // That the run pauses at all after an accepted abort is #523; when it is fixed, this setup is
   // unreachable, the `else if` in `abortRun` goes with it, and this asserts no pause opens.
-  const dir = repo(t)
-  execFileSync('sh', ['-c', 'printf ".conclave/\\n.claude/\\n.codex/\\n" > .gitignore'], { cwd: dir })
-  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'ignore hooks'], { cwd: dir })
-  const out = collect()
-  const input = new PassThrough()
   const asking = slow('alpha', 'alpha', ['ack', 'UNANSWERED: which grammar should the parser take?', 'NONE'])
   const held = slow('beta', 'beta', ['ack', DRAINED_REPORT, 'NONE'])
   asking.holdTurn = 1
   held.holdTurn = 1
-  const running = runSession({
-    cwd: dir,
+  const { dir, out, input, running } = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'alpha',
@@ -1169,14 +1130,12 @@ test('a pause raised during an /abort drain and resolved by /exit is named for /
       alpha: [asking],
       beta: [held],
     }),
-    input,
-    output: out.stream,
-  })
-  t.after(async () => {
-    if (asking.holding) asking.releaseTurn()
-    if (held.holding) held.releaseTurn()
-    input.end()
-    await running
+  }, {
+    prepare: ignoreHooks,
+    release: () => {
+      if (asking.holding) asking.releaseTurn()
+      if (held.holding) held.releaseTurn()
+    },
   })
   await waitFor(() => asking.holding && held.holding, { within: 10_000, describe: 'both seats to be in their turns' })
   input.write('/abort\n')
@@ -1227,11 +1186,8 @@ test('an event that arrives during an abort teardown is rendered before the run 
 
 /** A one-seat run at its checkpoint pause, for the options that do not end the run. */
 async function pausedAtCheckpoint(t: TestContext, checks: string[]) {
-  const dir = repo(t)
-  const out = collect()
-  const input = new PassThrough()
-  const running = runSession({
-    cwd: dir,
+  let input: PassThrough | undefined
+  const s = startSession(t, {
     goal: 'Build the parser.',
     lead: 'codex',
     implementer: 'claude',
@@ -1244,14 +1200,11 @@ async function pausedAtCheckpoint(t: TestContext, checks: string[]) {
       codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'no headings here', 'DONE'])],
       claude: [slow('impl', 'claude', ['ack', 'NONE']), slow('fresh', 'claude', [])],
     }),
-    input,
-    output: out.stream,
+  }, {
+    release: () => void input?.write('/abort\n'),
   })
-  t.after(async () => {
-    input.write('/abort\n')
-    input.end()
-    await running
-  })
+  const { dir, out } = s
+  input = s.input
   await untilText('the checkpoint pause', out.text, /paused operator_checkpoint/)
   return { dir, out, input }
 }
