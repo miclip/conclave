@@ -374,6 +374,7 @@ test('continuing past the checkpoint spends it: the run carries on and the next 
   const first = await run.untilPause()
   assert.ok(first)
   assert.equal(first.reason, 'operator_checkpoint')
+  const before = advisor.received.length
 
   await run.continue()
   const outcome = await run.result()
@@ -390,11 +391,19 @@ test('continuing past the checkpoint spends it: the run carries on and the next 
     impl.received.some((m) => m.includes('Now write the tests.')),
     `work must continue after the release: ${JSON.stringify(impl.received)}`,
   )
-  // And the advisor was told the checkpoint was spent, so it does not go on withholding DONE.
+  // And the advisor was told the checkpoint was spent, so it does not go on withholding DONE --
+  // in the prompt right after the continue, not somewhere later. The control for #497: with
+  // nothing re-armed, the wording is the "spent" one and claims no replacement.
+  const next = advisor.received[before] ?? ''
   assert.ok(
-    advisor.received.some((m) => /there is no checkpoint armed\s+now/.test(m)),
-    `the advisor must be told the checkpoint is spent: ${JSON.stringify(advisor.received)}`,
+    next.includes(
+      'It is spent: there is no checkpoint armed now, and DONE ends the run again. Give the ' +
+        'implementer its next instruction, or reply exactly DONE if the work is finished.',
+    ),
+    `the advisor's next prompt must say the checkpoint is spent: ${next}`,
   )
+  assert.ok(!/is armed now|will NOT end the run/.test(next), `and must not claim another is armed: ${next}`)
+  assert.ok(!next.includes('THE OPERATOR HAS SET A CHECKPOINT'), `nor carry a briefing nobody armed: ${next}`)
 })
 
 test('normal instructions run to the milestone, and the checkpoint waits for them', async (t) => {
@@ -611,6 +620,42 @@ test('arming B while A is paused, then continuing A, leaves B armed and refuses 
     ['operator replaced the signalled checkpoint "the parser lands" with "the tests pass"'],
     'the replacement is recorded',
   )
+  await run.abort()
+})
+
+// #497. The prompt after a continue is the advisor's whole picture of what is armed. When the
+// operator replaced A with B at A's own pause, that prompt must say B is armed -- not that
+// nothing is -- and must carry B's briefing then, not one turn later, and not twice.
+test('continuing past a checkpoint replaced at its own pause tells the advisor the replacement is armed', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', [
+    'MILESTONE: the parser lands.',
+    // An instruction rather than another signal, so a briefing queued for "the next prompt"
+    // has a next prompt to turn up in -- which is what makes a late delivery visible.
+    'Write the tests.',
+    'MILESTONE: the tests pass.',
+  ])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote them.'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+
+  const run = relay.start('Build the parser.', { checkpoint: 'the parser lands' })
+  assert.ok(await run.untilPause())
+  const before = advisor.received.length
+  run.armCheckpoint('the tests pass')
+  await run.continue()
+  assert.ok(await run.untilPause(), 'the run stops again at B')
+
+  const next = advisor.received[before]
+  assert.ok(next !== undefined, `the advisor must have been prompted after the continue: ${JSON.stringify(advisor.received)}`)
+  const shown = `the advisor's next prompt after the continue was:\n${next}`
+  assert.match(next, /checkpoint[^\n]*the tests pass[^\n]*armed|armed[^\n]*the tests pass/i, `it names B as armed; ${shown}`)
+  assert.ok(next.includes('THE OPERATOR HAS SET A CHECKPOINT ON THIS RUN'), `it carries B's briefing; ${shown}`)
+  assert.ok(!next.includes('there is no checkpoint armed'), `it does not deny B is armed; ${shown}`)
+  assert.ok(!next.includes('DONE ends the run again'), `it does not promise DONE ends the run; ${shown}`)
+
+  const briefings = advisor.received.filter((m) => m.includes('THE OPERATOR HAS SET A CHECKPOINT ON THIS RUN') && m.includes('the tests pass'))
+  assert.equal(briefings.length, 1, `B's briefing reaches the advisor exactly once: ${JSON.stringify(advisor.received)}`)
   await run.abort()
 })
 
@@ -880,4 +925,155 @@ test('a second run with no checkpoint leaves the document\'s checkpoint key abse
   assert.equal(relay.checkpoint, undefined, 'the relay holds none')
   assert.ok(!('checkpoint' in doc()), `the document must hold none either: ${JSON.stringify(doc().checkpoint)}`)
   await second.abort()
+})
+
+// ---------------------------------------------------------------------------
+// Lead notices: each reaches the advisor on its NEXT prompt, and exactly once (#497).
+//
+// `#tellLead` queues a mechanical fact; only the prompts that drain the queue deliver it. Each
+// test below is one advisor prompt at which a notice can really be pending, reached the way a
+// run reaches it, and asserts the notice is in THAT prompt and in no other.
+// ---------------------------------------------------------------------------
+
+const BRIEFING = 'THE OPERATOR HAS SET A CHECKPOINT ON THIS RUN'
+/** Occurrences across every prompt, not prompts containing it: one prompt with two copies is a duplicate too. */
+const copies = (prompts: string[], needle: string): number =>
+  prompts.reduce((n, p) => n + p.split(needle).length - 1, 0)
+
+test('a checkpoint armed while the seats acknowledge is briefed in the opening prompt, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['Write the parser.', 'MILESTONE: the parser lands.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote it.'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  let run: RunHandle | undefined
+  // The implementer's first send is its briefing; the advisor has not been prompted yet.
+  impl.onSend = () => {
+    if (impl.received.length === 1) run!.armCheckpoint('the parser lands')
+  }
+  run = relay.start('Build the parser.')
+  assert.ok(await run.untilPause())
+  assert.ok(advisor.received[0]!.includes(BRIEFING), `the opening prompt carries it: ${advisor.received[0]}`)
+  assert.equal(copies(advisor.received, BRIEFING), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  await run.abort()
+})
+
+test('a command refused in a command-only reply is reported in the re-ask, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['COMMAND: /compact', 'Write the parser.', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote it.', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  await relay.start('Build the parser.').result()
+  assert.ok(advisor.received[1]!.includes('was NOT run'), `the re-ask carries the refusal: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, 'was NOT run'), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+})
+
+test('a checkpoint armed at an empty-reply pause is briefed in the re-ask after it, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['', 'Write the parser.', 'MILESTONE: the parser lands.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote it.'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const run = relay.start('Build the parser.')
+  const pause = await run.untilPause()
+  assert.ok(pause && pause.reason !== 'operator_checkpoint', `the empty reply pauses the run: ${pause?.reason}`)
+  run.armCheckpoint('the parser lands')
+  await run.continue()
+  assert.ok(await run.untilPause())
+  assert.match(advisor.received[1]!, /produced no instruction/, 'this is the re-ask')
+  assert.ok(advisor.received[1]!.includes(BRIEFING), `the re-ask carries it: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, BRIEFING), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  await run.abort()
+})
+
+test('a checkpoint armed during the turn that sent a malformed signal is briefed in the re-ask, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['MILESTONE the parser lands', 'MILESTONE: the parser lands.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  let run: RunHandle | undefined
+  // Armed while the advisor's first turn is running, so its reply is read against the checkpoint.
+  advisor.onSend = () => {
+    if (advisor.received.length === 1) run!.armCheckpoint('the parser lands')
+  }
+  run = relay.start('Build the parser.')
+  assert.ok(await run.untilPause())
+  assert.match(advisor.received[1]!, /The checkpoint is still armed/, 'this is the malformed-signal re-ask')
+  assert.ok(advisor.received[1]!.includes(BRIEFING), `the re-ask carries it: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, BRIEFING), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  await run.abort()
+})
+
+test('a checkpoint armed during the turn that sent DONE is briefed in the refusal, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['DONE', 'MILESTONE: the parser lands.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  let run: RunHandle | undefined
+  advisor.onSend = () => {
+    if (advisor.received.length === 1) run!.armCheckpoint('the parser lands')
+  }
+  run = relay.start('Build the parser.')
+  assert.ok(await run.untilPause())
+  assert.match(advisor.received[1]!, /DONE does not end this run yet/, 'this is the refusal')
+  assert.ok(advisor.received[1]!.includes(BRIEFING), `the refusal carries it: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, BRIEFING), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  await run.abort()
+})
+
+test('a command refused beside a DONE the human outranks is reported in the next prompt, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['Write the parser.', 'COMMAND: /compact\nDONE', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote it.', 'Added the test.', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  let run: RunHandle | undefined
+  // A human instruction for the implementer, queued while the advisor's DONE turn is running.
+  advisor.onSend = () => {
+    if (advisor.received.length === 2) run!.injectConstraint('Add a test as well.', { only: 'implementer' })
+  }
+  run = relay.start('Build the parser.')
+  await run.result()
+  const after = advisor.received[2] ?? ''
+  assert.ok(after.includes('Added the test.'), `this is the prompt carrying the human's answered work: ${after}`)
+  assert.ok(after.includes('was NOT run'), `it carries the refusal: ${after}`)
+  assert.equal(copies(advisor.received, 'was NOT run'), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+})
+
+test('a checkpoint armed at an escalation is briefed in the prompt that resumes it, once', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['ESCALATE: which parser?', 'Write the parser.', 'MILESTONE: the parser lands.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Wrote it.'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const run = relay.start('Build the parser.')
+  const pause = await run.untilPause()
+  assert.equal(pause?.reason, 'advisor_escalated')
+  run.armCheckpoint('the parser lands')
+  await run.continue()
+  assert.ok(await run.untilPause())
+  assert.match(advisor.received[1]!, /seen your escalation/, 'this is the resume')
+  assert.ok(advisor.received[1]!.includes(BRIEFING), `the resume carries it: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, BRIEFING), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  await run.abort()
+})
+
+test('a checkpoint replaced before its briefing was sent is never briefed', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['ESCALATE: which parser?', 'MILESTONE: the tests pass.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const run = relay.start('Build the parser.')
+  assert.ok(await run.untilPause())
+  run.armCheckpoint('the parser lands')
+  run.armCheckpoint('the tests pass')
+  await run.continue()
+  assert.ok(await run.untilPause())
+  assert.equal(copies(advisor.received, BRIEFING), 1, `one briefing, for the live checkpoint: ${JSON.stringify(advisor.received)}`)
+  assert.ok(!advisor.received.join('\n').includes('  the parser lands\n'), 'the displaced one is never briefed')
+  await run.abort()
 })

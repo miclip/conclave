@@ -473,6 +473,49 @@ test('a second /checkpoint replaces the first, and says which it replaced', asyn
   assert.equal((status(dir)['checkpoint'] as { milestone: string }).milestone, 'the tests pass')
 })
 
+// The console path #497 was found on: a checkpoint replaced at its own pause, then continued.
+// What the advisor is TOLD next is the whole of what it knows is armed, so this reads the prompt
+// the fake advisor actually received rather than anything the console printed.
+test('/checkpoint at a checkpoint pause, then /continue, tells the advisor the new one is armed (#497)', async (t) => {
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const advisor = slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'Write the docs.', 'MILESTONE: the docs land.'])
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 6,
+    checks: [],
+    checkpoint: 'the parser lands',
+    registry: registryOf({ codex: [advisor], claude: [slow('impl', 'claude', ['ack', 'Wrote them.'])] }),
+    input,
+    output: out.stream,
+  })
+  const afterRun = endAfterRunEnded(running, input, { text: out.text, dir })
+  await untilText('the first checkpoint pause', out.text, /paused operator_checkpoint/)
+  const before = advisor.received.length
+  input.write('/checkpoint the docs land\n')
+  await untilText('the replacement', out.text, /replaced the signalled checkpoint: the parser lands/)
+  const pauses = () => (out.text().match(/paused operator_checkpoint/g) ?? []).length
+  input.write('/continue\n')
+  const deadline = Date.now() + 10_000
+  while (pauses() < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25))
+  assert.equal(pauses(), 2, `the run stops again at the docs checkpoint: ${out.text()}`)
+  input.write('/abort\n')
+  await afterRun
+
+  const next = advisor.received[before] ?? ''
+  const shown = `the advisor's next prompt after /continue was:\n${next}`
+  assert.match(next, /checkpoint "the docs land" is armed now/, `it names the docs checkpoint as armed; ${shown}`)
+  assert.ok(!next.includes('there is no checkpoint armed'), `it does not deny it; ${shown}`)
+  assert.ok(!next.includes('DONE ends the run again'), `it does not promise DONE ends the run; ${shown}`)
+  const briefings = advisor.received.join('\n').split('THE OPERATOR HAS SET A CHECKPOINT ON THIS RUN. It is:\n\n  the docs land').length - 1
+  assert.ok(next.includes('THE OPERATOR HAS SET A CHECKPOINT ON THIS RUN. It is:\n\n  the docs land'), `it carries the briefing; ${shown}`)
+  assert.equal(briefings, 1, `the briefing reaches the advisor exactly once: ${JSON.stringify(advisor.received)}`)
+})
+
 // ---------------------------------------------------------------------------
 // Visibility.
 // ---------------------------------------------------------------------------

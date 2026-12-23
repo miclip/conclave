@@ -2200,7 +2200,11 @@ export class Relay {
    * bookkeeping in there would make a merge conflict masquerade as an operator instruction.
    * These are prefixed and unenveloped: nobody should read them as participant speech.
    */
-  #leadNotices: string[] = []
+  //
+  // Tagged, because a checkpoint briefing is the one notice that can go stale before it is sent:
+  // `armCheckpoint` withdraws a replaced checkpoint's undelivered briefing, and the opening prompt
+  // carries the live checkpoint's briefing directly, so it drops the queued copy (#497).
+  #leadNotices: { text: string; checkpoint?: true }[] = []
   /** True while `#loop` owns the participants. `ask` refuses rather than racing it. */
   #looping = false
   /**
@@ -5896,7 +5900,11 @@ export class Relay {
                   // checkpoints would need an order, and a single MILESTONE: reply names neither.
                   `operator replaced the ${replaced.state} checkpoint "${replaced.milestone}" with "${milestone}"`,
           })
-          this.#tellLead(checkpointBriefing(milestone))
+          // A briefing still queued is for the checkpoint this one just displaced, and the advisor
+          // was never told of it: delivered now, it would brief a checkpoint that no longer exists
+          // alongside the one that does. Withdrawn rather than sent and contradicted.
+          this.#leadNotices = this.#leadNotices.filter((n) => !n.checkpoint)
+          this.#tellLead(checkpointBriefing(milestone), { checkpoint: true })
           return replaced
         },
         // Spent, at the instant the operator spends it. The loop learns about it by reading the
@@ -7515,14 +7523,21 @@ export class Relay {
     }
   }
 
-  #tellLead(text: string): void {
-    this.#leadNotices.push(`[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${text}`)
+  #tellLead(text: string, opts: { checkpoint?: true } = {}): void {
+    this.#leadNotices.push({ text: `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${text}`, ...opts })
   }
 
-  #drainLeadNotices(): string {
+  /**
+   * Everything queued, once. `withoutCheckpoint` is for the one prompt that states the live
+   * checkpoint itself -- the opening briefing -- where the queued copy would be its second.
+   */
+  #drainLeadNotices(opts: { withoutCheckpoint?: true } = {}): string {
     const notices = this.#leadNotices
     this.#leadNotices = []
-    return notices.join('\n\n')
+    return notices
+      .filter((n) => !(opts.withoutCheckpoint && n.checkpoint))
+      .map((n) => n.text)
+      .join('\n\n')
   }
 
   /**
@@ -7686,7 +7701,13 @@ export class Relay {
         // the advisor through `#tellLead` instead, which is where a mechanical fact it must have
         // before its next instruction belongs. Absent, and therefore costing nothing, on every
         // run that armed none.
+        //
+        // Read when this prompt is composed, which is AFTER the seats' acknowledgements: an
+        // operator can arm one while those are awaited, and the field already holds it. Its
+        // queued briefing is therefore a second copy and is dropped below; anything else queued
+        // by then is carried (#497).
         `${this.#checkpoint === undefined ? '' : `${checkpointBriefing(this.#checkpoint.milestone)}\n\n`}` +
+        `${((b) => (b === '' ? '' : `${b}\n\n`))(this.#drainLeadNotices({ withoutCheckpoint: true }))}` +
         `${this.#opts.operator === 'agent' ? `${AGENT_OPERATOR_NOTICE}\n\n` : ''}${((b) => (b === '' ? '' : `${b}\n\n`))(advisorTurnsLeftNotice(1, maxAdvisorTurns))}` +
         `${prior}The goal for this session:\n\n${goal}\n\nGive the implementer its first instruction.`,
     )
@@ -8324,7 +8345,10 @@ export class Relay {
         if (instruction === '' && (notes.length > 0 || commands.length > 0) && next.end.verdict.outcome === 'completed') {
           next = await this.#exchange(
             lead,
+            // The lead notices too: a refused `COMMAND:` queued its refusal synchronously just
+            // above, and this is the advisor's next prompt (#497).
             [this.#drain(lead.id) || 'Your note is recorded for the operator. Now give the implementer its next instruction, or reply exactly DONE.',
+              this.#drainLeadNotices(),
               // `advisorTurn`, NOT `advisorTurn + 1`, and it is the only re-ask of the four that is: this one falls
               advisorTurnsLeftNotice(advisorTurn, maxAdvisorTurns)].filter(Boolean).join('\n\n'), // through, the others `continue` (#190).
           )
@@ -8628,7 +8652,9 @@ export class Relay {
           // advisor is asked again rather than the empty instruction being sent anyway.
           next = await this.#exchange(
             lead,
+            // Lead notices: this follows a pause, at which the operator can arm a checkpoint (#497).
             [this.#drain(lead.id) || 'Your previous turn produced no instruction. Give the implementer its next one.',
+              this.#drainLeadNotices(),
               advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'), // `continue` below: next turn (#190)
           )
           continue
@@ -8675,6 +8701,9 @@ export class Relay {
                 `The checkpoint is still armed: ${armed.milestone}. Send the signal again in the ` +
                   `right form if it is reached, or give the implementer its next instruction if ` +
                   `it is not.`,
+                // A checkpoint armed during the advisor's turn, or a refused `COMMAND:` from this
+                // same reply, is queued and this is the next prompt (#497).
+                this.#drainLeadNotices(),
                 advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
               ]
                 .filter(Boolean)
@@ -8743,14 +8772,31 @@ export class Relay {
                 `now stop again at the next MILESTONE: reply the advisor sent.`,
             )
           }
+          // What is armed NOW, read rather than assumed (#497). The operator may have replaced
+          // this checkpoint while its pause was open; the replacement is live, has never been
+          // signalled, and holds DONE back -- so telling the advisor nothing is armed would have
+          // it end on a DONE that is refused. Its briefing was queued by `armCheckpoint` into
+          // `#leadNotices` and is drained into THIS prompt, which is the first one the advisor
+          // has been sent since: left queued, it arrived a turn after the prompt that denied it.
+          // Drained, not copied, so it is delivered exactly once.
+          const live = this.#checkpoint
+          const rearmed = live !== undefined && live.generation !== armed.generation && live.state === 'armed'
+          const released = rearmed
+            ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nThe operator has seen ` +
+              `the checkpoint "${armed.milestone}" and released the run. That checkpoint is spent. ` +
+              `The operator has armed another: checkpoint "${live.milestone}" is armed now, so DONE ` +
+              `will NOT end the run until you have reported it with MILESTONE:. Its briefing ` +
+              `follows. Give the implementer its next instruction.`
+            : `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nThe operator has seen ` +
+              `the checkpoint and released the run. It is spent: there is no checkpoint armed ` +
+              `now, and DONE ends the run again. Give the implementer its next instruction, or ` +
+              `reply exactly DONE if the work is finished.`
           next = await this.#exchange(
             lead,
             [
-              this.#drain(lead.id) ||
-                `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nThe operator has seen ` +
-                  `the checkpoint and released the run. It is spent: there is no checkpoint armed ` +
-                  `now, and DONE ends the run again. Give the implementer its next instruction, or ` +
-                  `reply exactly DONE if the work is finished.`,
+              this.#drain(lead.id),
+              released,
+              this.#drainLeadNotices(),
               advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
             ]
               .filter(Boolean)
@@ -8805,6 +8851,9 @@ export class Relay {
                 `is reached, say so as your WHOLE reply — MILESTONE: followed by what you are ` +
                 `reporting — and the operator looks before the run goes any further. If it is not ` +
                 `reached, give the implementer its next instruction.`,
+              // The checkpoint refusing this DONE may have been armed during the turn that sent
+              // it, and its briefing is queued; so is a refused `COMMAND:` from this reply (#497).
+              this.#drainLeadNotices(),
               advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
             ]
               .filter(Boolean)
@@ -8884,7 +8933,8 @@ export class Relay {
               }
               answers.push(...[extraProv, envelope({ from: seat.id, fromRank: 'implementer', fromRole: seat.role, kind: 'report', text: extra.prose })].filter(Boolean))
             }
-            next = await this.#exchange(lead, [this.#drain(lead.id), ...answers, advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
+            // Lead notices: a refused `COMMAND:` beside this DONE was queued, and this is the next prompt (#497).
+            next = await this.#exchange(lead, [this.#drain(lead.id), this.#drainLeadNotices(), ...answers, advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
             // Bounded by the advisor-turn budget like everything else, so a human who keeps talking
             // extends the session rather than making it unstoppable.
             continue
@@ -8927,7 +8977,8 @@ export class Relay {
           }
           // Resumed. The advisor said its piece and the human decided otherwise, so it is
           // asked again rather than having its escalation replayed as an instruction.
-          next = await this.#exchange(lead, [this.#drain(lead.id) || 'The human has seen your escalation and asked you to continue. Give the implementer its next instruction.', advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
+          // Lead notices: the operator can arm a checkpoint at this pause (#497).
+          next = await this.#exchange(lead, [this.#drain(lead.id) || 'The human has seen your escalation and asked you to continue. Give the implementer its next instruction.', this.#drainLeadNotices(), advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
           continue
         } else {
           // EVERY decision the reply carried, admitted in the order it was written. Taking the
