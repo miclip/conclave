@@ -2011,7 +2011,23 @@ export class Relay {
   #participants = new Map<string, RelayParticipant>()
   #seq = 0
   #opts: RelayOptions
+  /**
+   * Whether `stop()` has been called: the RELAY is over, permanently. Never cleared.
+   *
+   * Not set by an abort. `RunHandle.abort()` ends one run, and a relay outlives its runs -- the
+   * console starts another when the next goal is typed. The two used to share this flag, and since
+   * nothing clears it the run after an abort found the relay "stopped" before it dispatched
+   * anything (#499). The abort has its own flag, `#runStopRequested`.
+   */
   #stopped = false
+  /**
+   * Whether the CURRENT run has been asked to stop, by `RunHandle.abort()`.
+   *
+   * Scoped to one run: set by the handle's `requestStop`, cleared in `#loop` where the next run
+   * begins and nowhere else. Clearing it anywhere earlier -- at `#end`, say -- would let an abort
+   * that lands while the run is draining be forgotten before the loop reads it.
+   */
+  #runStopRequested = false
   /**
    * Per participant: has `stop()` finished closing its session, and a promise that says so.
    *
@@ -3274,7 +3290,14 @@ export class Relay {
     return this.#stream.observe(opts)
   }
 
-  /** Whether `stop()` has been called. A session-level reader uses it to know not to re-attach. */
+  /**
+   * Whether `stop()` has been called. A session-level reader uses it to know not to re-attach.
+   *
+   * Relay lifetime only, and an abort does not set it. The reader is the session recorder
+   * (`recordSession`), which stops following the relay for good when this is true. An aborted run
+   * is followed by more runs in the same session, so answering true after an abort stopped every
+   * later run reaching the session record on disk (#499).
+   */
   get stopped(): boolean {
     return this.#stopped
   }
@@ -5833,8 +5856,9 @@ export class Relay {
         // from the `rotate` above would demand a reason for one seat and rotate another.
         rotationTarget: () => this.#rotationSeat,
         constrain: (text, audience) => this.say(text, audience),
+        // This run, not the relay: see `#runStopRequested`.
         requestStop: () => {
-          this.#stopped = true
+          this.#runStopRequested = true
         },
         requestPause: (reason) => {
           this.#pauseRequested = reason
@@ -6644,6 +6668,12 @@ export class Relay {
     // than to the run -- so a second run never emitted `run_end`, never stopped its clock and
     // left every subscriber waiting on a terminal event that was not coming. Reset together
     // with the stream, because they are the same fact: this run has not ended yet.
+    //
+    // Relay lifetime only, so an aborted PREVIOUS run does not count. The abort ended that run,
+    // and this one is the next run in the same session. Skipping the reopen for it repeated #189
+    // by another route: no `run_end` of its own, and no subscriber or record reached (#499). The
+    // abort's flag belongs to the run it ended, so it is cleared here, where the next run begins.
+    this.#runStopRequested = false
     if (!this.#stopped) {
       this.#ended = false
       this.#stream.reopen()
@@ -8239,7 +8269,12 @@ export class Relay {
         // NOT drained, and the one exit that is not. `stop()` is closing the sessions out from
         // under these turns, so waiting for them is waiting for children that are being taken
         // away — the `finally` below names what was in flight instead.
-        if (this.#stopped) return this.#end('stopped')
+        //
+        // EITHER flag, because both end the run here. `#stopped` ends every run on this relay.
+        // `#runStopRequested` ends only this one, which is an abort: `RunHandle.abort()` has
+        // asked for this run to end, and it must end here and not at its next turn. That flag is
+        // cleared when the next run begins (`#loop`), so that run is not ended here too (#499).
+        if (this.#stopped || this.#runStopRequested) return this.#end('stopped')
 
         if (this.#pauseRequested) {
           const reason = this.#pauseRequested

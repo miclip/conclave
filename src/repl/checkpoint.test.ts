@@ -952,6 +952,62 @@ test("an abort note lapses with its run: the next run's pause commands describe 
   assert.equal(await finished, 0)
 })
 
+test('after /abort mid-turn, the next goal typed into the session is instructed and ends done (#499)', async (t) => {
+  // The issue's reproduction, taken past the point the test above stops at. That test aborts its
+  // second run in a held turn, so it never reaches the loop's stop check, and the abort's
+  // never-cleared flag ended the second run there as `stopped` before anything was dispatched.
+  // This one lets the second run go: it must reach the implementer, end `done`, and say so both
+  // on the screen and in the status document a poller reads off disk.
+  const dir = repo(t)
+  const out = collect()
+  const input = new PassThrough()
+  const impl = slow('impl', 'claude', ['ack', 'Wrote it.', 'ack', 'Wired it.', 'NONE', 'NONE'])
+  impl.holdTurn = 1
+  const running = runSession({
+    cwd: dir,
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: [],
+    registry: registryOf({
+      // The second reply answers the report the aborted turn still delivers as it drains.
+      codex: [slow('advisor', 'codex', ['Write the parser.', 'Noted.', 'Wire it up.', 'DONE', 'DONE'])],
+      claude: [impl],
+    }),
+    input,
+    output: out.stream,
+  })
+  t.after(async () => {
+    if (impl.holding) impl.releaseTurn()
+    input.end()
+    await running.catch(() => {})
+  })
+
+  // RUN ONE: aborted while the implementer is in its instructed turn, then let the turn finish.
+  await waitFor(() => impl.holding, { within: 10_000, describe: 'the implementer to be in its first-run turn' })
+  await answerTo('/abort', out, input)
+  impl.releaseTurn()
+  await untilText('the first run to end', out.text, /run ended: stopped/)
+  await untilText('the offer of a next goal', out.text, /the session stays open for the next goal/)
+
+  // RUN TWO: typed into the same session, and allowed to finish.
+  const from = out.text().length
+  const finished = endAfterRunEnded(running, input, { text: out.text, dir })
+  input.write('Wire the parser into the CLI.\n')
+  assert.equal(await finished, 0)
+  const second = out.text().slice(from)
+  assert.deepEqual(
+    {
+      ended: second.match(/run ended: (\S+)/)?.[1],
+      instructed: impl.received.some((m) => m.includes('Wire it up.')),
+      outcome: (status(dir)['outcome'] as { reason?: string } | undefined)?.reason,
+    },
+    { ended: 'done', instructed: true, outcome: 'done' },
+    `the second run must be instructed and end done, on screen and on disk:\n${second}`,
+  )
+})
+
 test('the status document leaves paused once /abort is accepted, not once the run ends (#464)', async (t) => {
   const { dir, out, input, held } = await pausedWithASeatInFlight(t)
   assert.equal(status(dir)['state'], 'paused', 'the document must say paused first, or leaving it proves nothing')
