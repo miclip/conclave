@@ -37,6 +37,7 @@
 import type { Outcome } from '../contract/outcome.ts'
 import type { TurnEndEvent } from '../contract/session.ts'
 import type { RoleId } from '../registry/roles.ts'
+import { fencedLines } from './fences.ts'
 
 /**
  * Where the advisor pointed a task.
@@ -803,8 +804,16 @@ export function parseDecisions(
   // directive under it was discarded in silence -- the advisor believed it had ended the run
   // AND assigned two tasks, and got the first with no sign that the rest had gone. Deciding the
   // form first is what makes that impossible to express.
+  //
+  // A line inside a fenced code block is QUOTED (#531): an advisor showing the implementer a
+  // reply to script, or a briefing to match, writes `@seat`, `DONE` and `ESCALATE` lines it
+  // means none of. So a fenced line is never a directive and never a keyword, wherever it sits;
+  // it is instruction text, and it reaches the seat byte-for-byte. See `fencedLines`.
   const lines = instruction.split('\n')
-  const first = lines.findIndex((l) => DIRECTIVE.test(l))
+  const fenced = fencedLines(instruction)
+  const directive = (i: number): RegExpExecArray | null => (fenced.has(i) ? null : DIRECTIVE.exec(lines[i]!))
+  const keyword = (i: number): boolean => !fenced.has(i) && KEYWORD_LINE.test(lines[i]!.trim())
+  const first = lines.findIndex((_, i) => directive(i) !== null)
 
   if (first === -1) {
     // The unaddressed form, unchanged down to the regexes: a reply that ended a run yesterday
@@ -843,8 +852,8 @@ export function parseDecisions(
   // happen before `blocks` is built, and a reply that is HALF in the addressed form is exactly
   // the one whose evidence of elicitation would otherwise be lost.
   const named: TaskTarget[] = []
-  for (const line of lines) {
-    const m = DIRECTIVE.exec(line)
+  for (let i = 0; i < lines.length; i++) {
+    const m = directive(i)
     if (m) named.push(m[1]! === 'seat' ? { kind: 'seat', seat: m[2]! } : { kind: 'role', role: m[2]! })
   }
 
@@ -867,8 +876,8 @@ export function parseDecisions(
   // Case-insensitive, which does mean an instruction body opening a line with "Done that
   // already" is refused and re-asked. That costs an advisor turn and says why; the alternative
   // costs an assignment nobody is told about.
-  const above = lines.slice(0, first).find((l) => KEYWORD_LINE.test(l.trim()))
-  if (above !== undefined) return mixed(above)
+  const above = lines.slice(0, first).findIndex((_, i) => keyword(i))
+  if (above !== -1) return mixed(lines[above]!)
 
   // Anything before the first directive is work addressed to nobody. Not silently attached to
   // the first decision: the advisor that wrote a preamble and the advisor that wrote an
@@ -885,26 +894,31 @@ export function parseDecisions(
     }
   }
 
-  /** One directive and its body, before either has been validated. */
-  const blocks: { kind: string; name: string; budgetMin?: number; body: string[] }[] = []
-  for (const line of lines.slice(first)) {
-    const m = DIRECTIVE.exec(line)
+  /**
+   * One directive and its body, before either has been validated. Each body line carries
+   * whether it is quoted, so the keyword check below can skip it; the text after the directive
+   * on its own line is never quoted, since a fenced line is never a directive.
+   */
+  const blocks: { kind: string; name: string; budgetMin?: number; body: { text: string; quoted: boolean }[] }[] = []
+  for (let i = first; i < lines.length; i++) {
+    const line = lines[i]!
+    const m = directive(i)
     if (m) {
       blocks.push({
         kind: m[1]!,
         name: m[2]!,
         // `+90m` between the seat and the colon: a request for a larger turn (#193).
         ...(m[3] === undefined ? {} : { budgetMin: Number(m[3]) }),
-        body: m[4]! === '' ? [] : [m[4]!],
+        body: m[4]! === '' ? [] : [{ text: m[4]!, quoted: false }],
       })
       continue
     }
-    blocks.at(-1)!.body.push(line)
+    blocks.at(-1)!.body.push({ text: line, quoted: fenced.has(i) })
   }
 
   const decisions: Decision[] = []
   for (const block of blocks) {
-    const body = block.body.join('\n').trim()
+    const body = block.body.map((l) => l.text).join('\n').trim()
     if (body === '') {
       return {
         ok: false,
@@ -917,8 +931,10 @@ export function parseDecisions(
     // And a keyword inside what a seat would be SENT. Separate from the scan above because a
     // body starts on the directive's own line -- `@seat x: DONE` is a keyword the line-level
     // scan cannot see, since that line begins with the directive.
-    const inside = body.split('\n').find((l) => KEYWORD_LINE.test(l.trim()))
-    if (inside !== undefined) return mixed(inside)
+    // Read off the block's lines rather than `body`, because only they know which are quoted;
+    // trimming drops nothing but blank lines, which are never keywords, so the two agree.
+    const inside = block.body.find((l) => !l.quoted && KEYWORD_LINE.test(l.text.trim()))
+    if (inside !== undefined) return mixed(inside.text)
     const target: TaskTarget =
       block.kind === 'seat' ? { kind: 'seat', seat: block.name } : { kind: 'role', role: block.name }
     if (seatsFor(seats, target).length === 0) {

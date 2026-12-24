@@ -210,3 +210,58 @@ test('a report that cannot be read is no report, not a generous pass', () => {
   // Generosity here means accepting a transfer nobody demonstrated.
   assert.deepEqual(parseClaimedChecks('Everything passes, looks good to me.'), [])
 })
+
+// --- #531: fenced lines are quoted, not handoff structure -------------------------------
+
+test('#531 a fenced heading is quoted text in its section, not a new section', () => {
+  const state = 'The template the replacement will see is:\n```\n## NEXT\nsomething quoted\n```\nThe parser is half done.'
+  const text = `## BRIEF\nFix the parser.\n\n## STATE\n${state}\n\n## NEXT\nFinish the parser.`
+  const r = parseHandoff(text)
+  assert.deepEqual(r.missing, [])
+  assert.equal(r.narrative!.currentState, state, 'the quoted block stays in STATE verbatim')
+  assert.equal(r.narrative!.nextAction, 'Finish the parser.', 'the quoted NEXT is not the next action')
+})
+
+test('#531 a handoff whose only copy of a required heading is fenced is missing that section', () => {
+  // Fail closed: a NEXT that exists only inside a quote is not a next action.
+  const r = parseHandoff('## BRIEF\nFix it.\n\n## STATE\nHalf done.\n\n```\n## NEXT\nquoted\n```')
+  assert.deepEqual(r.missing, ['NEXT'])
+})
+
+test('#531 control: the same heading outside a fence starts a section', () => {
+  const r = parseHandoff('## BRIEF\nFix it.\n\n## STATE\nHalf done.\n\n## NEXT\nreal')
+  assert.deepEqual(r.missing, [])
+  assert.equal(r.narrative!.nextAction, 'real')
+})
+
+test('#531 a fenced list is a list: its delimiters are dropped and its body lines are items', () => {
+  const text = GOOD.replace(
+    '## FILES\n- src/contract/session.ts\n',
+    '## FILES\n- src/contract/session.ts\n```\nsrc/fenced/plain.ts\n- src/fenced/bulleted.ts\n```\n',
+  ).replace(
+    '## DECISIONS\n',
+    '## DECISIONS\n~~~\n- a decision written in a block\n~~~\n',
+  )
+  assert.notEqual(text, GOOD, 'both replacements applied')
+  const r = parseHandoff(text)
+  assert.deepEqual(r.narrative!.files, [
+    'src/contract/session.ts',
+    'src/fenced/plain.ts',
+    'src/fenced/bulleted.ts',
+    'src/rotation/rotate.ts',
+  ])
+  assert.deepEqual(r.narrative!.decisions, [
+    'a decision written in a block',
+    'The advisor authors the narrative, because it holds no working set',
+    'The orchestrator captures the record, because the advisor cannot see files',
+  ])
+  assert.equal(r.narrative!.raw, text)
+})
+
+test('#531 a genuine claim inside a fence is still a claim', () => {
+  // The format asked for, put in a code block: a working transfer, not a quote.
+  assert.deepEqual(parseClaimedChecks('```\nCHECK 1: exit 0\nCHECK 2: exit 1\n```\nThe second one fails.'), [
+    { index: 1, exitCode: 0 },
+    { index: 2, exitCode: 1 },
+  ])
+})

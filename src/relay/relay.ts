@@ -139,6 +139,7 @@ import {
 import { isSubagentTool, worktreePaths } from './subagents.ts'
 import { permissionDetail } from './permissionDetail.ts'
 import { resolveDeadlines, type RunDeadlines } from './deadlines.ts'
+import { fencedLines } from './fences.ts'
 
 export type {
   ObserveOptions,
@@ -1205,16 +1206,50 @@ export interface RelayFlag {
   restated?: number[]
 }
 
+/**
+ * Every unquoted match of a line marker in `prose`, and `prose` with those matches removed (#531).
+ *
+ * A marker line inside a fenced code block is QUOTED, not raised: a report showing a test's
+ * output, or an advisor showing the implementer a scripted reply, writes protocol lines verbatim
+ * and means none of them. So a match whose marker keyword sits on a line `fencedLines` reports
+ * is neither returned nor removed; it stays in `rest` exactly as written. Fence recognition,
+ * and why an UNCLOSED fence counts as prose, is `fencedLines`' business.
+ *
+ * The marker regex is applied to the whole prose as before, and matches are then filtered, so
+ * every unquoted match is exactly the match the marker produced before this existed. A match is
+ * judged by the line it starts on. A leading `\s*` can start it on a blank line above the
+ * keyword, but only on blank lines directly above it, and a fence line is never blank, so those
+ * are quoted exactly when the keyword's line is.
+ *
+ * The returned texts are trimmed and empties dropped; `rest` is not tidied -- each caller
+ * collapses blank lines the way it always did.
+ */
+export function liftMarkers(prose: string, marker: RegExp): { found: string[]; rest: string } {
+  const fenced = fencedLines(prose)
+  const quoted = (index: number): boolean => {
+    let line = 0
+    for (let i = 0; i < index; i++) if (prose.charCodeAt(i) === 10) line++
+    return fenced.has(line)
+  }
+  const found: string[] = []
+  for (const m of prose.matchAll(marker)) {
+    if (quoted(m.index)) continue
+    const text = m[1]?.trim()
+    if (text) found.push(text)
+  }
+  const rest = prose.replace(marker, (whole: string, ...args: unknown[]) => {
+    // `replace` passes the captures, then the offset. One capture group in every marker.
+    const offset = args[1] as number
+    return quoted(offset) ? whole : ''
+  })
+  return { found, rest }
+}
+
 /** The marker participants are told to use. Line-initial, so prose about it does not match. */
 export const FLAG_MARKER = /^\s*FLAG:\s*(.+)$/gim
 
 export function extractFlags(prose: string): string[] {
-  const out: string[] = []
-  for (const m of prose.matchAll(FLAG_MARKER)) {
-    const text = m[1]?.trim()
-    if (text) out.push(text)
-  }
-  return out
+  return liftMarkers(prose, FLAG_MARKER).found
 }
 
 /**
@@ -1228,12 +1263,7 @@ export function extractFlags(prose: string): string[] {
 export const UNANSWERED_MARKER = /^\s*UNANSWERED:\s*(.+)$/gim
 
 export function extractUnanswered(prose: string): string[] {
-  const out: string[] = []
-  for (const m of prose.matchAll(UNANSWERED_MARKER)) {
-    const text = m[1]?.trim()
-    if (text) out.push(text)
-  }
-  return out
+  return liftMarkers(prose, UNANSWERED_MARKER).found
 }
 
 /**
@@ -1260,14 +1290,11 @@ export function extractUnanswered(prose: string): string[] {
 export const NOTE_MARKER = /^[ \t]*NOTE:[ \t]*(.+)$/gim
 
 export function splitNotes(prose: string): { notes: string[]; rest: string } {
-  const notes: string[] = []
-  for (const m of prose.matchAll(NOTE_MARKER)) {
-    const text = m[1]?.trim()
-    if (text) notes.push(text)
-  }
+  const { found: notes, rest: lifted } = liftMarkers(prose, NOTE_MARKER)
   // The remainder is what the implementer receives. A note left in would read as part of the
-  // instruction, which is the pollution this exists to remove.
-  const rest = prose.replace(NOTE_MARKER, '').replace(/\n{3,}/g, '\n\n').trim()
+  // instruction, which is the pollution this exists to remove. A QUOTED note stays: it is part
+  // of what the advisor is showing the implementer, not something said to the human.
+  const rest = lifted.replace(/\n{3,}/g, '\n\n').trim()
   return { notes, rest }
 }
 
@@ -1296,12 +1323,10 @@ export function splitNotes(prose: string): { notes: string[]; rest: string } {
 export const COMMAND_MARKER = /^[ \t]*COMMAND:[ \t]*(.+)$/gim
 
 export function splitCommands(prose: string): { commands: string[]; rest: string } {
-  const commands: string[] = []
-  for (const m of prose.matchAll(COMMAND_MARKER)) {
-    const text = m[1]?.trim()
-    if (text) commands.push(text)
-  }
-  const rest = prose.replace(COMMAND_MARKER, '').replace(/\n{3,}/g, '\n\n').trim()
+  // A quoted directive is not one: it reaches the implementer as the text it was quoted in, and
+  // nothing is submitted for it.
+  const { found: commands, rest: lifted } = liftMarkers(prose, COMMAND_MARKER)
+  const rest = lifted.replace(/\n{3,}/g, '\n\n').trim()
   return { commands, rest }
 }
 
@@ -1323,8 +1348,15 @@ export type ReviewVerdict = { accepted: true } | { accepted: false; reason: stri
  */
 export function parseReviewVerdict(prose: string): ReviewVerdict {
   if (/^\s*ACCEPT\s*$/i.test(prose)) return { accepted: true }
-  const m = /^[ \t]*REJECT:[ \t]*([\s\S]+)$/im.exec(prose)
-  const reason = m?.[1]?.trim()
+  // The reason runs from the first UNQUOTED `REJECT:` to the end of the reply (#531). A
+  // `REJECT:` inside a fenced block is the reviewer quoting something -- a test's output, a
+  // fixture -- and taking the reason from there would tell the advisor the wrong thing. Only the
+  // REASON is at stake: anything that is not exactly ACCEPT still rejects, quoted or not.
+  const lines = prose.split('\n')
+  const fenced = fencedLines(prose)
+  const at = lines.findIndex((l, i) => !fenced.has(i) && /^[ \t]*REJECT:/i.test(l))
+  const reason =
+    at === -1 ? undefined : [lines[at]!.replace(/^[ \t]*REJECT:[ \t]*/i, ''), ...lines.slice(at + 1)].join('\n').trim()
   return { accepted: false, reason: reason && reason.length > 0 ? reason : prose.trim() }
 }
 
@@ -9286,10 +9318,12 @@ export class Relay {
         // and records both the question and what has been done so far. This is the distinction
         // the briefing draws between a FLAG: (a result-qualifying concern) and an UNANSWERED:
         // line (something that has to be settled before the build can proceed).
-        const questions = extractUnanswered(report.prose)
+        // One read for both halves, so the question asked and the lines cut from "Done so far"
+        // are the same lines: a QUOTED UNANSWERED: is neither, and stays in the text verbatim.
+        const { found: questions, rest: unquestioned } = liftMarkers(report.prose, UNANSWERED_MARKER)
         if (questions.length > 0) {
           const question = questions[0]!
-          const done = report.prose.replace(UNANSWERED_MARKER, '').trim().replace(/\n{3,}/g, '\n\n')
+          const done = unquestioned.trim().replace(/\n{3,}/g, '\n\n')
           const halted = await this.#halt(handle, {
             subject: { reason: 'implementer_unanswered', participant: seat.id },
             detail: `UNANSWERED: ${question}\n\nDone so far: ${done || '(nothing recorded)'}`,

@@ -18,6 +18,7 @@
  */
 
 import type { RelayMessage } from '../relay/message.ts'
+import { fencedLines } from '../relay/fences.ts'
 import type { RepoRecord } from './record.ts'
 
 export interface HandoffNarrative {
@@ -136,6 +137,10 @@ The single concrete action the replacement should take first.`
  *
  * A lazy `[\s\S]*?` bounded by `$` under the `m` flag stops at the first newline, which
  * silently truncates every section to one line. Line-walking is duller and correct.
+ *
+ * A heading inside a fenced code block is quoted, not structure (#531): an advisor showing the
+ * replacement a template, or a handoff it read, writes `## NEXT` lines it is not starting a
+ * section with. Those lines stay in the section they are quoted in, verbatim.
  */
 function sections(text: string): Record<string, string> {
   const out: Record<string, string> = {}
@@ -145,8 +150,9 @@ function sections(text: string): Record<string, string> {
     if (current) out[current] = (out[current] ? `${out[current]}\n` : '') + buf.join('\n').trim()
     buf = []
   }
-  for (const line of text.split('\n')) {
-    const heading = /^\s*#{1,4}\s*([A-Z]+)\b/.exec(line)
+  const fenced = fencedLines(text)
+  for (const [i, line] of text.split('\n').entries()) {
+    const heading = fenced.has(i) ? null : /^\s*#{1,4}\s*([A-Z]+)\b/.exec(line)
     if (heading) {
       flush()
       current = heading[1]
@@ -158,9 +164,23 @@ function sections(text: string): Record<string, string> {
   return out
 }
 
+/** The line that opens or closes a fence. Only ever tested against a line `fencedLines` reports. */
+const FENCE_DELIMITER = /^ {0,3}(`{3,}|~{3,})/
+
+/**
+ * One item per line of a list section. A fenced block's DELIMITER lines are dropped and its body
+ * lines are items like any other (#531): an advisor that writes FILES as a ``` block of paths is
+ * formatting the list, not quoting one. Dropping the body instead fails the expensive way -- the
+ * replacement is told to "read the files named above" with none named, and goes under-informed
+ * without anything saying so -- while an extra item from a block that WAS a quote fails
+ * visibly: a file that does not exist is a mismatch the replacement reports. No recorded handoff
+ * has had a fenced list either way, so this is decided on which error is cheaper.
+ */
 function bullets(block: string): string[] {
+  const fenced = fencedLines(block)
   const items = block
     .split('\n')
+    .filter((l, i) => !(fenced.has(i) && FENCE_DELIMITER.test(l)))
     .map((l) => l.replace(/^\s*[-*]\s*/, '').trim())
     .filter(Boolean)
   return items.length === 1 && /^none\.?$/i.test(items[0]!) ? [] : items
@@ -272,6 +292,13 @@ export function parseClaimedChecks(prose: string): ClaimedCheck[] {
   // Strictness about the FORMAT is what keeps a vague "looks fine" from passing, and that
   // is unchanged: the exact demanded token sequence is still required. Strictness about
   // surrounding whitespace bought nothing and cost a spurious rollback.
+  //
+  // A claim inside a fenced code block COUNTS, unlike the seat markers (#531). A replacement told
+  // to "report using exactly this format" will often put those lines in a ``` block, and skipping
+  // them would fail a working transfer and roll it back -- the spurious rollback above. The other
+  // error, a quoted claim counted as made, is the cheap one: the arbiter has observed the real
+  // exit codes, and a claim that does not match them fails. No recorded replacement reply has
+  // fenced its claims either way, so this is decided on which error is cheaper.
   const re = /CHECK\s+(\d+)\s*:\s*exit\s+(-?\d+)/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(prose))) {
