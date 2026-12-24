@@ -20,7 +20,7 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { parseDecisions, type SeatExecution, type TaskTarget } from './dispatch.ts'
+import { parseDecisions, readMilestone, type SeatExecution, type TaskTarget } from './dispatch.ts'
 
 const seat = (id: string, role = 'implementer'): SeatExecution => ({
   seat: id,
@@ -332,4 +332,87 @@ test('the legacy keyword forms are untouched by that rule', () => {
   const plain = parse('Add the tests.\nReport DONE when they pass.')
   assert.equal(plain.ok, true)
   assert.equal(plain.decisions?.[0]?.kind, 'instruct')
+})
+
+// --- #531: a fenced line is quoted instruction text, never a directive or a keyword ----------
+
+test('#531 an unaddressed instruction quoting a directive in a fence stays one unaddressed instruction', () => {
+  const reply = 'Make the fixture advisor reply with:\n\n```\n@seat implementer-2: Add the parser.\n```\n\nThen run its test.'
+  const r = parseDecisions(reply, SEATS, ROLE)
+  assert.deepEqual(r, {
+    ok: true,
+    form: 'unaddressed',
+    decisions: [{ kind: 'instruct', instruction: reply, target: ROLE }],
+  })
+})
+
+test('#531 a fenced directive inside an addressed body does not split it, and the body is sent byte-for-byte', () => {
+  const body = 'Script the advisor to reply:\n~~~\n@role reviewer: Review it.\n@seat implementer: And this.\n~~~\nThen assert both are admitted.'
+  const r = parseDecisions(`@seat implementer-2: ${body}`, SEATS, ROLE)
+  assert.ok(r.ok, JSON.stringify(r))
+  assert.equal(r.form, 'addressed')
+  assert.deepEqual(r.decisions, [{ kind: 'instruct', instruction: body, target: { kind: 'seat', seat: 'implementer-2' } }])
+  // And the quoted names are not reported as named: the reply addressed one seat.
+  const refused = parseDecisions(`@seat implementer-2: ${body}\n@seat nobody: x`, SEATS, ROLE)
+  assert.ok(!refused.ok)
+  assert.deepEqual(refused.named, [{ kind: 'seat', seat: 'implementer-2' }, { kind: 'seat', seat: 'nobody' }])
+})
+
+test('#531 fenced DONE and ESCALATE inside an addressed body are quoted text, not a mixed keyword', () => {
+  const body = 'The fixture advisor replies, in turn:\n\n```\nDONE\n```\n\n````\nESCALATE: is this in scope?\n````\n\nPin both.'
+  const r = parseDecisions(`@seat implementer: ${body}`, SEATS, ROLE)
+  assert.deepEqual(r, {
+    ok: true,
+    form: 'addressed',
+    decisions: [{ kind: 'instruct', instruction: body, target: { kind: 'seat', seat: 'implementer' } }],
+  })
+})
+
+test('#531 control: the same lines outside a fence are still a directive and still a mixed keyword', () => {
+  const split = parseDecisions('@seat implementer-2: Script it.\n@role reviewer: Review it.', SEATS, ROLE)
+  assert.ok(split.ok)
+  assert.equal(split.decisions.length, 2)
+  const unaddressedDirective = parseDecisions('Make the fixture reply with:\n@seat implementer-2: Add the parser.', SEATS, ROLE)
+  assert.ok(!unaddressedDirective.ok)
+  assert.equal(unaddressedDirective.why, 'stray_prose')
+  for (const kw of ['DONE', 'ESCALATE: is this in scope?']) {
+    const r = parseDecisions(`@seat implementer: The fixture replies:\n${kw}\nPin it.`, SEATS, ROLE)
+    assert.ok(!r.ok)
+    assert.equal(r.why, 'mixed_keyword', kw)
+  }
+  // Above the first directive as well as inside it.
+  const above = parseDecisions('DONE\n@seat implementer: x', SEATS, ROLE)
+  assert.ok(!above.ok)
+  assert.equal(above.why, 'mixed_keyword')
+})
+
+test('#531 a fenced keyword above the first directive is not a mixed keyword (it is still stray prose)', () => {
+  const r = parseDecisions('```\nDONE\n```\n@seat implementer: x', SEATS, ROLE)
+  assert.ok(!r.ok)
+  assert.equal(r.why, 'stray_prose', 'text above the first directive is still refused, for what it is')
+})
+
+test('#531 a reply that is ENTIRELY a fenced DONE or ESCALATE is an instruction, not the keyword', () => {
+  // Not changed by #531: the whole-reply checks read the start of the trimmed reply, and a fenced
+  // reply starts with its opener. Pinned so a later change to those checks has to face it.
+  for (const reply of ['```\nDONE\n```', '~~~\nESCALATE: is this in scope?\n~~~']) {
+    assert.deepEqual(parseDecisions(reply, SEATS, ROLE), {
+      ok: true,
+      form: 'unaddressed',
+      decisions: [{ kind: 'instruct', instruction: reply, target: ROLE }],
+    }, reply)
+  }
+})
+
+test('#531 control: the same whole-reply DONE and ESCALATE unfenced are the keywords', () => {
+  assert.deepEqual(parseDecisions('DONE', SEATS, ROLE), { ok: true, form: 'unaddressed', decisions: [{ kind: 'done', instruction: 'DONE' }] })
+  const esc = 'ESCALATE: is this in scope?'
+  assert.deepEqual(parseDecisions(esc, SEATS, ROLE), { ok: true, form: 'unaddressed', decisions: [{ kind: 'escalate', instruction: esc }] })
+})
+
+test('#531 a fenced MILESTONE: is not a milestone signal; unfenced, it is', () => {
+  assert.equal(readMilestone('```\nMILESTONE: the parser lands\n```'), undefined)
+  assert.equal(readMilestone('~~~\nMILESTONE\n~~~'), undefined, 'nor a malformed attempt to send one')
+  assert.deepEqual(readMilestone('MILESTONE: the parser lands'), { ok: true, detail: 'the parser lands' })
+  assert.equal(readMilestone('MILESTONE')?.ok, false)
 })
