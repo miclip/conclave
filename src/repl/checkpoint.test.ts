@@ -1103,14 +1103,11 @@ test('an interrupt at a checkpoint resolves the pause while teardown runs, and t
   assert.match(out.text(), /run ended: /, 'the closing summary must be printed before the console exits')
 })
 
-test('a pause raised during an /abort drain and resolved by /exit is named for /exit (#469)', async (t) => {
-  // The one way a second abort action meets a pause: `/abort` lands MID-TURN, so the relay has
-  // not reached its stop boundary and `#end` has not run, and a seat still in its turn comes back
-  // with a halt during the drain. #471's guard is on `#ended`, which is not set yet, so the run
-  // pauses with the abort already accepted. `/exit` at that pause is what resolves it, and a
-  // second seat still in flight keeps the run ending long enough for `/continue` to be asked.
-  // That the run pauses at all after an accepted abort is #523; when it is fixed, this setup is
-  // unreachable, the `else if` in `abortRun` goes with it, and this asserts no pause opens.
+test('a question asked during a mid-turn /abort drain opens no pause, and a later /exit does not claim one (#469, #523)', async (t) => {
+  // `/abort` lands MID-TURN, so the run has not ended when a seat still in its turn comes back
+  // with a question. Until #523 the run paused there with the abort already accepted, and this
+  // test asserted that `/exit` was named as what resolved that pause. No pause opens now. A
+  // second seat still in flight keeps the run ending long enough for the console to be asked.
   const asking = slow('alpha', 'alpha', ['ack', 'UNANSWERED: which grammar should the parser take?', 'NONE'])
   const held = slow('beta', 'beta', ['ack', DRAINED_REPORT, 'NONE'])
   asking.holdTurn = 1
@@ -1141,12 +1138,15 @@ test('a pause raised during an /abort drain and resolved by /exit is named for /
   input.write('/abort\n')
   await untilText('/abort to be acknowledged', out.text, /aborting — the run is ending/)
   asking.releaseTurn()
-  await waitFor(() => status(dir)['state'] === 'paused', { within: 10_000, describe: 'the drain to raise a pause' })
+  await untilText('the late question to be recorded', out.text, /not put to anyone \(implementer_unanswered\)/)
+  assert.ok(held.holding, 'the run must still be ending, or this is the ended-run answer')
+  assert.notEqual(status(dir)['state'], 'paused', 'the status document must not offer a decision')
   input.write('/exit\n')
   await untilText('/exit to be acknowledged', out.text, /aborting the run and stopping participants/)
   const said = await answerTo('/continue', out, input)
   assert.ok(held.holding, 'the run must still be ending, or this is the ended-run answer')
-  assert.match(said, /that pause was already resolved by \/exit, and the run is ending/, `/continue said ${JSON.stringify(said)}`)
+  assert.match(said, /no pause is open, and the run is ending: \/abort was accepted/, `/continue said ${JSON.stringify(said)}`)
+  assert.doesNotMatch(out.text(), /paused \(implementer_unanswered\)/, 'and the console never showed one')
 
   held.releaseTurn()
   await running

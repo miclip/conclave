@@ -770,7 +770,7 @@ function renderPause(p: RunPause, width: number): string {
  *
  * This used to read `pause.verdictOf.participant` instead, and that field is narrower than it
  * looks: it is set at exactly two halt sites, both `turn_incomplete`
-  * (`src/relay/relay.ts:8623` and `src/relay/relay.ts:9396`). So FOUR of the five seat-scoped
+  * (`src/relay/relay.ts:8654` and `src/relay/relay.ts:9427`). So FOUR of the five seat-scoped
  * reasons -- `rotation_candidate`, `implementer_unanswered`, `merge_blocked`, `review_blocked`
  * -- named a seat in their scope and were sampled by rank anyway, because the field the guard
  * read was empty. The scope is the field that is always populated, which is the other half of
@@ -784,16 +784,16 @@ function renderPause(p: RunPause, width: number): string {
  * pause never mentioned. The rank fallback's own comment argued it was right "only because
  * there is one of them", which is an argument for deriving the seat from the pause instead of
  * from a rank. Worse than useless on one of them: resuming an `advisor_escalated` pause sends
-  * to the ADVISOR (`src/relay/relay.ts:8981`), so the fallback measured children that were not
+  * to the ADVISOR (`src/relay/relay.ts:9012`), so the fallback measured children that were not
  * about to be sent to at all.
  *
  * What that gives up, stated rather than discovered: the `advisor_escalated` halt raised when a
-  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9314`) is
+  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9345`) is
  * conclave-scoped by design -- "the reason names who is being asked to take it, and the scope
  * follows the reason" -- yet the thing an operator wants to know there is whether THAT seat's
  * child is still writing. Under the rank fallback that seat was sampled at N=1 by coincidence
  * of being the only implementer. It is not sampled now. The pause still carries its own
-  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9325`), which is what the operator
+  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9356`), which is what the operator
  * reads;
  * what is gone is a refusal derived from a rank scan. Narrowing that halt's scope, if the
  * refusal is wanted back, is a change to the halt site rather than to this guard.
@@ -1698,25 +1698,21 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * printed. Recording `ending` and waking here is what makes the three paths agree.
    *
    * The first action to end a run keeps its name: a later `/exit` during an `/abort` teardown
-   * does not rewrite which action was accepted. The exception is a later action that itself
-   * resolves a pause, which is reachable: an `/abort` accepted MID-TURN has not reached the relay's
-   * stop boundary, so `#end` has not run and #471's guard (on `#ended`) does not apply, and a seat
-   * still in its turn can halt during the drain. The run pauses with the abort already accepted,
-   * and the `/exit` or interrupt at that pause is what resolved it, so it is named. That the run
-   * can pause there at all is #523.
+   * does not rewrite which action was accepted. There is no later pause for it to resolve
+   * instead: once an abort is accepted the relay opens none, whether the abort came at a pause
+   * (#471) or mid-turn (#523).
    */
   const abortRun = (
     handle: RunHandle,
     detail: string,
     by: string,
-    announce?: (at: { atPause: boolean; already: boolean }) => void,
+    announce?: (already: boolean) => void,
   ): Promise<RunOutcome> => {
     const atPause = handle.state === 'paused'
     const already = ending?.handle === handle
     if (!already) ending = { handle, resolvedPause: atPause, by }
-    else if (atPause) ending = { handle, resolvedPause: true, by }
     // Before `abort()`, so the acknowledgement is on screen ahead of anything the abort prints.
-    announce?.({ atPause, already })
+    announce?.(already)
     const ended = handle.abort(detail)
     // `abort` has released the pause by the time it returns its promise, so the pause loop goes
     // now. Left until the run ended, it kept `paused` in the status document throughout.
@@ -2876,7 +2872,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2929`, `src/repl/session.ts:2964`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2925`, `src/repl/session.ts:2960`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -2969,8 +2965,8 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       if (!run) return void write(dim('  nothing is running — /exit to leave'))
       // Said before anything is awaited. The abort waits for every turn in flight, which can be
       // minutes, and a silent wait looks exactly like a line that never arrived (#464).
-      await abortRun(run, rest || 'aborted by the operator', '/abort', ({ atPause, already }) => {
-        write(already && !atPause ? '  already aborting — the run is ending' : '  aborting — the run is ending')
+      await abortRun(run, rest || 'aborted by the operator', '/abort', (already) => {
+        write(already ? '  already aborting — the run is ending' : '  aborting — the run is ending')
         write(dim('  any turn already in flight has to finish first, so this may take a while'))
       })
       return

@@ -5401,7 +5401,9 @@ export class Relay {
     // seats still drain. That is what the unattended run already does with a second halt in the
     // drain.
     //
-    // THAT PARAGRAPH IS REASONED, NOT PROVED, and it is said here rather than left to be found:
+    // THAT PARAGRAPH IS REASONED, NOT PROVED, FOR THIS GUARD -- the already-ended one (#471, #480),
+    // which returns `first`. The mid-turn abort guard further down (#523) is a different guard, and
+    // its return is pinned by a test. Said here rather than left to be found:
     // returning `undefined` from this guard instead of `first` leaves every test green, including
     // the three #471 tests in `concurrentDispatch.test.ts`. The drain in those cases ends by
     // another route -- the loop reads the stop at its own points -- so nothing observable
@@ -5475,11 +5477,40 @@ export class Relay {
     // above). It is kept so a handle that broke it would still end the run rather than return
     // `undefined`, which a call site would read as "resumed".
     if (handle?.state === 'ended') return handle.outcome ?? this.#end('stopped')
+    // An abort accepted MID-TURN (#523). `abort()` with no pause open only sets
+    // `#runStopRequested`: `#end` runs when the loop next reads it, and a seat's turn can come
+    // back and halt before that. Neither guard above sees that run, because it has not ended. Its
+    // note therefore says the run is ENDING, where #471's says it had ended.
+    //
+    // The return is an outcome for the reason given at #471's guard, and here it IS pinned:
+    // returning `undefined` integrates the asking seat's turn and routes its question to the
+    // advisor as a report, and the #523 question test fails. `draining`, as at the abort below: other seats
+    // may still be in a turn, and finishing the stream here would refuse their events (#464).
+    const endingByAbort = (): RunOutcome | undefined => {
+      if (!this.#runStopRequested) return undefined
+      this.#record({
+        from: 'orchestrator',
+        fromRank: 'human',
+        to: [],
+        kind: 'note',
+        text: `not put to anyone (${reason}), an abort was accepted and the run is ending: ${p.detail}`,
+      })
+      return this.#end('stopped', undefined, true)
+    }
+    // Asked BEFORE the reading below as well as after it. The later check alone would open no
+    // pause either; this one is what keeps an ending run from sampling a child nobody will be
+    // asked about, and from waiting on that sample. Pinned by the #523 no-measurement test.
+    const ending = endingByAbort()
+    if (ending) return ending
 
     const measured =
       handle && p.liveness
         ? await this.#measureLiveness(p.liveness.participant, p.liveness.emittedBefore, { count: 0 })
         : undefined
+    // Asked again, because the reading above is awaited and an abort can be accepted during it.
+    // Nothing from here to `pauseAt` awaits, so this answer cannot go stale.
+    const endingSince = endingByAbort()
+    if (endingSince) return endingSince
     if (handle && p.latch) {
       if (measured && this.#incompleteAnswered(p.latch, measured.reading)) {
         this.#suppressedIncomplete(p.latch, measured, p.detail)
@@ -5786,7 +5817,7 @@ export class Relay {
       else if (!shouldWait && offered !== -1) pause.options.splice(offered, 1)
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2907`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2903`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -9460,7 +9491,10 @@ export class Relay {
         // not take another turn", and `rotation.test.ts`'s "the operator populations reach the
         // printed status surfaces distinguishably" (#75). Two, counted by running them: the other
         // #75 tests in that file rotate without ending the run, so they never reach this line.
-        const endedBefore = this.#ended
+        //
+        // An abort accepted mid-turn counts as ended before (#523). The run has not ended yet, but
+        // it was going to whatever this assessment said, so the completed turn is still integrated.
+        const endedBefore = this.#ended || this.#runStopRequested
         const rotated = await this.#considerRotation(seat, report.prose, handle)
         if (rotated && !endedBefore) {
           closing ??= { kind: 'outcome', outcome: rotated }
