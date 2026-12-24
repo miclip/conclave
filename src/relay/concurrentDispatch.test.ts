@@ -34,6 +34,7 @@ import { listSessions, recordSession } from '../workspace/sessionRecord.ts'
 import { advisorTurnsLeftNotice, type Ceilings } from './guardrails.ts'
 import type { RelayEvent } from './observe.ts'
 import { Relay } from './relay.ts'
+import type { RunHandle } from './run.ts'
 
 /** One agent per fake session, so a seat's id and the child behind it stay distinguishable. */
 function registryOf(sessions: Record<string, FakeRotationSession>): AgentRegistry {
@@ -1041,6 +1042,230 @@ test('a rotation candidate from a seat drained after an abort is recorded, and t
   assert.deepEqual([end.reason, end.detail], ['stopped', 'enough'])
 })
 
+
+// ---------------------------------------------------------------------------
+// An abort accepted MID-TURN, with no pause open (#523).
+//
+// #471's cases abort at a pause, which settles the outcome at once. With no pause to release,
+// `abort()` only asks the loop to stop: the run is still `running` and has no outcome until the
+// loop next reads that request, and the held seat's turn comes back BEFORE it does. So the
+// condition arrives on a run that is ending and has not ended, and its record has to say that.
+// ---------------------------------------------------------------------------
+
+/** Alpha held in the run's first working turn, an abort accepted there, then alpha's reply let go. */
+async function abortMidTurn(t: TestContext, reply: string) {
+  const { relay, lead, alpha } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Write the parser.', 'Noted.', 'DONE'], 8, {
+    seatReplies: { alpha: ['ack', reply, 'NONE', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1 // Turn 0 is the briefing.
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its first working turn', () => alpha.holding)
+  const leadBefore = lead.received.length
+
+  // Settled into a value: `abort()` REJECTS if the run pauses, which is the defect, and the
+  // assertion on the pause below says so better than an unhandled rejection would.
+  const aborting = run.abort('enough').then(
+    (outcome) => ({ outcome }),
+    (error: unknown) => ({ error }),
+  )
+  assert.equal(run.state, 'running', 'precondition: accepted mid-turn, so nothing has ended yet')
+  assert.equal(relay.outcome, undefined, 'precondition: and no outcome is settled, unlike an abort at a pause')
+
+  // Asked for before the turn is let go, so it resolves with the FIRST pause this run ever has,
+  // or with `undefined` once the run ends without one.
+  const everPaused = run.untilPause()
+  alpha.releaseTurn()
+  const pause = await everPaused
+  assert.equal(pause, undefined, `no pause may open once an abort is accepted; got ${pause?.reason}: ${pause?.detail}`)
+  const settled = await aborting
+  assert.ok('outcome' in settled, `the abort must resolve; it rejected with ${'error' in settled ? String(settled.error) : ''}`)
+  assert.equal(settled.outcome.reason, 'stopped', 'the abort is what ends the run')
+  assert.equal(run.state, 'ended')
+  await waitFor('the subscription to end', seen.finished)
+  assert.equal(seen.events.some((e) => e.type === 'pause'), false, 'nobody is shown a pause')
+  assert.equal(relay.log.some((m) => m.text.startsWith('paused (')), false, 'and none is logged')
+  assertDrainedThenEnded(seen.events, 0)
+  return { relay, toLead: lead.received.slice(leadBefore) }
+}
+
+/** Notes saying a condition was put to nobody, whatever they give as the reason. */
+function notPutNotes(relay: Relay): string[] {
+  return relay.log.filter((m) => m.kind === 'note' && /not (been )?put/i.test(m.text)).map((m) => m.text)
+}
+
+test('a question from the seat an abort was accepted under is recorded and opens no pause (#523)', async (t) => {
+  const { relay, toLead } = await abortMidTurn(t, 'UNANSWERED: which parser should I write?')
+
+  const late = notPutNotes(relay)
+  assert.equal(late.length, 1, `one note records the late question; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(late[0]!, /implementer_unanswered/)
+  assert.match(late[0]!, /which parser should I write\?/, 'carrying the condition\'s own detail')
+  // What was true when it arrived: an abort had been accepted, and the run was ending.
+  assert.match(late[0]!, /abort/i, 'it names the abort')
+  assert.match(late[0]!, /accepted/i, 'as accepted')
+  assert.match(late[0]!, /\bending\b/i, 'and the run as ending')
+  assert.doesNotMatch(late[0]!, /after the run (had )?ended/i, 'the run had not ended when this arrived')
+
+  // What `#halt` RETURNS, observed. An outcome means "this completion stops here"; `undefined`
+  // means "an operator resumed", and the loop would then grade and integrate the turn and route
+  // the question to the advisor as an ordinary report. The control below does all of that.
+  assert.deepEqual(
+    relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
+    [['seat-alpha', 'reported']],
+    'the completion stops at the question rather than carrying on as if it had been answered',
+  )
+  assert.deepEqual(toLead, [], 'and the question is not routed to the advisor as a report')
+})
+
+test('a plain reply from the seat an abort was accepted under drains and ends the run (#523, control)', async (t) => {
+  const { relay, toLead } = await abortMidTurn(t, 'Wrote it.')
+  assert.deepEqual(notPutNotes(relay), [], 'there was no condition to record')
+  assert.deepEqual(
+    relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
+    [['seat-alpha', 'complete']],
+    'an ordinary completion is still graded and integrated',
+  )
+  assert.equal(toLead.length, 1)
+  assert.match(toLead[0]!, /Wrote it\./, 'and its report still reaches the advisor')
+})
+
+test('a question after a mid-turn abort leaves the stream open for the other seat still working (#523)', async (t) => {
+  const { relay, alpha, beta } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Ask something.\n@seat seat-beta: Slow work.', 'DONE', 'DONE'], 8, {
+    seatReplies: { alpha: ['ack', 'UNANSWERED: which parser should I write?', 'NONE'], beta: ['ack', 'BETA FINISHED', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1
+  beta.holdTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('both seats to be in their working turns', () => alpha.holding && beta.holding)
+  const aborting = run.abort('enough')
+  alpha.releaseTurn()
+  await waitFor('the late question to be recorded', () => notPutNotes(relay).length > 0)
+  assert.ok(beta.holding, 'beta must still be in its turn, or there is nothing to drain')
+  assert.equal(seen.events.some((e) => e.type === 'run_end'), false, 'the run is not over while a seat is working')
+
+  beta.releaseTurn()
+  assert.equal((await aborting).reason, 'stopped')
+  await waitFor('the subscription to end', seen.finished)
+  assert.equal(seen.events.filter((e) => e.type === 'run_end').length, 1)
+  assert.equal(seen.events.at(-1)?.type, 'run_end')
+  assert.equal(relay.droppedAfterEnd, 0, 'nothing the draining seat said was refused')
+  assert.deepEqual(lostTurnNotes(relay), [])
+  assert.deepEqual(
+    relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
+    [
+      ['seat-alpha', 'reported'],
+      ['seat-beta', 'complete'],
+    ],
+  )
+})
+
+test('an abort accepted while a halt is measuring the child opens no pause (#523)', async (t) => {
+  // `#halt` awaits a liveness reading before it opens the pause, so an abort can be accepted
+  // after the halt began. The reading is where this test accepts it.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['Write the parser.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'Half of it.', 'NONE'])
+  alpha.childPid = process.pid
+  alpha.endTurn = {
+    index: 1,
+    verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+  }
+  let run: RunHandle | undefined
+  let aborting: Promise<unknown> | undefined
+  let stateAtReading: string | undefined
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    maxAdvisorTurns: 8,
+    liveness: async () => {
+      stateAtReading ??= run?.state
+      aborting ??= run?.abort('enough').catch((e: unknown) => e)
+      throw new Error('no reading: only the moment it is asked for matters here')
+    },
+  })
+  t.after(() => relay.stop())
+  const seen = follow(relay)
+  run = relay.start('Keep the work moving.')
+  const pause = await run.untilPause()
+  assert.ok(aborting, 'precondition: the reading was taken, so the abort landed inside the halt')
+  assert.equal(stateAtReading, 'running', 'precondition: and before any pause was open')
+  assert.equal(pause, undefined, `no pause may open once an abort is accepted; got ${pause?.reason}`)
+  await waitFor('the subscription to end', seen.finished)
+  assert.equal(run.outcome?.reason, 'stopped')
+  assert.equal(notPutNotes(relay).length, 1)
+  assert.equal(relay.log.some((m) => m.text.startsWith('paused (')), false, 'and none is logged')
+})
+
+test('a halt raised after a mid-turn abort does not measure the child (#523)', async (t) => {
+  // The other side of the test above: the abort is accepted BEFORE the halt begins. Checking only
+  // after the reading would open no pause either, but it would first sample a child nobody is
+  // going to be asked about, and hold the ending up for as long as that takes.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['Write the parser.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'Half of it.', 'NONE'])
+  alpha.childPid = process.pid
+  alpha.holdTurn = 1
+  alpha.endTurn = {
+    index: 1,
+    verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+  }
+  let readings = 0
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    maxAdvisorTurns: 8,
+    liveness: async () => {
+      readings += 1
+      throw new Error('no reading: only whether one is asked for matters here')
+    },
+  })
+  t.after(() => relay.stop())
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its working turn', () => alpha.holding)
+  const everPaused = run.untilPause()
+  const aborting = run.abort('enough')
+  assert.equal(readings, 0, 'precondition: nothing has been measured yet')
+  alpha.releaseTurn()
+  assert.equal(await everPaused, undefined)
+  assert.equal((await aborting).reason, 'stopped')
+  // The halt was reached, and it is one that carries a reading: the test above has the same
+  // verdict and does take one. Without this, zero readings could mean nothing halted.
+  const late = notPutNotes(relay)
+  assert.equal(late.length, 1)
+  assert.match(late[0]!, /turn_incomplete/)
+  assert.equal(readings, 0, 'no liveness reading is taken for a halt that is put to nobody')
+})
+
+test('a rotation candidate after a mid-turn abort is recorded, and its completed work is still integrated (#523)', async (t) => {
+  const { relay, alpha } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Write the parser.', 'Noted.', 'DONE'], 8, {
+    checks: ['exit 0'],
+    seatReplies: { alpha: ['ack', 'Wrote it.', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1
+  alpha.compactOnTurn = 1
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its working turn', () => alpha.holding)
+  const everPaused = run.untilPause()
+  const aborting = run.abort('enough')
+  alpha.releaseTurn()
+  assert.equal(await everPaused, undefined)
+  assert.equal((await aborting).reason, 'stopped')
+  const late = notPutNotes(relay)
+  assert.equal(late.length, 1)
+  assert.match(late[0]!, /rotation_candidate.*seat-alpha compacted/s)
+  // As #471's drain does it: the turn COMPLETED, and the candidate is about its session.
+  assert.deepEqual(
+    relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
+    [['seat-alpha', 'complete']],
+  )
+})
 
 // The other way a run is already over when a drained seat comes back (#480).
 //
