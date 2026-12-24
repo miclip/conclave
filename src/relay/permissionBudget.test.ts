@@ -63,6 +63,42 @@ function repo(t: TestContext): string {
   return dir
 }
 
+/**
+ * A scratch repo for a test that starts a relay, with the relay's shutdown registered FIRST.
+ *
+ * node:test runs `t.after` hooks in registration order, and `tempDir` registers the directory's
+ * removal when `repo(t)` creates it. A `t.after(() => relay.stop())` written after `repo(t)` --
+ * which is how every relay test here used to end -- therefore stopped the relay after its
+ * directory was gone, and a stop that writes (the recorder's last status) wrote into nothing:
+ * `could not write session status ... ENOENT`, from a test that passed (#527). Registered before
+ * the directory exists, the shutdown runs first and the removal after it.
+ *
+ * `relay` and `recording` hand the fixture what to shut down, and return it unchanged. The
+ * relay is stopped before the recording is closed, because stopping is what produces the last
+ * thing the recording writes. Neither is tolerated failing: a rejection fails the test.
+ */
+function relayFixture(t: TestContext): {
+  dir: string
+  relay: (r: Relay) => Relay
+  recording: <R extends { close(): Promise<void> }>(r: R) => R
+} {
+  let relay: Relay | undefined
+  let recording: { close(): Promise<void> } | undefined
+  t.after(async () => {
+    await relay?.stop()
+    await recording?.close()
+  })
+  const dir = repo(t)
+  return {
+    dir,
+    relay: (r) => (relay = r),
+    recording: (r) => {
+      recording = r
+      return r
+    },
+  }
+}
+
 function registryOf(queues: Record<string, AgentSession[]>): AgentRegistry {
   const r = new AgentRegistry()
   for (const [agent, sessions] of Object.entries(queues)) {
@@ -310,7 +346,8 @@ test('the pause hold is the one the pause path uses', async () => {
 test('a run kept waiting at a permission prompt is not ended by the budget it did not spend', async (t) => {
   // The reported shape. The implementer's first working turn stops at a Bash prompt for 29
   // minutes, under a ten-minute ceiling, and the run must still do all of its work and end on it.
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', ['Do it.', 'Keep going.', 'DONE'])
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
@@ -321,12 +358,11 @@ test('a run kept waiting at a permission prompt is not ended by the budget it di
     clock.advance(MINUTE)
   }
   impl.holdTurn = 1
-  const relay = await relayOf(dir, advisor, impl, {
+  const relay = fx.relay(await relayOf(dir, advisor, impl, {
     now: clock.now,
     maxAdvisorTurns: 8,
     ceilings: { maxDurationMs: 10 * MINUTE },
-  })
-  t.after(() => relay.stop())
+  }))
 
   const run = relay.start('Keep the work moving.')
   await until(() => impl.holding, 'the implementer was sent work and is holding its turn')
@@ -365,7 +401,8 @@ test('the ceiling still fires on a run that prompts, and quotes active time only
   // long. The prompt is answered after an hour; the work after it is twelve minutes under a
   // ten-minute ceiling; the ceiling fires at the next boundary and the figure it quotes is the
   // active reading, without the hour.
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', endlessly('Keep going'))
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
@@ -374,12 +411,11 @@ test('the ceiling still fires on a run that prompts, and quotes active time only
     clock.advance(4 * MINUTE)
   }
   impl.holdTurn = 1
-  const relay = await relayOf(dir, advisor, impl, {
+  const relay = fx.relay(await relayOf(dir, advisor, impl, {
     now: clock.now,
     maxAdvisorTurns: 50,
     ceilings: { maxDurationMs: 10 * MINUTE },
-  })
-  t.after(() => relay.stop())
+  }))
 
   const run = relay.start('Keep the work moving.')
   await until(() => impl.holding, 'the implementer is holding its turn')
@@ -405,13 +441,13 @@ test('a prompt answered in the child rather than here is released by the turn en
   // `turn_end` is the honest boundary for the request (see `#trackPermission`), so it is the
   // boundary for the hold too. Left open past it, a prompt answered at the child's own terminal
   // would deduct the rest of the run from the ceiling.
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', ['Do it.', 'Keep going.', 'DONE'])
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
   impl.holdTurn = 1
-  const relay = await relayOf(dir, advisor, impl, { now: clock.now, maxAdvisorTurns: 8 })
-  t.after(() => relay.stop())
+  const relay = fx.relay(await relayOf(dir, advisor, impl, { now: clock.now, maxAdvisorTurns: 8 }))
 
   const run = relay.start('Keep the work moving.')
   await until(() => impl.holding, 'the implementer is holding its turn')
@@ -434,7 +470,8 @@ test('a prompt the retired session was standing at leaves with it when the seat 
   // pins that line by holding the replacement's first turn open: with nothing else able to
   // close the interval, `pausedMs` growing after `/continue` is the retired seat's prompt
   // still charged to a run that is working.
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', ['Do the first thing.', HANDOFF, 'Do the second thing.', 'DONE'])
   const old = new FakeRotationSession('old', 'claude', ['ack', 'Did the first thing.'])
@@ -442,8 +479,7 @@ test('a prompt the retired session was standing at leaves with it when the seat 
   old.compactOnTurn = 1
   // Index 0 is the audition; 1 is the first turn of real work after promotion.
   fresh.holdTurn = 1
-  const relay = await rotatableRelayOf(dir, advisor, [old, fresh], { now: clock.now })
-  t.after(() => relay.stop())
+  const relay = fx.relay(await rotatableRelayOf(dir, advisor, [old, fresh], { now: clock.now }))
 
   const run = relay.start('Keep the work moving.')
   const settled = await run.settled()
@@ -476,13 +512,13 @@ test('a prompt the retired session was standing at leaves with it when the seat 
 // ---------------------------------------------------------------------------------------
 
 test('the request is in the routing log before the decision, with seat, tool, command and time', async (t) => {
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
   impl.holdTurn = 1
-  const relay = await relayOf(dir, advisor, impl, { now: clock.now, maxAdvisorTurns: 8 })
-  t.after(() => relay.stop())
+  const relay = fx.relay(await relayOf(dir, advisor, impl, { now: clock.now, maxAdvisorTurns: 8 }))
 
   const run = relay.start('Keep the work moving.')
   await until(() => impl.holding, 'the implementer is holding its turn')
@@ -519,28 +555,29 @@ test('a bypassed seat that emits permission_requested keeps the clock running an
   // harness answered before anyone could be asked. So the relay must not read it as a seat at a
   // dialog -- which is what made `status` say the run was blocked, and what would have deducted
   // the seat's working time from `--max-minutes` once #315 charged prompts to the clock.
-  const dir = repo(t)
+  const fx = relayFixture(t)
+  const dir = fx.dir
   const clock = clockFrom()
   const advisor = new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE'])
   const impl = new FakeRotationSession('impl', 'claude', endlessly('Did step'))
   impl.holdTurn = 1
-  const relay = await relayOf(dir, advisor, impl, {
+  const relay = fx.relay(await relayOf(dir, advisor, impl, {
     now: clock.now,
     maxAdvisorTurns: 8,
     bypassed: ['implementer'],
-  })
-  t.after(() => relay.stop())
+  }))
   // The status document, as `conclave status --json` would read it: `blocked` is DERIVED there
   // from `participants[].awaitingPermission`, so the roll-up is asserted off the same document.
-  const recording = recordSession(relay, {
-    repoRoot: dir,
-    id: 'bypass',
-    goal: 'Keep the work moving.',
-    front: 'session',
-    startedAt: Date.now(),
-    build: 'test',
-  })
-  t.after(() => recording.close())
+  fx.recording(
+    recordSession(relay, {
+      repoRoot: dir,
+      id: 'bypass',
+      goal: 'Keep the work moving.',
+      front: 'session',
+      startedAt: Date.now(),
+      build: 'test',
+    }),
+  )
 
   const run = relay.start('Keep the work moving.')
   await until(() => impl.holding, 'the implementer is holding its turn')
