@@ -123,9 +123,10 @@ function busyImplementer(id: string, agent: string): FakeRotationSession {
  * Instructions the implementer was dispatched under `--rounds n`, via the given command.
  *
  * The implementer's first `send` is its briefing, which no advisor turn paid for; everything
- * after it is one dispatch, and one dispatch is one advisor turn. Counting on the implementer
- * rather than the advisor is the sharper measure: the advisor is asked once BEFORE the loop
- * starts, so its own tally is off by one from the thing being bounded.
+ * after it is one dispatch, and one dispatch is one advisor turn. Counting dispatches measures
+ * the bound as work bought. The advisor's own tally is now the same number -- it used to be one
+ * higher, because the last report was handed over on a turn past the budget and its reply was
+ * never read (#537) -- and `advisorBudget.test.ts` pins that count directly.
  */
 async function dispatchesUnder(t: TestContext, command: 'relay' | 'session', n: number): Promise<number> {
   const dir = repo(t)
@@ -479,33 +480,36 @@ test('the warning arrives on the turn before the last, counted as the turn the r
 })
 
 /**
- * A re-ask is not a turn, and must not be counted as one.
+ * A re-ask IS a turn, and is counted as one (#537).
  *
- * A reply that was only a NOTE is asked again for the instruction that goes with it, inside the
- * same advisor turn and at no cost to the bound. If that re-ask carried the next turn's count
- * the advisor would be told it was on its last turn while it still had two, and would hand over
- * a turn early -- the exact failure the threshold exists to prevent, produced by the fix for it.
+ * A reply that was only a NOTE is asked again for the instruction that goes with it. This test
+ * used to pin the opposite convention -- the re-ask as part of the same advisor turn, "at no cost
+ * to the bound" -- and that convention is what let the budget detail lie: the advisor's session
+ * starts a turn for the re-ask like any other, so a run bounded at 2 could take three and still
+ * report "2 of a maximum 2". Changed deliberately. The budget counts what the advisor is actually
+ * asked, so the re-ask carries the count of the exchange it IS, and the report handover after it
+ * is the third exchange of two and is not taken.
  */
-test("a re-ask inside an advisor turn carries that turn's count, not the next turn's", async (t) => {
+test('a re-ask inside an advisor turn is an advisor turn of its own, and is counted as one', async (t) => {
   const prompts = await advisorPromptsAt(t, 2, ['NOTE: worth recording.', ...Array.from({ length: 8 }, (_, i) => `Do step ${i + 1}.`)])
   const reask = prompts.find((p) => /Your note is recorded for the operator/.test(p))
   assert.ok(reask, 'the note-only reply must have been re-asked for an instruction')
 
-  const turnOne = advisorTurnsLeftNotice(1, 2)
-  assert.notEqual(turnOne, '', 'the fixture is only meaningful if turn 1 of 2 is inside the threshold')
-  assert.ok(reask.includes(turnOne), 'the re-ask belongs to advisor turn 1, so it must carry turn 1 of 2')
-  assert.ok(!reask.includes(advisorTurnsLeftNotice(2, 2)), 'and must not have advanced the count by re-asking')
+  const second = advisorTurnsLeftNotice(2, 2)
+  assert.notEqual(second, '', 'the fixture is only meaningful if turn 2 of 2 is inside the threshold')
+  assert.ok(reask.includes(second), 'the re-ask is the second advisor exchange, so it must be told it is the last')
+  assert.ok(!reask.includes(advisorTurnsLeftNotice(1, 2)), 'and must not be offered the count of the turn the note already spent')
+  assert.equal(prompts.length, 2, `the opening and the re-ask are the two turns; nothing may follow: ${JSON.stringify(prompts.map((p) => p.slice(0, 60)))}`)
 })
 
 /**
- * WHICH turn a re-ask belongs to is not one answer for all four of them (#190).
+ * WHICH turn a re-ask is counted as: the advisor exchange it actually is (#190, #537).
  *
- * Three of the four re-asks end with a bare `continue`, which goes round the labelled `advisor`
- * loop and increments the counter BEFORE the reply they fetched is read -- so those replies are
- * spent on `advisorTurn + 1`. The fourth, the NOTE-only re-ask, falls through and is read inside
- * the same iteration, so it is spent on `advisorTurn`. Reading them all as "the same turn" put
- * three of them one turn behind, which on a two-turn threshold is the difference between an
- * advisor being told to plan a hand-over and being told it has one more turn than it has.
+ * Every re-ask is an exchange with the advisor, and since #537 the count is of exchanges, not of
+ * iterations of the `advisor` loop: the notice a re-ask carries is for the exchange it will be
+ * answered as. These re-asks were once read as "the same turn" as the reply that caused them,
+ * which put them one turn behind -- on a two-turn threshold the difference between an advisor
+ * being told to plan a hand-over and being told it has one more turn than it has.
  *
  * Every bound here is 2 and every halt lands on advisor turn 1, so the two sentences are BOTH
  * in range and the wrong count is a different sentence rather than an absent one: an off-by-one

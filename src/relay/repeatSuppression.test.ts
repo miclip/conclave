@@ -547,3 +547,36 @@ function tempRepo(t: TestContext): string {
   execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: dir, stdio: 'ignore' })
   return dir
 }
+
+// ─── on the last advisor turn (#537) ─────────────────────────────────────────
+
+test('a repeat suppressed on the last advisor turn is not re-asked: the run ends on the budget', async () => {
+  // Bound 2. Exchange 1 dispatches INSTRUCTION; exchange 2 hands its report over and is the one
+  // reconstructed into the same instruction, which is suppressed. The re-ask for a new one would
+  // be exchange 3 of 2, so it is not taken -- before #537 it was, and its reply was never read.
+  const INSTRUCTION = 'Do it.'
+  const advisor = reconstructedAdvisor(
+    [INSTRUCTION, 'never arrives', 'Do something else.', 'DONE'],
+    2,
+    [INSTRUCTION],
+    'never arrives',
+    60_000,
+  )
+  const impl = new FakeSession('worker', 'impl', ['ack', 'new work'])
+  const relay = await startRelay(registryWith({ leader: advisor, worker: impl }), process.cwd(), { maxAdvisorTurns: 2 })
+  const outcome = await relay.run('a goal')
+  await relay.stop()
+
+  assert.ok(
+    relay.log.some((m) => m.kind === 'note' && m.text.includes('suppressed instruction')),
+    `the repeat must have been suppressed, which is the site under test:\n${NO_SUPPRESSION(relay)}`,
+  )
+  assert.equal(outcome.reason, 'budget', `the run must end on the budget: ${outcome.reason} — ${outcome.detail}`)
+  assert.equal(
+    advisor.received.length,
+    2,
+    `no re-ask may follow the last advisor turn:\n` + advisor.received.map((m, i) => `[${i}] ${m.slice(0, 120)}`).join('\n'),
+  )
+  assert.ok(!impl.received.some((m) => m.includes('Do something else.')), 'nothing the advisor could write after it may be dispatched')
+  assert.match(outcome.detail ?? '', /advisor turn budget spent: 2 of a maximum 2/)
+})

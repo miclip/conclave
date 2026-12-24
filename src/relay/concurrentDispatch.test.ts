@@ -567,6 +567,12 @@ for (const kase of [
     turns: 1,
     ceilings: undefined,
     reason: 'budget',
+    // Integrated and NOT routed (#537). The budget is a ceiling on advisor exchanges, so the
+    // reports that come back while it drains reach no advisor -- handing them over was the
+    // max+1th turn every budget-ended run took, its reply read by nobody. The work is still
+    // graded and integrated, which is what "drains" promises; the record says the report went
+    // unread instead of `complete` claiming it was routed.
+    routed: false,
   },
   {
     what: 'a turn ceiling',
@@ -576,6 +582,7 @@ for (const kase of [
     // carries the first report back — so it is checked while alpha is still mid-turn.
     ceilings: { maxTurns: 6 },
     reason: 'ceiling',
+    routed: true,
   },
   {
     what: 'an advisor escalation',
@@ -583,6 +590,7 @@ for (const kase of [
     turns: 8,
     ceilings: undefined,
     reason: 'escalated',
+    routed: true,
   },
 ] as const) {
   test(`${kase.what} stops admission and drains the seat still working`, async (t) => {
@@ -597,14 +605,29 @@ for (const kase of [
       assert.equal(outcome.reason, kase.reason, 'the run must end for the reason under test')
 
       // The seat that was still working finished, and every fact about it was recorded.
+      const settledAs = kase.routed ? 'complete' : 'reported'
       assert.deepEqual(
         relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
         [
-          ['seat-alpha', 'complete'],
-          ['seat-beta', 'complete'],
+          ['seat-alpha', settledAs],
+          ['seat-beta', settledAs],
         ],
         'a turn already sent must be graded and integrated rather than abandoned',
       )
+      assert.ok(
+        relay.tasks().every((e) => e.runtime.integratedAt !== undefined),
+        'every drained turn must have been integrated, routed to the advisor or not',
+      )
+      if (!kase.routed) {
+        // Each report the drain brought back is noted as unread, by seat -- the record's account
+        // of why these two tasks never became `complete`.
+        for (const seat of ['seat-alpha', 'seat-beta']) {
+          assert.ok(
+            relay.log.some((m) => m.kind === 'note' && m.text.startsWith(`the advisor did not read ${seat}'s report (msg `)),
+            `${seat}'s drained report must be recorded as unread: ${JSON.stringify(relay.log.filter((m) => m.kind === 'note').map((m) => m.text))}`,
+          )
+        }
+      }
       // And its report reached the advisor, which is the half that makes the work usable.
       assert.ok(
         relay.log.some((m) => m.kind === 'report' && m.from === 'seat-alpha' && /ALPHA FINISHED/.test(m.text)),
