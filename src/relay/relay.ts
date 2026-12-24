@@ -598,11 +598,11 @@ export interface RelayOptions {
   /**
    * Advisor turns before the relay stops and hands back to the human.
    *
-   * One advisor turn is one pass of the dispatcher: the advisor's standing reply is read as
-   * assignment decisions, at most one task is admitted, and that task runs to a graded verdict
-   * and a released seat before the advisor is asked again. Counting advisor turns is what the
-   * bound has always measured; it is named for that now rather than for the exchange shape it
-   * used to be described by.
+   * One advisor turn is one EXCHANGE with the advisor: a prompt sent and a reply received,
+   * the opening briefing included. Not one pass of the dispatcher -- a pass can ask the advisor
+   * twice (a NOTE-only reply is re-asked inside it), and counting passes let a run take more
+   * advisor turns than its budget detail said it had (#537). No exchange is taken once this many
+   * have been; what one would have carried is recorded as unread or undelivered instead.
    */
   maxAdvisorTurns?: number
   /**
@@ -5007,6 +5007,14 @@ export class Relay {
    */
   #pendingRaw = new Map<string, string[]>()
   /**
+   * The routing-log `seq` of each queued human message, per participant, in queue order.
+   *
+   * So a message that never reaches its recipient can be CITED when the run says so (#537):
+   * the text alone does not tell an operator which of several identical lines was lost, and the
+   * routing log is where they will go to look.
+   */
+  #pendingSeqs = new Map<string, number[]>()
+  /**
    * Seats the human has addressed BY NAME, at any point in the run.
    *
    * Naming a seat is giving it work, whether or not the advisor ever does, so the DONE branch
@@ -5069,6 +5077,7 @@ export class Relay {
       const raw = this.#pendingRaw.get(id) ?? []
       raw.push(text)
       this.#pendingRaw.set(id, raw)
+      this.#pendingSeqs.set(id, [...(this.#pendingSeqs.get(id) ?? []), m.seq])
     }
     return m
   }
@@ -5086,10 +5095,11 @@ export class Relay {
       `I have seen both my earlier restricted instruction (#${originSeq}) and the advisor's ` +
       `instruction to reverse it, and I am allowing the advisor's instruction to proceed. ` +
       `This is my decision with both in view, not the advisor overriding me.`
-    this.#record({ from: 'human', fromRank: 'human', to: [participantId], kind: 'constraint', text })
+    const m = this.#record({ from: 'human', fromRank: 'human', to: [participantId], kind: 'constraint', text })
     const queue = this.#pending.get(participantId) ?? []
     queue.push(envelope({ from: 'human', fromRank: 'human', kind: 'constraint', text }))
     this.#pending.set(participantId, queue)
+    this.#pendingSeqs.set(participantId, [...(this.#pendingSeqs.get(participantId) ?? []), m.seq])
     // Deliberately not in `#pendingRaw`: an adjudication the orchestrator wrote is not
     // something the operator typed, and reading it back to them as "queued" would be a lie.
   }
@@ -5098,6 +5108,7 @@ export class Relay {
     const queue = this.#pending.get(id) ?? []
     this.#pending.set(id, [])
     this.#pendingRaw.set(id, [])
+    this.#pendingSeqs.set(id, [])
     return queue.join('\n\n')
   }
 
@@ -7710,8 +7721,21 @@ export class Relay {
       )
     }
     const maxAdvisorTurns = boundOf(this.#opts)
-    let next = await this.#exchange(
-      lead,
+    /**
+     * Advisor exchanges taken this run, and THE quantity the budget bounds (#537).
+     *
+     * Not the loop's iteration count. One iteration can ask the advisor twice -- the NOTE/COMMAND
+     * re-ask is read inside it -- and an advisor turn is what the advisor's session actually
+     * starts, so a budget counted in iterations let a run take more turns than its detail said
+     * it had. Every exchange with the lead in this loop goes through `askAdvisor`, and every one
+     * after the opening asks `noTurnLeft` before it is built.
+     */
+    let advisorExchanges = 0
+    const askAdvisor = async (prompt: string) => {
+      advisorExchanges++
+      return this.#exchange(lead, prompt)
+    }
+    let next = await askAdvisor(
       `${LEAD_BRIEFING}\n\n${SUBAGENT_BRIEFING}\n\n` +
         // Only when there is more than one seat to address. See MULTI_SEAT_BRIEFING: an advisor
         // that never hears the syntax never writes it, and the default run's briefing is
@@ -8092,7 +8116,7 @@ export class Relay {
       return { breach, suppressed }
     }
 
-    // The dispatcher. One iteration is one ADVISOR TURN: the advisor's standing reply is read
+    // The dispatcher. Each iteration reads the advisor's standing reply
     // as assignment decisions, every decision in it is admitted, everything the seat table can
     // take is sent, and then the FIRST turn to come back is processed and routed — while its
     // siblings are still running.
@@ -8102,9 +8126,11 @@ export class Relay {
     // take it, and the set of things in flight is always that one task, so "the first to come
     // back" and "the one that was sent" are the same turn (D1). Nothing here counts seats.
     //
-    // `maxAdvisorTurns` bounds these iterations. That is the thing it has always counted --
-    // one pass through here has always cost the advisor exactly one turn -- so the bound is
-    // named for what it measures rather than for the shape it used to sit inside.
+    // `maxAdvisorTurns` does NOT bound these iterations. It bounds advisor EXCHANGES
+    // (`advisorExchanges`, counted by `askAdvisor`), and the two differ: one pass can ask the
+    // advisor twice (the NOTE/COMMAND re-ask), and a pass during the drain may ask it nothing.
+    // Counting passes is what let every budget-ended run take one advisor turn more than its
+    // detail claimed (#537).
     /**
      * The ending this run has settled on, once it has settled on one. Admission stops; the
      * turns already sent do NOT.
@@ -8126,6 +8152,81 @@ export class Relay {
       | { kind: 'end'; reason: RunReason; detail?: string }
       | { kind: 'outcome'; outcome: RunOutcome }
     let closing: Closing | undefined
+
+    /**
+     * THE ADVISOR TURN BUDGET IS A CEILING ON EXCHANGES, not on replies read (#537).
+     *
+     * The loop used to count its own iterations, and every exchange it followed with a bare
+     * `continue` was answered on the NEXT one: the counter incremented on the way round, and the
+     * ceiling check at the top of that iteration ended the run WITHOUT READING THE REPLY. So on the last budgeted
+     * turn each of those exchanges was a prompt the advisor answered for nobody -- the reply
+     * reached `events.ndjson` as activity and nothing else, and every run in the record that
+     * ended `budget` had taken max+1 advisor turns (one multi-seat run, 19 for 10: nine report
+     * handovers during the drain). A `DONE` written there was discarded, and an operator who
+     * answered a pause on the last turn answered it for nobody.
+     *
+     * So the budget now counts EXCHANGES (`advisorExchanges`, bumped by `askAdvisor`), and every
+     * exchange after the opening one asks `noTurnLeft` FIRST, before it drains anything into a
+     * prompt; when no turn remains it takes no exchange and closes on the budget instead. That
+     * includes the NOTE/COMMAND re-ask, which is read inside the same iteration but is a turn the
+     * advisor's session starts like any other. What a skipped prompt would have carried is not
+     * dropped in silence: a report is noted here as unread, and a human message stays queued, so
+     * `budgetEnding` finds it and says it was not delivered.
+     */
+    const noTurnLeft = (): boolean => advisorExchanges >= maxAdvisorTurns
+    /** Reports that reached no advisor because no turn remained, cited for the budget outcome. */
+    const unread: string[] = []
+    const budgetClosing = (): Closing => {
+      // WHETHER WORK WAS IN FLIGHT IS READ HERE, at the boundary, and nowhere later: everything
+      // after it drains to `outstanding() === 0` before a run may end, so the same question asked
+      // where the outcome is finally built answers "nothing was in flight" on every run there has
+      // ever been, cut off ones included (#190).
+      const drain = outstanding() > 0 ? 'work was in flight and was drained before the run ended' : 'no work was in flight: every turn sent had been reported'
+      return { kind: 'end', reason: 'budget', detail: `advisor turn budget spent: ${advisorExchanges} of a maximum ${maxAdvisorTurns}; ${drain}` }
+    }
+    /**
+     * The budget ending's detail, with what never reached its recipient said in it.
+     *
+     * Human messages still queued are recorded here, where the run is certain to end, in the
+     * #451/#457 shape (`human message not delivered to …`) and cited by `msg N`, because until
+     * this line a later exchange could still have carried them. Only the budget ending does
+     * this; the other endings are #457.
+     */
+    const budgetEnding = (detail: string | undefined): string => {
+      const held = new Map<number, string[]>()
+      // In join order, so one message names its recipients the same way on every run.
+      for (const { id } of this.participants) for (const seq of this.#pendingSeqs.get(id) ?? []) held.set(seq, [...(held.get(seq) ?? []), id])
+      const undelivered: string[] = []
+      for (const [seq, ids] of [...held].sort(([a], [b]) => a - b)) {
+        const clause = `human message not delivered to ${ids.join(', ')} (msg ${seq})`
+        this.#record({
+          from: 'orchestrator',
+          fromRank: 'human',
+          to: [],
+          kind: 'note',
+          text: `${clause}: the run ended on the advisor turn budget before any exchange could carry it`,
+        })
+        undelivered.push(clause)
+      }
+      return [detail, ...unread.map((r) => `the advisor did not read ${r}`), ...undelivered].filter(Boolean).join('; ')
+    }
+    /**
+     * The evidence line a pause carries when continuing it can ONLY end the run (#537).
+     *
+     * Passed by the pauses whose continuation is an advisor exchange and nothing else -- the
+     * empty-reply, checkpoint and escalation pauses, each resumed by a re-ask guarded by
+     * `noTurnLeft`. Not by any other: an operator's pause at the top of the last turn has a
+     * reply already in hand, and continuing acts on it (a DONE there ends the run `done`), so the
+     * same sentence would be false. The checkpoint case is the operator in #537 typing
+     * instructions at a pause that no advisor turn remained to act on.
+     */
+    const lastExchangeEvidence = (): string[] =>
+      noTurnLeft()
+        ? [
+            `advisor turn ${advisorExchanges} of ${maxAdvisorTurns} was the last, and no advisor turn remains to act on ` +
+              `an answer: continuing ends the run on the advisor turn budget`,
+          ]
+        : []
 
     /**
      * Cross a task's boundary and act on what came back -- merge, judge the integrated tree,
@@ -8280,7 +8381,7 @@ export class Relay {
         // `closing` is set, so this is the only way out of a run that has decided to end.
         if (closing && outstanding() === 0) {
           return closing.kind === 'end'
-            ? this.#end(closing.reason, closing.detail)
+            ? this.#end(closing.reason, closing.reason === 'budget' ? budgetEnding(closing.detail) : closing.detail)
             : this.#redAware(closing.outcome)
         }
         // Whether the admission dispatch pass suppressed a reconstructed repeat this turn (#218).
@@ -8319,10 +8420,11 @@ export class Relay {
           // renamed away from (see `RelayOptions.maxRounds`). The flag belongs to the launch
           // banner, which is the surface that owns flags and now prints every ceiling with one.
           //
-          // WHETHER WORK WAS IN FLIGHT IS READ HERE and nowhere later: everything below drains to `outstanding() === 0` before a run may end, so the same
-          // question asked where the outcome is finally built answers "nothing was in flight" on every run there has ever been, cut off ones included (#190).
-          const drain = outstanding() > 0 ? 'work was in flight and was drained before the run ended' : 'no work was in flight: every turn sent had been reported'
-          closing ??= { kind: 'end', reason: 'budget', detail: `advisor turn budget spent: ${maxAdvisorTurns} of a maximum ${maxAdvisorTurns}; ${drain}` }
+          //
+          // A backstop since #537: every exchange that would be spent past the budget now asks
+          // `noTurnLeft` and closes there instead, so the loop no longer arrives here with a
+          // reply in hand that nobody will read. The in-flight question is `budgetClosing`'s.
+          closing ??= budgetClosing()
           continue advisor
         }
         const ceiling = this.#breachedNow()
@@ -8372,7 +8474,7 @@ export class Relay {
           const halted = await this.#halt(handle, {
             subject: { reason: 'operator_requested' },
             detail: reason,
-            evidence: [`advisor turn ${advisorTurn} of ${maxAdvisorTurns}; ${flight}`],
+            evidence: [`advisor turn ${advisorExchanges} of ${maxAdvisorTurns}; ${flight}`],
           })
           if (halted) {
             closing ??= { kind: 'outcome', outcome: halted }
@@ -8400,20 +8502,25 @@ export class Relay {
         // A reply that was ONLY notes is not a failure to instruct -- it is the advisor using
         // the channel that was just given to it. Halting there would end a run because the
         // advisor said something useful, so it is asked once for the instruction that goes with
-        // the note. Bounded: this happens inside the advisor turn, and the guard below still catches a
-        // second empty reply.
+        // the note. Bounded: the re-ask is an advisor turn of its own and counts against the budget
+        // (#537), and the guard below still catches a second empty reply.
         // Commands count alongside notes here. A reply that was ONLY a directive is the advisor
         // using the channel it was given, exactly as a note-only reply is, and halting the run
         // for it would end a session because the advisor did the thing it was told it could do.
         if (instruction === '' && (notes.length > 0 || commands.length > 0) && next.end.verdict.outcome === 'completed') {
-          next = await this.#exchange(
-            lead,
+          // A turn of its own (#537), so it is not taken once the budget is spent: the notes are
+          // recorded above, and a reply that was only notes dispatches nothing.
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
+          next = await askAdvisor(
             // The lead notices too: a refused `COMMAND:` queued its refusal synchronously just
             // above, and this is the advisor's next prompt (#497).
             [this.#drain(lead.id) || 'Your note is recorded for the operator. Now give the implementer its next instruction, or reply exactly DONE.',
               this.#drainLeadNotices(),
-              // `advisorTurn`, NOT `advisorTurn + 1`, and it is the only re-ask of the four that is: this one falls
-              advisorTurnsLeftNotice(advisorTurn, maxAdvisorTurns)].filter(Boolean).join('\n\n'), // through, the others `continue` (#190).
+              // Counted like every other exchange (#537): this re-ask is an advisor turn of its own.
+              advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'),
           )
           const second = splitNotes(next.prose)
           for (const note of second.notes) {
@@ -8685,7 +8792,9 @@ export class Relay {
             // field that only exists on the verdict-backed pauses.
             subject: { reason: 'turn_incomplete', participant: lead.id },
             detail: why,
-            evidence,
+            // Resumed only by asking the advisor again, so on the last turn continuing can only end
+            // the run, and the pause says so (#537).
+            evidence: [...evidence, ...lastExchangeEvidence()],
             liveness: { participant: lead, emittedBefore: next.emittedBefore },
             verdictOf: { participant: lead.id, endSeq: current.seq },
             // Raised already-superseded when the verdict behind it was withdrawn with nothing
@@ -8712,13 +8821,17 @@ export class Relay {
             continue advisor
           }
           // Unattended, `#halt` ends the run. Reaching here means an operator resumed, so the
-          // advisor is asked again rather than the empty instruction being sent anyway.
-          next = await this.#exchange(
-            lead,
+          // advisor is asked again rather than the empty instruction being sent anyway -- unless
+          // no turn remains to ask it on (#537).
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
+          next = await askAdvisor(
             // Lead notices: this follows a pause, at which the operator can arm a checkpoint (#497).
             [this.#drain(lead.id) || 'Your previous turn produced no instruction. Give the implementer its next one.',
               this.#drainLeadNotices(),
-              advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'), // `continue` below: next turn (#190)
+              advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'), // the exchange this is (#190, #537)
           )
           continue
         }
@@ -8756,8 +8869,11 @@ export class Relay {
               kind: 'note',
               text: `${lead.id} attempted a milestone signal and it was refused: ${milestone.why}`,
             })
-            next = await this.#exchange(
-              lead,
+            if (noTurnLeft()) {
+              closing ??= budgetClosing()
+              continue advisor
+            }
+            next = await askAdvisor(
               [
                 this.#drain(lead.id),
                 `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${milestone.why}`,
@@ -8767,7 +8883,7 @@ export class Relay {
                 // A checkpoint armed during the advisor's turn, or a refused `COMMAND:` from this
                 // same reply, is queued and this is the next prompt (#497).
                 this.#drainLeadNotices(),
-                advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
+                advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns),
               ]
                 .filter(Boolean)
                 .join('\n\n'),
@@ -8800,6 +8916,7 @@ export class Relay {
               `the operator armed this checkpoint in advance: ${reached}`,
               `${lead.id} judged it reached and reported so as its whole reply; ` +
                 `no instruction was dispatched this turn`,
+              ...lastExchangeEvidence(),
             ],
           })
           // Unattended, or ended under the question: `#halt` returns the outcome and the
@@ -8854,13 +8971,18 @@ export class Relay {
               `the checkpoint and released the run. It is spent: there is no checkpoint armed ` +
               `now, and DONE ends the run again. Give the implementer its next instruction, or ` +
               `reply exactly DONE if the work is finished.`
-          next = await this.#exchange(
-            lead,
+          // Released on the last turn: the pause said continuing ends the run here (`lastExchangeEvidence`),
+          // and the operator's message, if any, stays queued and is recorded as not delivered (#537).
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
+          next = await askAdvisor(
             [
               this.#drain(lead.id),
               released,
               this.#drainLeadNotices(),
-              advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
+              advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns),
             ]
               .filter(Boolean)
               .join('\n\n'),
@@ -8905,8 +9027,11 @@ export class Relay {
               `armed ("${this.#checkpoint!.milestone}") — the run does not end before the checkpoint, so ` +
               `the advisor is asked again`,
           })
-          next = await this.#exchange(
-            lead,
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
+          next = await askAdvisor(
             [
               this.#drain(lead.id),
               `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nDONE does not end this ` +
@@ -8917,7 +9042,7 @@ export class Relay {
               // The checkpoint refusing this DONE may have been armed during the turn that sent
               // it, and its briefing is queued; so is a refused `COMMAND:` from this reply (#497).
               this.#drainLeadNotices(),
-              advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns),
+              advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns),
             ]
               .filter(Boolean)
               .join('\n\n'),
@@ -8967,6 +9092,13 @@ export class Relay {
                 `${outstanding.map((p) => p.id).join(', ')} — the human outranks the advisor, so the ` +
                 `session continues rather than ending`,
             })
+            // ...but not past the budget (#537). Asking the seats would produce reports no advisor
+            // turn remains to read, so the human's message stays queued and is recorded as not
+            // delivered by `budgetEnding`.
+            if (noTurnLeft()) {
+              closing ??= budgetClosing()
+              continue advisor
+            }
             // Every seat with work holding a human message, not just one. `outstanding` above already
             // counts them all -- it is what decided the session continues -- so draining a
             // single seat would name several in the note and then answer for one, leaving the
@@ -8997,9 +9129,9 @@ export class Relay {
               answers.push(...[extraProv, envelope({ from: seat.id, fromRank: 'implementer', fromRole: seat.role, kind: 'report', text: extra.prose })].filter(Boolean))
             }
             // Lead notices: a refused `COMMAND:` beside this DONE was queued, and this is the next prompt (#497).
-            next = await this.#exchange(lead, [this.#drain(lead.id), this.#drainLeadNotices(), ...answers, advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
-            // Bounded by the advisor-turn budget like everything else, so a human who keeps talking
-            // extends the session rather than making it unstoppable.
+            next = await askAdvisor([this.#drain(lead.id), this.#drainLeadNotices(), ...answers, advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
+            // Bounded by the advisor-turn budget like every other exchange (the guard above), so a human
+            // who keeps talking extends the session rather than making it unstoppable.
             continue
           }
           // Recorded here, where the run is certain to end, and not at the DONE that first skipped
@@ -9028,7 +9160,7 @@ export class Relay {
           const halted = await this.#halt(handle, {
             subject: { reason: 'advisor_escalated' },
             detail: instruction,
-            evidence: [`the advisor asked for a human rather than issuing an instruction`],
+            evidence: [`the advisor asked for a human rather than issuing an instruction`, ...lastExchangeEvidence()],
           })
           // D2 gives this condition the scope "admission of new tasks; in-flight seats drain",
           // and that is exactly what setting `closing` does: nothing more is admitted, and the
@@ -9039,9 +9171,14 @@ export class Relay {
             continue advisor
           }
           // Resumed. The advisor said its piece and the human decided otherwise, so it is
-          // asked again rather than having its escalation replayed as an instruction.
+          // asked again rather than having its escalation replayed as an instruction -- unless no
+          // turn remains to ask it on (#537).
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
           // Lead notices: the operator can arm a checkpoint at this pause (#497).
-          next = await this.#exchange(lead, [this.#drain(lead.id) || 'The human has seen your escalation and asked you to continue. Give the implementer its next instruction.', this.#drainLeadNotices(), advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
+          next = await askAdvisor([this.#drain(lead.id) || 'The human has seen your escalation and asked you to continue. Give the implementer its next instruction.', this.#drainLeadNotices(), advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns)].filter(Boolean).join('\n\n'))
           continue
         } else {
           // EVERY decision the reply carried, admitted in the order it was written. Taking the
@@ -9274,10 +9411,13 @@ export class Relay {
         // now and re-ask the advisor for a new instruction.
         if (suppressedThisTurn) {
           suppressedThisTurn = false
+          if (noTurnLeft()) {
+            closing ??= budgetClosing()
+            continue advisor
+          }
           const advisorAside = this.#drain(lead.id)
-          next = await this.#exchange(
-            lead,
-            [advisorAside, this.#drainLeadNotices(), advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns)]
+          next = await askAdvisor(
+            [advisorAside, this.#drainLeadNotices(), advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns)]
               .filter(Boolean)
               .join('\n\n'),
           )
@@ -9573,11 +9713,29 @@ export class Relay {
           continue advisor
         }
 
+        // The report handover is the exchange every budget-ended run took one too many of (#537):
+        // on the last turn, and through every report that arrives while the run drains, there is
+        // no turn left to answer it. Noted and cited instead, and NOT marked routed -- the task
+        // record would otherwise say this report reached the advisor.
+        if (noTurnLeft()) {
+          const seq = this.#taskRuntime.get(task.id)?.reportSeq
+          const cited = `${seat.id}'s report${seq === undefined ? '' : ` (msg ${seq})`}`
+          this.#record({
+            from: 'orchestrator',
+            fromRank: 'human',
+            to: [],
+            kind: 'note',
+            text: `the advisor did not read ${cited}: no advisor turn remained to answer it`,
+          })
+          unread.push(cited)
+          closing ??= budgetClosing()
+          continue advisor
+        }
         const leadAside = this.#drain(lead.id)
-        // The turn this reply BECOMES is the next one, not this one: the loop hands the report over here and the
-        // increment happens on the way round, so `advisorTurn + 1` is the turn the advisor is being asked to spend
-        // (#190). And nothing at all while `closing` is set -- a run that has already decided to end is draining its
-        // seats through this same line, and telling the advisor it has two turns left to plan with would be false.
+        // The notice is for the exchange this prompt IS, `advisorExchanges + 1` (#190, #537) -- counted in exchanges,
+        // so a re-ask earlier in the run is not a turn the notice forgets. And nothing at all while `closing` is set:
+        // a run that has already decided to end is draining its seats through this same line, and telling the advisor
+        // it has two turns left to plan with would be false.
         //
         // Placed with the other orchestrator notices rather than after the report, which is where every conditional
         // block in the opening briefing sits: ahead of the substantive content, so it cannot be displaced by it.
@@ -9601,9 +9759,8 @@ export class Relay {
               `(narration, not a closing statement); it may be less precise than the original`,
           })
         }
-        next = await this.#exchange(
-          lead,
-          [leadAside, this.#drainLeadNotices(), reportProvNote, closing ? '' : advisorTurnsLeftNotice(advisorTurn + 1, maxAdvisorTurns), envelope({ from: seat.id, fromRank: 'implementer', fromRole: seat.role, kind: 'report', text: report.prose })]
+        next = await askAdvisor(
+          [leadAside, this.#drainLeadNotices(), reportProvNote, closing ? '' : advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns), envelope({ from: seat.id, fromRank: 'implementer', fromRole: seat.role, kind: 'report', text: report.prose })]
             .filter(Boolean)
             .join('\n\n'),
         )
