@@ -1346,6 +1346,129 @@ test('a question from a seat that finishes after relay.stop() is recorded, not s
   assert.deepEqual(relay.outcome, { reason: 'stopped' }, 'the stop is what ends the run')
 })
 
+test('a relay.stop() while a halt is measuring the child opens no pause, and records the condition (#535)', async (t) => {
+  // #523's test above, with `relay.stop()` in place of an abort: the stop lands inside `#halt`,
+  // after its run-is-over guards and before the pause is written.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['Write the parser.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'Half of it.', 'NONE'])
+  alpha.childPid = process.pid
+  alpha.endTurn = {
+    index: 1,
+    verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+  }
+  let run: RunHandle | undefined
+  let relayRef: Relay | undefined
+  let stopping: Promise<unknown> | undefined
+  let stateAtReading: string | undefined
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    maxAdvisorTurns: 8,
+    liveness: async () => {
+      stateAtReading ??= run?.state
+      stopping ??= relayRef?.stop().catch((e: unknown) => e)
+      throw new Error('no reading: only the moment it is asked for matters here')
+    },
+  })
+  relayRef = relay
+  t.after(() => relay.stop())
+  const seen = follow(relay)
+  run = relay.start('Keep the work moving.')
+  const pause = await run.untilPause()
+  assert.ok(stopping, 'precondition: the reading was taken, so the stop landed inside the halt')
+  assert.equal(stateAtReading, 'running', 'precondition: and before any pause was open')
+  assert.equal(pause, undefined, `no pause may open once the relay is stopped; got ${pause?.reason}`)
+  await stopping
+  await waitFor('the subscription to end', seen.finished)
+  const log = relay.log.map((m) => m.text).join('\n')
+  assert.equal(relay.log.some((m) => m.text.startsWith('paused (')), false, `no pause is logged; the log said:\n${log}`)
+  const late = notPutNotes(relay)
+  assert.equal(late.length, 1, `one note records the condition; the log said:\n${log}`)
+  assert.match(late[0]!, /turn_incomplete/)
+  assert.deepEqual(relay.outcome, { reason: 'stopped' }, 'the stop is what ends the run')
+})
+
+test('a halt raised after relay.stop() does not measure the child (#535)', async (t) => {
+  // The stop counterpart of #523's no-measurement test: the run is over BEFORE the halt begins.
+  // The ended-run guards asked after the reading would open no pause either; asking them before
+  // it is what keeps a stopped run from sampling a child `stop()` is tearing down.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['Write the parser.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'Half of it.', 'NONE'])
+  alpha.childPid = process.pid
+  alpha.holdTurn = 1
+  alpha.endTurn = {
+    index: 1,
+    verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+  }
+  let readings = 0
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    maxAdvisorTurns: 8,
+    liveness: async () => {
+      readings += 1
+      throw new Error('no reading: only whether one is asked for matters here')
+    },
+  })
+  t.after(() => relay.stop())
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its working turn', () => alpha.holding)
+  // The #480 window: `stop()` settles the handle at once and closes the advisor before alpha, so
+  // a turn released straight after it is processed against a run that has already ended.
+  const stopping = relay.stop()
+  assert.equal(run.state, 'ended', 'precondition: the run is over before the halt begins')
+  alpha.releaseTurn()
+  await stopping
+  await waitFor('the subscription to end', seen.finished)
+  // The halt was reached, with a verdict that carries a reading: the #535 test above has the same
+  // turn and does take one. Without this, zero readings could mean nothing halted.
+  const late = lateHaltNotes(relay, 'turn_incomplete')
+  assert.equal(late.length, 1, `one note records the condition; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.equal(readings, 0, 'no liveness reading is taken for a halt on a run already stopped')
+  assert.equal(relay.log.some((m) => m.text.startsWith('paused (')), false, 'and no pause is logged')
+})
+
+test('the same cancelled turn, with a reading that stops nothing, still pauses turn_incomplete (#535, control)', async (t) => {
+  // Without this, the test above could pass because the post-reading guard returns for every
+  // halt that carries a reading, rather than only for one the run ended during.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['Write the parser.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'Half of it.', 'NONE'])
+  alpha.childPid = process.pid
+  alpha.endTurn = {
+    index: 1,
+    verdict: { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'hook', detail: 'Stop' }] },
+  }
+  let readings = 0
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    maxAdvisorTurns: 8,
+    liveness: async () => {
+      readings += 1
+      throw new Error('no reading: only that one was asked for matters here')
+    },
+  })
+  t.after(() => relay.stop())
+  const run = relay.start('Keep the work moving.')
+  const pause = await run.untilPause()
+  assert.ok(readings > 0, 'precondition: the halt took a reading, as the test above does')
+  assert.equal(pause?.reason, 'turn_incomplete')
+  assert.equal(run.state, 'paused')
+  assert.equal(
+    relay.log.filter((m) => m.text.startsWith('paused (turn_incomplete)')).length,
+    1,
+    'the pause is logged once',
+  )
+  assert.deepEqual(notPutNotes(relay), [], 'and nothing is recorded as put to nobody')
+})
+
 // ---------------------------------------------------------------------------
 // An abort that ANSWERS a rotation pause (#476).
 //
