@@ -6380,25 +6380,30 @@ export class Relay {
     // indistinguishable from evidence. This is the one call site that knows better, and it is
     // inside the class that owns the record.
     //
-    // NOT on a run that has already ended (#476). An abort, or an earlier halt, settles the outcome
+    // NOT on a run that has ended or is ending. An abort, or an earlier halt, settles the outcome
     // while other seats are still in a turn, and a seat assessed in that drain used to be rotated
-    // for real -- measured: quiesced and retired, an advisor handoff turn spent, a fresh child
-    // started and accepted, and a `degradation_automatic` record written into the population #10
-    // reads, all after `run_end` had been decided. Nothing a replacement could do would change how
-    // the run ends.
+    // for real (#476) -- measured: quiesced and retired, an advisor handoff turn spent, a fresh
+    // child started and accepted, and a `degradation_automatic` record written into the population
+    // #10 reads, all after `run_end` had been decided. An abort accepted MID-TURN (#523) sets only
+    // `#runStopRequested`, and `#ended` waits for the loop's next stop check, which comes after
+    // this completion: guarded on `#ended` alone, that run was rotated in the same way (#534).
+    // Nothing a replacement could do would change how either run ends.
     //
     // RECORDED rather than swallowed, which is #471's rule: the seat genuinely raised it. Through
-    // `#halt`, so it takes the one spelling a late condition already has -- `not put to anyone
-    // (...), arrived after the run ended (...)` -- rather than a second one, and NOT as a pause,
-    // which would read as a decision point an operator was shown and ignored. The assessment above
-    // has already run and been counted in `rotationWatch`; only the response is withheld.
-    // `candidates` is not moved: this branch never counted one, an automatic rotation being a
-    // response rather than a question.
-    if (this.#ended) {
+    // `#halt`, so it takes the one spelling a late condition already has for each case -- `not put
+    // to anyone (...), arrived after the run ended (...)` for an ended run, `..., an abort was
+    // accepted and the run is ending: ...` for an ending one -- rather than a third, and NOT as a
+    // pause, which would read as a decision point an operator was shown and ignored. The `detail`
+    // is therefore worded to be true of both. On the ending run `#halt` returns the abort's
+    // `stopped` outcome, which the call site reads as ended before (its `endedBefore`), so the
+    // completion is still integrated. The assessment above has already run and been counted in
+    // `rotationWatch`; only the response is withheld. `candidates` is not moved: this branch never
+    // counted one, an automatic rotation being a response rather than a question.
+    if (this.#ended || this.#runStopRequested) {
       const halted = await this.#halt(handle, {
         subject: { reason: 'rotation_candidate', participant: impl.id },
         candidate: { assessedAs: cls },
-        detail: `${detail}. Not rotated: the run had already ended, so no replacement was started.`,
+        detail: `${detail}. Not rotated: the run had ended or was already ending, so no replacement was started.`,
         evidence: verdict.evidence,
       })
       return halted ?? this.#acknowledge(impl, snap.compactionGeneration)
@@ -9646,8 +9651,10 @@ export class Relay {
         // replaced rather than issued another instruction it cannot act on well.
         //
         // Except during a drain (#471): a run that had already ended when this began gets back the
-        // outcome it already has, from `#halt`, and returning it here would leave every other seat
-        // still in a turn undrained. The completion carries on, as an unattended one does.
+        // outcome it already has, from `#halt`, and one with an abort accepted mid-turn (#523, #534)
+        // gets the abort's `stopped`, which `#halt` settles there; returning either here would leave
+        // every other seat still in a turn undrained. The completion carries on, as an unattended
+        // one does.
         //
         // Sampled BEFORE the call, deliberately. The question is whether the outcome is one this
         // assessment was handed or one it produced. A run cannot end during the call by itself --
@@ -9674,7 +9681,8 @@ export class Relay {
         // `#considerRotation` that can pause -- the unarmed branch, the `candidate` branch, and the
         // two rotation failures (`acceptance_unobservable` and any other rollback) -- all return
         // through this line, so this one change covers them all. The fifth, the automatic path's
-        // late record, only ever runs on an ended run and so takes the branch above.
+        // late record, only ever runs on a run that has ended or is ending (#476, #534) -- the same
+        // condition as `endedBefore` below, read before the call -- and so takes the branch above.
         //
         // The ORDER is tested, as distinct from the guard. It used to be untested -- every scenario
         // ended the run before the assessment began, so both readings agreed, and moving this
