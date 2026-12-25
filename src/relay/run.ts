@@ -538,8 +538,14 @@ export interface RunControl {
    */
   rotationTarget(): string | undefined
   constrain(text: string, audience: Audience): RelayMessage
-  /** Ask the loop to stop at its next advisor-turn boundary. */
-  requestStop(): void
+  /**
+   * Ask the loop to stop at its next advisor-turn boundary, ending the run with `detail`.
+   *
+   * The detail is carried so an abort accepted MID-TURN ends with the operator's words, as one
+   * at a pause does through its `abort` decision (#532). The first request of a run is the one
+   * kept: a second abort while the first drains is told the ending the first one chose.
+   */
+  requestStop(detail: string): void
   /** Ask the loop to pause at its next advisor-turn boundary. */
   requestPause(reason: string): void
   /**
@@ -1020,7 +1026,7 @@ export class RunHandle {
   async abort(detail = 'aborted by the operator'): Promise<RunOutcome> {
     if (this.#state === 'ended') return this.#outcome!
     this.#stopRequested = true
-    this.#control.requestStop()
+    this.#control.requestStop(detail)
     if (this.#state === 'paused') this.#release({ kind: 'abort', detail })
     return this.result()
   }

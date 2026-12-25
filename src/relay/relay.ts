@@ -2061,6 +2061,14 @@ export class Relay {
    */
   #runStopRequested = false
   /**
+   * The detail the CURRENT run's abort asked to end with, read only while `#runStopRequested`.
+   *
+   * A field of its own rather than folding the flag into `string | undefined`: an empty detail is
+   * still a request to stop. Set by the FIRST `requestStop` of a run only, so a second abort while
+   * the first drains is given the first one's ending (#532), and cleared beside the flag in `#loop`.
+   */
+  #runStopDetail = ''
+  /**
    * Per participant: has `stop()` finished closing its session, and a promise that says so.
    *
    * This is the signal `#exchangeTurn`'s poll leaves on, and the reason it is keyed on the CLOSE
@@ -5540,9 +5548,10 @@ export class Relay {
     const ended = endedAlready()
     if (ended) return ended
     // An abort accepted MID-TURN (#523). `abort()` with no pause open only sets
-    // `#runStopRequested`: `#end` runs when the loop next reads it, and a seat's turn can come
-    // back and halt before that. Neither guard above sees that run, because it has not ended. Its
-    // note therefore says the run is ENDING, where #471's says it had ended.
+    // `#runStopRequested` (and its `#runStopDetail`, #532): `#end` runs when the loop next reads
+    // it, and a seat's turn can come back and halt before that. Neither guard above sees that run,
+    // because it has not ended. Its note therefore says the run is ENDING, where #471's says it
+    // had ended.
     //
     // The return is an outcome for the reason given at #471's guard, and here it IS pinned:
     // returning `undefined` integrates the asking seat's turn and routes its question to the
@@ -5557,7 +5566,7 @@ export class Relay {
         kind: 'note',
         text: `not put to anyone (${reason}), an abort was accepted and the run is ending: ${p.detail}`,
       })
-      return this.#end('stopped', undefined, true)
+      return this.#end('stopped', this.#runStopDetail, true)
     }
     // Asked BEFORE the reading below as well as after it. The later check alone would open no
     // pause either; this one is what keeps an ending run from sampling a child nobody will be
@@ -5761,7 +5770,7 @@ export class Relay {
    * writing down because it points at a different mechanism: the loop is suspended at `await
    * deciding` above for the whole pause, so `#halt` cannot run again, and a watchdog `revision`
    * or replacement `turn_end` arriving meanwhile goes to `#trackSupersession`, which amends THE
-   * SAME `RunPause` in place (`src/relay/run.ts:1180`). There was one pause, read twice. The
+   * SAME `RunPause` in place (`src/relay/run.ts:1186`). There was one pause, read twice. The
    * evidence was not re-derived because nothing had re-derived it since it was captured -- which
    * is the same defect, reached by a shorter path than the report proposed.
    *
@@ -5958,7 +5967,8 @@ export class Relay {
         rotationTarget: () => this.#rotationSeat,
         constrain: (text, audience) => this.say(text, audience),
         // This run, not the relay: see `#runStopRequested`.
-        requestStop: () => {
+        requestStop: (detail) => {
+          if (!this.#runStopRequested) this.#runStopDetail = detail
           this.#runStopRequested = true
         },
         requestPause: (reason) => {
@@ -6784,6 +6794,7 @@ export class Relay {
     // by another route: no `run_end` of its own, and no subscriber or record reached (#499). The
     // abort's flag belongs to the run it ended, so it is cleared here, where the next run begins.
     this.#runStopRequested = false
+    this.#runStopDetail = ''
     if (!this.#stopped) {
       this.#ended = false
       this.#stream.reopen()
@@ -8493,9 +8504,10 @@ export class Relay {
         // accepted mid-turn rather than at a pause (#533). The outcome is settled now with the
         // stream left open; the drain at the loop's head emits `run_end` once nothing is
         // outstanding. The flag is cleared when the next run begins (`#loop`), so that run is
-        // not ended here too (#499).
+        // not ended here too (#499). The outcome carries the abort's own detail, as one at a
+        // pause does (#532).
         if (this.#runStopRequested) {
-          closing ??= { kind: 'outcome', outcome: this.#end('stopped', undefined, true) }
+          closing ??= { kind: 'outcome', outcome: this.#end('stopped', this.#runStopDetail, true) }
           continue advisor
         }
 
