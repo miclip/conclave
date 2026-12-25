@@ -1105,11 +1105,13 @@ async function abortMidTurn(t: TestContext, reply: string) {
   const settled = await aborting
   assert.ok('outcome' in settled, `the abort must resolve; it rejected with ${'error' in settled ? String(settled.error) : ''}`)
   assert.equal(settled.outcome.reason, 'stopped', 'the abort is what ends the run')
+  assert.equal(settled.outcome.detail, 'enough', 'carrying the operator\'s detail, as an abort at a pause does (#532)')
   assert.equal(run.state, 'ended')
   await waitFor('the subscription to end', seen.finished)
   assert.equal(seen.events.some((e) => e.type === 'pause'), false, 'nobody is shown a pause')
   assert.equal(relay.log.some((m) => m.text.startsWith('paused (')), false, 'and none is logged')
-  assertDrainedThenEnded(seen.events, 0)
+  const end = assertDrainedThenEnded(seen.events, 0)
+  assert.equal(end.detail, 'enough', 'and run_end carries the same detail (#532)')
   return { relay, toLead: lead.received.slice(leadBefore) }
 }
 
@@ -1244,8 +1246,7 @@ test('a plain reply after a mid-turn abort leaves the run draining the other sea
 
   beta.releaseTurn()
   const first = await valueOf('the abort', aborting)
-  // Reason only: a mid-turn abort's detail is not retained by `RunControl`, which is not #533.
-  assert.equal(first.reason, 'stopped', 'the abort is what ends the run')
+  assert.deepEqual(first, { reason: 'stopped', detail: 'enough' }, 'the abort is what ends the run, with its detail (#532)')
   assert.deepEqual(await valueOf('the second abort', again), first, 'and both calls are given the one ending')
   await waitFor('the subscription to end', seen.finished)
   assert.ok(
@@ -1253,7 +1254,7 @@ test('a plain reply after a mid-turn abort leaves the run draining the other sea
     'beta\'s drained turn_end must reach a live subscriber',
   )
   const ends = seen.events.filter((e) => e.type === 'run_end')
-  assert.deepEqual(ends.map((e) => e.reason), ['stopped'], 'the run ends once')
+  assert.deepEqual(ends.map((e) => [e.reason, e.detail]), [['stopped', 'enough']], 'the run ends once, with the first abort\'s detail (#532)')
   assert.equal(seen.events.at(-1)?.type, 'run_end', 'and run_end is the last event')
   assert.equal(relay.droppedAfterEnd, 0, 'nothing the draining seat said was refused')
   assert.deepEqual(lostTurnNotes(relay), [], 'no seat turn is abandoned')
@@ -1264,6 +1265,35 @@ test('a plain reply after a mid-turn abort leaves the run draining the other sea
       ['seat-beta', 'complete'],
     ],
   )
+})
+
+test('of two aborts accepted mid-turn before the loop reads either, the first one\'s detail ends the run (#532)', async (t) => {
+  // Both accepted while both seats are held, so the loop has read neither: unlike the second abort
+  // in the #533 drain test, which arrives once the outcome is already settled, this one could still
+  // change what the run ends with.
+  const { relay, alpha, beta } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Quick work.\n@seat seat-beta: Slow work.', 'Noted.', 'DONE', 'DONE'], 8, {
+    seatReplies: { alpha: ['ack', 'ALPHA FINISHED', 'NONE'], beta: ['ack', 'BETA FINISHED', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1 // Turn 0 is the briefing.
+  beta.holdTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('both seats to be in their working turns', () => alpha.holding && beta.holding)
+
+  const first = tracked(run.abort('first'))
+  const second = tracked(run.abort('second'))
+  assert.equal(run.state, 'running', 'precondition: both accepted mid-turn, so nothing has ended yet')
+  assert.equal(relay.outcome, undefined, 'precondition: and no outcome is settled')
+  alpha.releaseTurn()
+  beta.releaseTurn()
+
+  assert.deepEqual(await valueOf('the first abort', first), { reason: 'stopped', detail: 'first' })
+  assert.deepEqual(await valueOf('the second abort', second), { reason: 'stopped', detail: 'first' }, 'the second is told the first one\'s ending')
+  await waitFor('the subscription to end', seen.finished)
+  const ends = seen.events.filter((e) => e.type === 'run_end')
+  assert.deepEqual(ends.map((e) => [e.reason, e.detail]), [['stopped', 'first']], 'one run_end, with the first abort\'s detail')
+  assert.equal(seen.events.at(-1)?.type, 'run_end')
 })
 
 test('stopping the relay while a mid-turn abort drains ends the run once (#533)', async (t) => {
