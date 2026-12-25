@@ -3382,11 +3382,12 @@ export class Relay {
    * finished, so those are REPLACED; every other reason already says something went wrong and
    * keeps saying it, with the tree's state appended so nothing is lost either way.
    *
-   * `draining` is for `#halt`, the one caller that decides the ending while seats may still be in
-   * a turn. The outcome is fixed and the clock stops here as always, but the stream stays open
-   * for what those seats have yet to say, and `#loop` finishes it when they are done (#464). Any
-   * later call without it finishes the stream at once, which is how a `stop()` or a throw during
-   * the drain still ends every subscription.
+   * `draining` is for the two callers that decide the ending while seats may still be in a
+   * turn: `#halt`, and the loop's stop check when it reads an abort accepted mid-turn (#533).
+   * The outcome is fixed and the clock stops here as always, but the stream stays open for what
+   * those seats have yet to say, and `#loop` finishes it when they are done (#464). Any later
+   * call without it finishes the stream at once, which is how a `stop()` or a throw during the
+   * drain still ends every subscription.
    */
   #end(reason: RunReason, detail?: string, draining = false): { reason: RunReason; detail?: string } {
     const note = this.#integrationRedNote()
@@ -8479,15 +8480,24 @@ export class Relay {
           closing ??= { kind: 'end', reason: 'ceiling', detail: ceiling.detail }
           continue advisor
         }
-        // NOT drained, and the one exit that is not. `stop()` is closing the sessions out from
-        // under these turns, so waiting for them is waiting for children that are being taken
-        // away — the `finally` below names what was in flight instead.
+        // Two flags, two endings, both decided here and not at the next turn.
         //
-        // EITHER flag, because both end the run here. `#stopped` ends every run on this relay.
-        // `#runStopRequested` ends only this one, which is an abort: `RunHandle.abort()` has
-        // asked for this run to end, and it must end here and not at its next turn. That flag is
-        // cleared when the next run begins (`#loop`), so that run is not ended here too (#499).
-        if (this.#stopped || this.#runStopRequested) return this.#end('stopped')
+        // `#stopped` is NOT drained, and the one decided exit that is not. `stop()` is closing the
+        // sessions out from under these turns, so waiting for them is waiting for children that
+        // are being taken away — the `finally` below names what was in flight instead.
+        if (this.#stopped) return this.#end('stopped')
+        // `#runStopRequested` is an abort: `RunHandle.abort()` has asked for THIS run to end, and
+        // the sessions stay open, so the seats still in a turn are drained exactly as an abort
+        // at a pause drains them (`#halt`'s `abort` decision, #464). It used to share the
+        // undrained return above, which abandoned a sibling seat's turn whenever the abort was
+        // accepted mid-turn rather than at a pause (#533). The outcome is settled now with the
+        // stream left open; the drain at the loop's head emits `run_end` once nothing is
+        // outstanding. The flag is cleared when the next run begins (`#loop`), so that run is
+        // not ended here too (#499).
+        if (this.#runStopRequested) {
+          closing ??= { kind: 'outcome', outcome: this.#end('stopped', undefined, true) }
+          continue advisor
+        }
 
         if (this.#pauseRequested) {
           const reason = this.#pauseRequested
@@ -9806,8 +9816,9 @@ export class Relay {
       // first: `closing` stops admission and the loop keeps processing arrivals until nothing
       // is outstanding, so a ceiling, a budget, an escalation and a seat-scoped halt all let
       // the seats already working finish, be graded and integrated, and have their reports
-      // routed. This is reached by the two endings that cannot drain -- `stop()`, which is
-      // closing the sessions out from under those turns, and an exception -- and it exists
+      // routed, and so does an abort, at a pause or mid-turn (#464, #533), because it leaves
+      // the sessions open. This is reached by the two endings that cannot drain -- `stop()`,
+      // which is closing the sessions out from under those turns, and an exception -- and it exists
       // because a run that lost a report must say so: the routing log shows the instruction
       // going out and nothing coming back, and a reader cannot tell that from a seat that is
       // still thinking.
