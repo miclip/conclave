@@ -1608,3 +1608,113 @@ test('under onDegradation automatic, a seat assessed during an abort\'s drain is
   assert.ok(lead.received.some((m) => /ALPHA FINISHED/.test(m)), 'the advisor receives the drained report')
   assert.equal(relay.droppedAfterEnd, 0)
 })
+
+// ---------------------------------------------------------------------------
+// An abort accepted MID-TURN under `onDegradation: 'automatic'` (#534).
+//
+// #476's guard withholds an automatic rotation on a run that has ENDED. An abort accepted with no
+// pause open (#523) leaves the run `running` with a stop requested, and the held seat's turn comes
+// back before the loop reads that request -- so its compaction is assessed on a run that is ending
+// and has not ended.
+// ---------------------------------------------------------------------------
+
+/** One seat, armed checks, automatic rotation; held in its first working turn, which compacts. */
+async function automaticSeatHeldInACompactingTurn(t: TestContext) {
+  const lead = new FakeRotationSession('lead-1', 'lead', [
+    '@seat seat-alpha: Write the parser.',
+    // A handoff, scripted so that a rotation that wrongly starts can also finish.
+    '## BRIEF\nKeep the work moving.\n\n## STATE\nHalf done.\n\n## DECISIONS\n- none\n\n## EVIDENCE\nThe implementer says the check passes.\n\n## FILES\n- README.md\n\n## DISAGREEMENT\n- none\n\n## NEXT\nCarry on.',
+    'DONE',
+    'DONE',
+  ])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'ALPHA FINISHED', 'NONE', 'NONE'])
+  const alphaNext = new FakeRotationSession('alpha-2', 'alpha', ['CHECK 1: exit 0\n\nRead the files and ran the check. It matches.', 'NONE', 'NONE'])
+  const registry = registryOf({ lead, alpha })
+  const alphas = [alpha, alphaNext]
+  registry.get('alpha').create = async () => alphas.shift()!
+  const relay = await Relay.start({
+    registry,
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    implementers: [SEATS[0]],
+    maxAdvisorTurns: 8,
+    rotation: { checks: ['exit 0'], checkTimeoutMs: 30_000, onDegradation: 'automatic' },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1 // Turn 0 is the briefing.
+  alpha.compactOnTurn = 1
+  return { relay, lead, alpha, alphas, alphaNext }
+}
+
+function rotationTrace(relay: Relay, leadReceived: string[]): string {
+  return [
+    `rotations=${relay.rotationWatch.rotations}`,
+    `records=${JSON.stringify(relay.rotationRecords().map((r) => r.intent))}`,
+    `handoff=${leadReceived.some((m) => /being replaced/.test(m))}`,
+    'log:',
+    ...relay.log.map((m) => `  [${m.kind}] ${m.text.slice(0, 300)}`),
+  ].join('\n')
+}
+
+test('under onDegradation automatic, a seat compacting in a turn an abort was accepted mid-turn is recorded and not rotated (#534)', async (t) => {
+  const { relay, lead, alpha, alphas, alphaNext } = await automaticSeatHeldInACompactingTurn(t)
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its first working turn', () => alpha.holding)
+  const leadBefore = lead.received.length
+
+  const everPaused = run.untilPause()
+  const aborting = run.abort('enough')
+  assert.equal(run.state, 'running', 'precondition: accepted mid-turn, so nothing has ended yet')
+  assert.equal(relay.outcome, undefined, 'precondition: and no outcome is settled')
+  alpha.releaseTurn()
+  assert.equal(await everPaused, undefined, 'no pause opens')
+  assert.equal((await aborting).reason, 'stopped', 'the abort is what ends the run')
+  await waitFor('the subscription to end', seen.finished)
+  const toLead = lead.received.slice(leadBefore)
+  const trace = rotationTrace(relay, toLead)
+
+  assert.equal(relay.rotationWatch.degradationsSeen, 1, `the compaction is assessed and counted (#10)\n${trace}`)
+  assert.equal(relay.rotationWatch.rotations, 0, `no rotation\n${trace}`)
+  assert.equal(relay.log.some((m) => /^rotating seat-alpha/.test(m.text)), false, `no rotation starts\n${trace}`)
+  assert.equal(toLead.some((m) => /being replaced/.test(m)), false, `no handoff turn is spent\n${trace}`)
+  assert.deepEqual(alphas, [alphaNext], `no replacement is created\n${trace}`)
+  assert.deepEqual(alpha.transitions, [], 'the session in the seat is not quiesced or retired')
+  assert.deepEqual(relay.rotationRecords(), [], `nothing enters the record #10 reads\n${trace}`)
+
+  const late = notPutNotes(relay)
+  assert.equal(late.length, 1, `one note records the withheld rotation\n${trace}`)
+  assert.match(late[0]!, /rotation_candidate/)
+  assert.match(late[0]!, /seat-alpha compacted/, 'carrying the assessment\'s own detail')
+  assert.match(late[0]!, /an abort was accepted and the run is ending/, '#halt\'s own wording for this case')
+  assert.ok(
+    late[0]!.endsWith('. Not rotated: the run had ended or was already ending, so no replacement was started.'),
+    `saying what was not done, in words true mid-turn; got: ${late[0]}`,
+  )
+
+  // The turn's work is still integrated, as #523's candidate case has it.
+  assert.deepEqual(relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]), [['seat-alpha', 'complete']])
+  assert.equal(relay.droppedAfterEnd, 0)
+})
+
+test('under onDegradation automatic, the same compacting turn with no abort rotates the seat (#534, control)', async (t) => {
+  const { relay, lead, alpha, alphas, alphaNext } = await automaticSeatHeldInACompactingTurn(t)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('alpha to be in its first working turn', () => alpha.holding)
+  const leadBefore = lead.received.length
+  alpha.releaseTurn()
+  const settled = await run.settled()
+  const toLead = lead.received.slice(leadBefore)
+  const trace = rotationTrace(relay, toLead)
+
+  assert.equal(relay.rotationWatch.rotations, 1, `the seat is rotated\n${trace}`)
+  assert.ok(relay.log.some((m) => /^rotating seat-alpha/.test(m.text)), `the rotation is noted\n${trace}`)
+  assert.ok(toLead.some((m) => /being replaced/.test(m)), `the advisor is given the handoff turn\n${trace}`)
+  assert.deepEqual(alphas, [], 'the replacement is created')
+  assert.equal(relay.participants.find((p) => p.id === 'seat-alpha')!.session, alphaNext, 'and seated')
+  assert.deepEqual(relay.rotationRecords().map((r) => r.intent), ['degradation_automatic'])
+  assert.deepEqual(notPutNotes(relay), [], `nothing is recorded as put to nobody\n${trace}`)
+  assert.equal(settled.kind, 'ended', `the run ends without a pause\n${trace}`)
+  assert.notEqual(settled.kind === 'ended' && settled.outcome.reason, 'stopped', 'nobody aborted')
+})
