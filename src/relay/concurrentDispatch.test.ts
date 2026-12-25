@@ -1186,6 +1186,142 @@ test('a question after a mid-turn abort leaves the stream open for the other sea
   )
 })
 
+/** Settled into a value, with whether it has settled yet: an abort that rejects is a finding. */
+function tracked<T>(p: Promise<T>): { settled: Promise<{ value: T } | { error: unknown }>; done: () => boolean } {
+  let done = false
+  const settled = p.then(
+    (value) => ((done = true), { value }),
+    (error: unknown) => ((done = true), { error }),
+  )
+  return { settled, done: () => done }
+}
+
+/** The resolved value of a `tracked` promise, or a failure naming what it rejected with. */
+async function valueOf<T>(what: string, t: ReturnType<typeof tracked<T>>): Promise<T> {
+  const s = await t.settled
+  assert.ok('value' in s, `${what} must resolve; it rejected with ${'error' in s ? String(s.error) : ''}`)
+  return s.value
+}
+
+/**
+ * Both seats held in their first working turns, an abort accepted there, alpha let go with a
+ * plain reply: the run has settled its outcome and is draining beta, who is still held (#533).
+ */
+async function abortDrainHoldingBeta(t: TestContext) {
+  const { relay, alpha, beta } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Quick work.\n@seat seat-beta: Slow work.', 'Noted.', 'DONE', 'DONE'], 8, {
+    seatReplies: { alpha: ['ack', 'ALPHA FINISHED', 'NONE'], beta: ['ack', 'BETA FINISHED', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1 // Turn 0 is the briefing.
+  beta.holdTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('both seats to be in their working turns', () => alpha.holding && beta.holding)
+
+  const aborting = tracked(run.abort('enough'))
+  assert.equal(run.state, 'running', 'precondition: accepted mid-turn, so nothing has ended yet')
+  alpha.releaseTurn()
+  // Settling the outcome is the step that would also end the stream undrained; `waitFor` looks
+  // again only after a timer, by which time an abort that did not wait has resolved.
+  await waitFor('the abort to settle the outcome', () => relay.outcome !== undefined || aborting.done())
+  assert.ok(beta.holding, 'precondition: beta is still in its turn, so there is something to drain')
+  assert.equal(aborting.done(), false, 'abort() must not resolve while beta is still working')
+  assert.equal(seen.events.some((e) => e.type === 'run_end'), false, 'the run is not over while a seat is working')
+  return { relay, beta, seen, run, aborting }
+}
+
+test('a plain reply after a mid-turn abort leaves the run draining the other seat still working (#533)', async (t) => {
+  // The control case of the question test above is the one that was broken: with no condition to
+  // halt on, the loop's own stop check read the abort and ended undrained, abandoning beta's turn.
+  const { relay, beta, seen, run, aborting } = await abortDrainHoldingBeta(t)
+  const from = seen.events.length
+
+  // A second abort during the drain asks for what is already happening: it waits with the first.
+  const again = tracked(run.abort('enough, again'))
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(again.done(), false, 'a second abort() must not resolve while beta is still working either')
+  assert.equal(seen.events.some((e) => e.type === 'run_end'), false, 'nor end the run')
+
+  beta.releaseTurn()
+  const first = await valueOf('the abort', aborting)
+  // Reason only: a mid-turn abort's detail is not retained by `RunControl`, which is not #533.
+  assert.equal(first.reason, 'stopped', 'the abort is what ends the run')
+  assert.deepEqual(await valueOf('the second abort', again), first, 'and both calls are given the one ending')
+  await waitFor('the subscription to end', seen.finished)
+  assert.ok(
+    seen.events.slice(from).some((e) => e.type === 'activity' && e.participant === 'seat-beta' && e.event.type === 'turn_end'),
+    'beta\'s drained turn_end must reach a live subscriber',
+  )
+  const ends = seen.events.filter((e) => e.type === 'run_end')
+  assert.deepEqual(ends.map((e) => e.reason), ['stopped'], 'the run ends once')
+  assert.equal(seen.events.at(-1)?.type, 'run_end', 'and run_end is the last event')
+  assert.equal(relay.droppedAfterEnd, 0, 'nothing the draining seat said was refused')
+  assert.deepEqual(lostTurnNotes(relay), [], 'no seat turn is abandoned')
+  assert.deepEqual(
+    relay.tasks().map((e) => [e.runtime.seat, e.runtime.state]),
+    [
+      ['seat-alpha', 'complete'],
+      ['seat-beta', 'complete'],
+    ],
+  )
+})
+
+test('stopping the relay while a mid-turn abort drains ends the run once (#533)', async (t) => {
+  const { relay, beta, seen, aborting } = await abortDrainHoldingBeta(t)
+
+  // Beta is never released: `stop()` takes its session away, which is the undrained ending.
+  const stopping = tracked(relay.stop())
+  await valueOf('stop()', stopping)
+  assert.equal((await valueOf('the abort', aborting)).reason, 'stopped', 'the abort settles with the run')
+  assert.ok(beta.holding, 'beta\'s turn was never released; the close ended it')
+  await waitFor('the subscription to end', seen.finished)
+  const ends = seen.events.filter((e) => e.type === 'run_end')
+  assert.deepEqual(ends.map((e) => e.reason), ['stopped'], 'exactly one run_end')
+  assert.equal(seen.events.at(-1)?.type, 'run_end', 'and it is the last event')
+  // `stop()` does not wait for the drain, and the run says what that cost: beta's report.
+  const lost = lostTurnNotes(relay)
+  assert.equal(lost.length, 1, `one unfinished-turn note; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(lost[0]!, /1 seat turn\(s\) unfinished: t-2\b/, 'naming beta\'s task')
+})
+
+test('stopping the relay with two seats mid-turn does not wait for either turn (#533)', async (t) => {
+  // The other half of the split: `stop()` closes the sessions out from under these turns, so it
+  // is the one ending that does not drain, and an abort draining must not have made it one.
+  //
+  // This pins the BEHAVIOUR, not the loop's `#stopped` branch, and no test can pin that branch:
+  // making it drain changes nothing observable. `stop()` has already ended the run undrained,
+  // closed the stream and settled the handle before it closes the sessions, and each held turn's
+  // poll then throws `TurnAbandonedError` on the close signal, which leaves the loop by its
+  // `catch` before it is back at the stop check. Probed during #533: across this file and
+  // `stopWhilePaused.test.ts` that branch is never reached, and the suite stays green with it
+  // made to drain.
+  const { relay, alpha, beta } = await twoSeatRun(tempRepo(t), ['@seat seat-alpha: Slow work.\n@seat seat-beta: Slow work.', 'DONE', 'DONE'], 8, {
+    seatReplies: { alpha: ['ack', 'ALPHA FINISHED', 'NONE'], beta: ['ack', 'BETA FINISHED', 'NONE'] },
+  })
+  t.after(() => relay.stop())
+  alpha.holdTurn = 1 // Turn 0 is the briefing.
+  beta.holdTurn = 1
+  const seen = follow(relay)
+  const run = relay.start('Keep the work moving.')
+  await waitFor('both seats to be in their working turns', () => alpha.holding && beta.holding)
+
+  // Neither turn is ever released: if `stop()` waited for one, this would not resolve.
+  await valueOf('stop()', tracked(relay.stop()))
+  assert.ok(alpha.holding && beta.holding, 'both turns were still held when stop() returned')
+  assert.equal(run.state, 'ended')
+  assert.equal((await run.result()).reason, 'stopped')
+  await waitFor('the subscription to end', seen.finished)
+  const ends = seen.events.filter((e) => e.type === 'run_end')
+  assert.deepEqual(ends.map((e) => e.reason), ['stopped'], 'exactly one run_end')
+  assert.equal(seen.events.at(-1)?.type, 'run_end', 'and it is the last event')
+  const lost = lostTurnNotes(relay)
+  assert.equal(lost.length, 1, `one unfinished-turn note; the log said:\n${relay.log.map((m) => m.text).join('\n')}`)
+  assert.match(lost[0]!, /2 seat turn\(s\) unfinished: /, 'counting both held turns')
+  const held = relay.tasks().map((e) => e.task.id)
+  assert.equal(held.length, 2, 'precondition: one task per seat')
+  for (const id of held) assert.match(lost[0]!, new RegExp(`\\b${id}\\b`), `naming ${id}`)
+})
+
 test('an abort accepted while a halt is measuring the child opens no pause (#523)', async (t) => {
   // `#halt` awaits a liveness reading before it opens the pause, so an abort can be accepted
   // after the halt began. The reading is where this test accepts it.
