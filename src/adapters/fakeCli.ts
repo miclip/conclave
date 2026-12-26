@@ -404,7 +404,18 @@ if (process.env.ORCH_FAKE_REPORT) {
 // printing ORCH_FAKE_DIE_SAYING if set. A CLI that starts, registers, and then dies on an expired
 // credential. The exit waits for the hook to land and then briefly, so the line reaches the pty
 // before the hangup does: what is under test is the diagnosis, not node-pty's ordering.
-post('SessionStart', { transcript_path: process.env.ORCH_FAKE_TRANSCRIPT }).then(function () {
+//
+// ORCH_FAKE_READY_DELAY_MS=<ms>: a child that is slow to report SessionStart (#549). The post is
+// held that long after starting, so a test can make the first readiness wait take a known time
+// and ask what boot leaves for the next one. Unset or 0 posts at once, as before.
+const readyDelay = Number(process.env.ORCH_FAKE_READY_DELAY_MS || 0)
+function postSessionStart() {
+  return post('SessionStart', { transcript_path: process.env.ORCH_FAKE_TRANSCRIPT })
+}
+const sessionStarted = readyDelay > 0
+  ? new Promise(function (r) { setTimeout(r, readyDelay) }).then(postSessionStart)
+  : postSessionStart()
+sessionStarted.then(function () {
   const code = process.env.ORCH_FAKE_DIE_AFTER_READY
   if (code === undefined || code === '') return
   if (process.env.ORCH_FAKE_DIE_SAYING) process.stdout.write(process.env.ORCH_FAKE_DIE_SAYING + '\\r\\n')

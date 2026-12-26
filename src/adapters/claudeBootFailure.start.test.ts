@@ -192,6 +192,54 @@ test('#511 start(): boot gives the interactive wait 30s, not the 60s left of a 6
   }
 })
 
+test('#549 start(): the interactive wait gets what SessionStart left of --ready-timeout, not all of it', { timeout: 30_000 }, async () => {
+  // The #511 tests above cannot tell "remaining" from "full": SessionStart takes a few ms on a
+  // fast machine, so the two are nearly the same number. Here the stand-in holds SessionStart for
+  // a known 3s, so the wait must be handed about 7s of a 10s budget, and the full 10s is
+  // distinguishable. Observed at `waitForOutput` and answered at once, as in the 30s test.
+  const DELAY_MS = 3_000
+  const READY_TIMEOUT_MS = 10_000
+  const original = PtyProcess.prototype.waitForOutput
+  const asked: { elapsedMs: number; timeoutMs: number }[] = []
+  let began = 0
+  PtyProcess.prototype.waitForOutput = function (_predicate, timeoutMs) {
+    asked.push({ elapsedMs: Date.now() - began, timeoutMs })
+    return Promise.resolve(true)
+  }
+  process.env['ORCH_FAKE_READY_DELAY_MS'] = String(DELAY_MS)
+  try {
+    began = Date.now()
+    const session = await ClaudePtyHookAdapter.start({
+      cwd: DIR,
+      role: 'implementer',
+      command: COMMAND,
+      readyTimeoutMs: READY_TIMEOUT_MS,
+    })
+    // Put back before close, so teardown waits on the real method.
+    PtyProcess.prototype.waitForOutput = original
+    try {
+      assert.equal(asked.length, 1, `waitForOutput called ${asked.length} times during boot`)
+      const [{ elapsedMs, timeoutMs }] = asked as [{ elapsedMs: number; timeoutMs: number }]
+      // The delay actually happened before the wait, or the bounds below would prove nothing.
+      assert.ok(elapsedMs >= DELAY_MS, `the wait was reached after ${elapsedMs}ms, before the ${DELAY_MS}ms delay`)
+      const remaining = READY_TIMEOUT_MS - elapsedMs
+      // The mutation-critical bound. `#boot` sets its deadline after `began`, so the budget can
+      // exceed `remaining` only by the few ms between the two; 250ms of slack still leaves the
+      // bound at most 7.25s, far below the 10s a full-budget wait would be given.
+      assert.ok(timeoutMs <= remaining + 250, `the wait was given ${timeoutMs}ms; only about ${remaining}ms remained`)
+      // Generous on purpose. The deadline is set after `began` and the budget computed before the
+      // stub reads the clock, so the budget is never below `remaining` by arithmetic; this side
+      // only catches a budget cut for some other reason, and must not trip on a slow runner.
+      assert.ok(timeoutMs >= remaining - 1_000, `the wait was given ${timeoutMs}ms of the ${remaining}ms remaining`)
+    } finally {
+      await session.close('abandoned')
+    }
+  } finally {
+    PtyProcess.prototype.waitForOutput = original
+    delete process.env['ORCH_FAKE_READY_DELAY_MS']
+  }
+})
+
 test('#511 start(): once the un-negotiated child is dead, the refusal stops promising recovery', { timeout: 30_000 }, async () => {
   // The liveness guard in `#notAcceptingInput`, which nothing covered: `#onExit` does not touch
   // `#state`, so a child that dies after boot returned leaves a `running` session with
