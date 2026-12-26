@@ -94,17 +94,17 @@ test('#511 start(): a live child that never negotiates is handed back with a sta
       cwd: DIR,
       role: 'implementer',
       command: COMMAND,
-      readyTimeoutMs: 1_500,
+      readyTimeoutMs: 4_000,
     })
     const elapsed = Date.now() - began
     try {
       assert.equal(session.acceptsInput, false)
       const notices = session.startupNotices.filter((n) => NOT_NEGOTIATED.test(n))
       assert.equal(notices.length, 1, `startup notices were: ${JSON.stringify(session.startupNotices)}`)
-      // ONE deadline: the interactive wait got what was left of 1.5s, not a 30s window of its own.
+      // ONE deadline: the interactive wait got what was left of 4s, not a 30s window of its own.
       // The slack above it is `waitQuiet`'s 700ms settle and process start.
-      assert.ok(waitedMs(notices[0]!) <= 1_500, notices[0])
-      assert.ok(elapsed < 1_500 + 5_000, `start() took ${elapsed}ms against a 1.5s --ready-timeout`)
+      assert.ok(waitedMs(notices[0]!) <= 4_000, notices[0])
+      assert.ok(elapsed < 4_000 + 5_000, `start() took ${elapsed}ms against a 4s --ready-timeout`)
     } finally {
       await session.close('abandoned')
     }
@@ -112,18 +112,25 @@ test('#511 start(): a live child that never negotiates is handed back with a sta
 })
 
 test('#511 start(): a marker that arrives after boot returned makes the seat usable, and the refusal before it says why', { timeout: 30_000 }, async () => {
-  // The marker lands at 6000ms and boot returns at about 1.7s here (a ~1s interactive wait plus
-  // `waitQuiet`'s 700ms settle), so it has ~4.3s of margin before the marker arrives. That margin
-  // is deliberate: #504 was this shape of test going intermittent on `macos-15-intel`, where the
-  // same stand-ins ran 1508-1555ms against a 1500ms window. A boot that slips past the marker fails
-  // the first assertion below and reads as a broken recovery path, not a slow runner. Do not
-  // tighten it just to make the suite faster.
-  await withLateMarker('6000', async () => {
+  // Two margins, both deliberate, both from `macos-15-intel`, where #504 measured these stand-ins
+  // at 1508-1555ms against a 1500ms window.
+  //
+  // 1. Before boot: the 4s ready budget is ONE deadline shared by two phases -- the stand-in
+  //    starting and reporting SessionStart, then the interactive wait, which gets what is left.
+  //    At 1s (#512) the first phase alone could use all of it, and boot failed with "never
+  //    reported SessionStart" before the late marker could matter (#529). 4s leaves that phase
+  //    more than twice #504's worst case and still leaves the wait a budget to run out.
+  // 2. After boot: boot returns at about 4.7s (the 4s budget plus `waitQuiet`'s 700ms settle) and
+  //    the marker lands at 10s, so ~5.3s of margin. A boot that slips past the marker fails the
+  //    first assertion below and reads as a broken recovery path, not a slow runner.
+  //
+  // Do not tighten either just to make the suite faster.
+  await withLateMarker('10000', async () => {
     const session = await ClaudePtyHookAdapter.start({
       cwd: DIR,
       role: 'implementer',
       command: COMMAND,
-      readyTimeoutMs: 1_000,
+      readyTimeoutMs: 4_000,
     })
     try {
       assert.equal(session.acceptsInput, false, 'boot returned after the marker; the probe is not testing a late one')
@@ -134,7 +141,7 @@ test('#511 start(): a marker that arrives after boot returned makes the seat usa
       assert.ok(refusal instanceof Error, 'a send before the marker was accepted')
       assert.notEqual(refusal.message, 'session is not accepting input')
       assert.match(refusal.message, /^session is not accepting input: boot waited /)
-      assert.ok(waitedMs(refusal.message) <= 1_000, refusal.message)
+      assert.ok(waitedMs(refusal.message) <= 4_000, refusal.message)
       const raw = await session.submitRaw('/too-early').then(
         () => undefined,
         (e: unknown) => e,
@@ -142,7 +149,7 @@ test('#511 start(): a marker that arrives after boot returned makes the seat usa
       assert.ok(raw instanceof Error, 'a raw submission before the marker was accepted')
       assert.equal(raw.message, refusal.message)
 
-      const until = Date.now() + 10_000
+      const until = Date.now() + 15_000
       while (!session.acceptsInput && Date.now() < until) await new Promise((r) => setTimeout(r, 50))
       assert.equal(session.acceptsInput, true, 'the late marker never made the seat accept input')
 
@@ -203,7 +210,7 @@ test('#511 start(): once the un-negotiated child is dead, the refusal stops prom
         cwd: DIR,
         role: 'implementer',
         command: COMMAND,
-        readyTimeoutMs: 1_000,
+        readyTimeoutMs: 4_000,
       })
       try {
         // While it is alive, the refusal explains itself. Asserted here so this test proves the
