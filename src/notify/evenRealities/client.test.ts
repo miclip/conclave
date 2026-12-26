@@ -11,7 +11,8 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
-import { ServerResponse } from 'node:http'
+import { createServer, ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { EvenRealitiesBridge, deliver, type SessionMetadata } from './client.ts'
 
 /** A run's metadata as a session would describe it; mutable so a test can advance it. */
@@ -28,23 +29,86 @@ async function bridge(): Promise<EvenRealitiesBridge> {
   return b
 }
 
-/** Read Server-Sent Events until `want` frames have arrived. */
-async function frames(url: string, want: number, signal: AbortSignal): Promise<Record<string, unknown>[]> {
-  const res = await fetch(url, { signal })
-  const reader = res.body!.getReader()
-  const out: Record<string, unknown>[] = []
-  let buf = ''
-  while (out.length < want) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buf += new TextDecoder().decode(value)
-    for (const chunk of buf.split('\n\n')) {
-      const line = chunk.split('\n').find((l) => l.startsWith('data: '))
-      if (line) out.push(JSON.parse(line.slice(6)) as Record<string, unknown>)
+type Frame = Record<string, unknown>
+
+/** An opened event stream: `ready` once the stream is attached, `frames` once `want` have arrived. */
+interface Stream {
+  /**
+   * Resolves when `fetch()` has the response. The bridge adds the client to the session in the
+   * same tick as the first write, and the headers go out on that write, so by the time they are
+   * here the client is attached: a `send` after this is PUSHED, not buffered for replay.
+   */
+  ready: Promise<void>
+  /**
+   * Rejects, naming what had arrived, if `want` frames have not: within `timeoutMs`, or as soon
+   * as the stream ends short. Never resolves with fewer than `want`.
+   */
+  frames: Promise<Frame[]>
+}
+
+/**
+ * Open `/api/events` and read Server-Sent Events until `want` frames have arrived.
+ *
+ * A frame may arrive split across reads -- the stream is bytes, not frames -- so the tail after
+ * the last `\n\n` is kept for the next read, and decoding is streaming so a multi-byte character
+ * split across two chunks is not mangled either. `onChunk` sees each decoded chunk as it lands.
+ */
+function open(
+  url: string,
+  want: number,
+  signal: AbortSignal,
+  { timeoutMs = 5_000, onChunk }: { timeoutMs?: number; onChunk?: (chunk: string) => void } = {},
+): Stream {
+  const mine = new AbortController()
+  const response = fetch(url, { signal: AbortSignal.any([signal, mine.signal]) })
+  const out: Frame[] = []
+  let raw = ''
+  // One message for both ways of coming up short, so the two cannot drift apart.
+  const short = (why: string) =>
+    new Error(
+      `${out.length} of ${want} SSE frame(s) ${why} from ${url}\n` +
+        `frames: ${JSON.stringify(out)}\nraw: ${JSON.stringify(raw)}`,
+    )
+  const reading = (async () => {
+    const reader = (await response).body!.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    while (out.length < want) {
+      const { value, done } = await reader.read()
+      if (done) throw short('before the stream ended')
+      const chunk = decoder.decode(value, { stream: true })
+      raw += chunk
+      onChunk?.(chunk)
+      buf += chunk
+      const parts = buf.split('\n\n')
+      buf = parts.pop()!
+      for (const part of parts) {
+        const line = part.split('\n').find((l) => l.startsWith('data: '))
+        if (line) out.push(JSON.parse(line.slice(6)) as Frame)
+      }
     }
-    buf = ''
-  }
-  return out
+    return out
+  })()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      mine.abort()
+      reject(short(`within ${timeoutMs} ms`))
+    }, timeoutMs)
+    timer.unref?.()
+  })
+  const frames = Promise.race([reading, late]).finally(() => clearTimeout(timer))
+  // Handled here so a reader nobody awaits (a test that only needs the client attached) cannot
+  // become an unhandled rejection; whoever does await it still sees the rejection.
+  for (const p of [frames, late, reading]) p.catch(() => undefined)
+  const ready = response.then(() => undefined)
+  ready.catch(() => undefined)
+  return { ready, frames }
+}
+
+/** Read Server-Sent Events until `want` frames have arrived: for a replay, where nothing need wait for the attach. */
+function frames(url: string, want: number, signal: AbortSignal): Promise<Frame[]> {
+  return open(url, want, signal).frames
 }
 
 /** `POST /api/question-response`, as the app sends it. */
@@ -75,16 +139,90 @@ test('#184 a notification reaches a connected client as an SSE frame', async (t)
   const ac = new AbortController()
   t.after(() => ac.abort())
 
-  const reading = frames(`${b.url}/api/events?sessionId=run-1&token=tok`, 1, ac.signal)
-  // Let the stream attach before sending, or the message is buffered rather than pushed --
-  // which is correct behaviour and not what this test is about.
-  await new Promise((r) => setTimeout(r, 100))
+  const stream = open(`${b.url}/api/events?sessionId=run-1&token=tok`, 1, ac.signal)
+  // Attached before sending, or the message is buffered rather than pushed -- which is correct
+  // behaviour and not what this test is about.
+  await stream.ready
   b.send('run-1', { type: 'notification', title: 'Decided', message: 'letting the advisor fix land' })
 
-  const [msg] = await reading
+  const [msg] = await stream.frames
   assert.equal(msg?.['type'], 'notification')
   assert.equal(msg?.['title'], 'Decided')
   assert.equal(msg?.['message'], 'letting the advisor fix land')
+})
+
+test('#543 a frame split across two writes is read as one frame, not dropped or half-parsed', async (t) => {
+  // The reader's own regression, against a real server: the bytes of one frame arrive in two
+  // reads, and the first read must not be parsed as if it were complete. The second half is not
+  // written until the first has been READ, so the split is on the wire, not just in the source.
+  let firstHalfRead!: () => void
+  const halfRead = new Promise<void>((r) => (firstHalfRead = r))
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(':ok\n\nid: 1\ndata: {"type":"notification","mess')
+    void halfRead.then(() => res.write('age":"whole — après"}\n\n'))
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => server.close())
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const { port } = server.address() as AddressInfo
+  const chunks: string[] = []
+  const stream = open(`http://127.0.0.1:${port}/`, 1, ac.signal, {
+    onChunk: (c) => {
+      chunks.push(c)
+      if (c.includes('"mess')) firstHalfRead()
+    },
+  })
+  assert.deepEqual(await stream.frames, [{ type: 'notification', message: 'whole — après' }])
+  assert.ok(chunks.length >= 2, `the frame arrived in more than one read: ${JSON.stringify(chunks)}`)
+  assert.ok(!chunks[0]!.includes('\n\n', chunks[0]!.indexOf('id: 1')), 'the first read ended mid-frame')
+})
+
+/** A real server that writes `body` to every request, then holds the stream open or ends it. */
+async function sse(t: import('node:test').TestContext, body: string, end: boolean): Promise<string> {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    if (end) res.end(body)
+    else res.write(body)
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+}
+
+const oneFrame = ':ok\n\nid: 1\ndata: {"type":"notification","message":"only one"}\n\n'
+
+test('#543 a frame that never comes fails at the deadline, naming what did come', async (t) => {
+  const url = await sse(t, oneFrame, false)
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const started = Date.now()
+  await assert.rejects(open(url, 2, ac.signal, { timeoutMs: 200 }).frames, (e: Error) => {
+    assert.match(e.message, /^1 of 2 SSE frame\(s\) within 200 ms from http:\/\/127\.0\.0\.1:\d+\//)
+    assert.ok(e.message.includes('frames: [{"type":"notification","message":"only one"}]'), e.message)
+    assert.ok(e.message.includes(`raw: ${JSON.stringify(oneFrame)}`), e.message)
+    return true
+  })
+  assert.ok(Date.now() - started < 2_000, 'at the deadline, not at the test timeout')
+})
+
+test('#543 a stream that ends short fails as it ends, not with a short array', async (t) => {
+  const url = await sse(t, oneFrame, true)
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const started = Date.now()
+  // A deadline far beyond the test, so only the end of the stream can be what settled it.
+  await assert.rejects(open(url, 2, ac.signal, { timeoutMs: 60_000 }).frames, (e: Error) => {
+    assert.match(e.message, /^1 of 2 SSE frame\(s\) before the stream ended from http:\/\/127\.0\.0\.1:\d+\//)
+    assert.ok(e.message.includes('frames: [{"type":"notification","message":"only one"}]'), e.message)
+    assert.ok(e.message.includes(`raw: ${JSON.stringify(oneFrame)}`), e.message)
+    return true
+  })
+  assert.ok(Date.now() - started < 2_000, 'as it ended, not at the deadline')
 })
 
 test('#184 a client that connects late can replay what it missed', async (t) => {
@@ -367,15 +505,15 @@ test('#278 a live push reaches the stream of the run it is for, and no other', a
   b.openSession('run-2', () => meta({ title: 'the other thing', cwd: '/p' }))
   const ac = new AbortController()
   t.after(() => ac.abort())
-  const one = frames(`${b.url}/api/events?sessionId=run-1&token=tok`, 1, ac.signal)
-  const two = frames(`${b.url}/api/events?sessionId=run-2&token=tok`, 1, ac.signal)
-  await new Promise((r) => setTimeout(r, 100))
+  const one = open(`${b.url}/api/events?sessionId=run-1&token=tok`, 1, ac.signal)
+  const two = open(`${b.url}/api/events?sessionId=run-2&token=tok`, 1, ac.signal)
+  await Promise.all([one.ready, two.ready])
 
   b.send('run-1', { type: 'notification', title: 'n', message: 'for one' })
-  assert.deepEqual((await one).map((m) => m['message']), ['for one'])
+  assert.deepEqual((await one.frames).map((m) => m['message']), ['for one'])
   // Sent AFTER run-1's. If run-2's stream had been given run-1's line, this is not its first frame.
   b.send('run-2', { type: 'notification', title: 'n', message: 'for two' })
-  assert.deepEqual((await two).map((m) => m['message']), ['for two'])
+  assert.deepEqual((await two.frames).map((m) => m['message']), ['for two'])
 })
 
 test('#278 opening a run that is already open keeps what it has', async (t) => {
@@ -431,9 +569,9 @@ test('#290 detaching a run settles its question skip and keeps everything else: 
   t.after(() => b.close())
   const ac = new AbortController()
   t.after(() => ac.abort())
-  const reading = frames(`${b.url}/api/events?sessionId=run-1&token=tok`, 2, ac.signal)
-  // Let the stream attach first, so both frames below are pushed to it rather than buffered.
-  await new Promise((r) => setTimeout(r, 100))
+  const stream = open(`${b.url}/api/events?sessionId=run-1&token=tok`, 2, ac.signal)
+  // Attached first, so both frames below are pushed to it rather than buffered.
+  await stream.ready
   const one = b.ask('run-1', q)
   await new Promise((r) => setTimeout(r, 20))
 
@@ -446,7 +584,7 @@ test('#290 detaching a run settles its question skip and keeps everything else: 
   assert.equal(listed.sessions[0]?.status, 'busy', "the run's own status, not awaiting")
   // The stream was not ended: a push after the detach still reaches the client it had.
   b.send('run-1', { type: 'notification', title: 'after', message: 'still here' })
-  assert.deepEqual((await reading).map((f) => f['type']), ['user_question', 'notification'])
+  assert.deepEqual((await stream.frames).map((f) => f['type']), ['user_question', 'notification'])
   const buffered = (await (await fetch(`${b.url}/api/messages?token=tok&sessionId=run-1`)).json()) as { messages: unknown[] }
   assert.equal(buffered.messages.length, 2, 'the buffer is intact')
   // Idempotent, and harmless on an unknown id.
@@ -633,7 +771,7 @@ test('#280 the unmatched-route refusal lists /api/prompt as served and says what
 })
 
 /**
- * Attach a stream and give it time to be on the wire, so what follows is PUSHED rather than
+ * Attach a stream and wait until it is attached, so what follows is PUSHED rather than
  * buffered for replay. `want` counts the frames the reader waits for. Wrapped, because an
  * async function that returns a promise hands back its RESOLUTION, and awaiting that here
  * would wait for frames that nothing has sent yet.
@@ -641,9 +779,9 @@ test('#280 the unmatched-route refusal lists /api/prompt as served and says what
 async function attached(t: import('node:test').TestContext, b: EvenRealitiesBridge, want: number) {
   const ac = new AbortController()
   t.after(() => ac.abort())
-  const reading = frames(`${b.url}/api/events?sessionId=run-1&token=tok`, want, ac.signal)
-  await new Promise((r) => setTimeout(r, 100))
-  return { reading }
+  const stream = open(`${b.url}/api/events?sessionId=run-1&token=tok`, want, ac.signal)
+  await stream.ready
+  return { reading: stream.frames }
 }
 
 test('#285 a /api/question-response answer is confirmed on the stream, and the stream is closed right behind it', async (t) => {
@@ -730,8 +868,7 @@ test('#285 a client that left before the answer does not hold it, and the next o
   const b = await bridge()
   t.after(() => b.close())
   const gone = new AbortController()
-  void frames(`${b.url}/api/events?sessionId=run-1&token=tok`, 9, gone.signal).catch(() => undefined)
-  await new Promise((r) => setTimeout(r, 100))
+  await open(`${b.url}/api/events?sessionId=run-1&token=tok`, 9, gone.signal).ready
   const asked = b.ask('run-1', q)
   await new Promise((r) => setTimeout(r, 20))
   gone.abort()
