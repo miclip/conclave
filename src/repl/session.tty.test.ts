@@ -24,6 +24,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
+import { DEFAULT_OVERALL_MS } from '../testkit/untilText.ts'
 import { Progress } from './render.ts'
 
 const REPO = join(import.meta.dirname, '..', '..')
@@ -429,10 +430,22 @@ async function spawnConsole(
      * for why that is a sharper instrument rather than a rigged one.
      */
     async until(pred: (s: string) => boolean, ms = 60_000): Promise<boolean> {
-      const deadline = Date.now() + ms
+      // `ms` is a QUIET limit: it restarts whenever the pty delivers bytes, so a console still
+      // drawing is never cut off for being slow, and `DEFAULT_OVERALL_MS` is the backstop (#544).
+      // Measured on `buf`, the real stream, not on the lagging view -- the view only moves when
+      // the loop moves it, so it would count the loop's own progress as the console's.
+      const started = Date.now()
+      let changedAt = started
+      let seenBytes = buf.length
       /** Where the view stood the first time the predicate held. See `lookLateBy`. */
       let heldAt: number | undefined
-      while (Date.now() < deadline) {
+      for (;;) {
+        const now = Date.now()
+        if (buf.length !== seenBytes) {
+          seenBytes = buf.length
+          changedAt = now
+        }
+        if (now - changedAt >= ms || now - started >= DEFAULT_OVERALL_MS) break
         if (pred(view())) {
           if (heldAt === undefined) heldAt = shown
           if (piece === undefined || shown - heldAt >= (observe.lookLateBy ?? 0)) return true
