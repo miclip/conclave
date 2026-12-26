@@ -40,6 +40,7 @@ import {
 } from '../testkit/fifoRecipe.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { RESOURCES_PREFIX } from '../testkit/unheldTeardown.fixture.ts'
+import { DEFAULT_OVERALL_MS, untilProgress, untilText } from '../testkit/untilText.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import type { Verdict } from '../contract/outcome.ts'
 import type { ChildLiveness } from '../outcomes/liveness.ts'
@@ -1873,14 +1874,6 @@ async function untilWith<T>(what: string, read: () => T | undefined | false, ms 
   }
 }
 
-async function untilText(what: string, text: () => string, re: RegExp, ms = 5000): Promise<void> {
-  const deadline = Date.now() + ms
-  for (;;) {
-    if (re.test(text())) return
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}:\n${text()}`)
-    await new Promise((r) => setTimeout(r, 20))
-  }
-}
 
 test('a verdict withdrawn while the operator reads the pause is surfaced in the console', async (t) => {
   const dir = repo(t)
@@ -4624,10 +4617,20 @@ test('a compaction-driven withdrawal lets /continue through, the same as any oth
   const reasons = new Set<string>()
   const refusals: string[] = []
   /** Walk to the pause the withdrawal is on, resuming anything else on the way. */
+  // The 20s is a QUIET limit, not a total: this walks a run through every pause on the way, so
+  // the total is the run's, and the deadline restarts while the console is still writing (#544).
   const untilWithdrawnPause = async (ms = 20_000) => {
-    const t = Date.now()
+    const started = Date.now()
+    let changedAt = started
+    let lastText = out.text()
     let answered: string | undefined
-    while (Date.now() - t < ms) {
+    for (;;) {
+      const now = Date.now()
+      if (out.text() !== lastText) {
+        lastText = out.text()
+        changedAt = now
+      }
+      if (now - changedAt >= ms || now - started >= DEFAULT_OVERALL_MS) break
       const f = resolveSession(dir)
       if ('session' in f && f.session.status.state === 'paused') {
         const p = f.session.status.pause
@@ -4643,7 +4646,9 @@ test('a compaction-driven withdrawal lets /continue through, the same as any oth
       }
       await new Promise((r) => setTimeout(r, 50))
     }
-    throw new Error(`timed out; console said:\n${out.text().slice(-900)}`)
+    throw new Error(
+      `timed out (${Date.now() - changedAt >= ms ? `silence: no console output for ${Date.now() - changedAt}ms` : `overall: ${Date.now() - started}ms`}); console said:\n${out.text().slice(-900)}`,
+    )
   }
   const withdrawn = await untilWithdrawnPause()
 
@@ -5820,7 +5825,7 @@ test('any live seat is addressable by its own id, and a name no seat has is refu
   // two ways this run can finish -- and it is the fast one: it tears the relay down while the
   // queued message is still waiting for the next turn boundary, so the seat never receives it
   // and the assertion below fails every time rather than flaking. Waited for, not slept on.
-  await untilValue(
+  await untilProgress(
     'implementer-2 to actually be handed the message',
     () => beta.received.find((r) => r.includes('src/adapters')),
     out.text,
@@ -5942,7 +5947,7 @@ test('with no run in flight, a named seat is asked DIRECTLY, and only that seat 
   // OBSERVED, not slept on, and in both directions: the seat was handed the question, and the
   // answer came back to the operator. A test that only waited for the question would pass on a
   // console that asks and never renders the reply, which is the whole value of this path.
-  await untilValue(
+  await untilProgress(
     'implementer-2 to be handed the question',
     () => beta.received.find((r) => r.includes('start the server so I can try it')),
     out.text,

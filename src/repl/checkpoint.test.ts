@@ -38,6 +38,7 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { endAfterRunEnded } from '../testkit/afterRun.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { untilText } from '../testkit/untilText.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { main } from '../../bin/conclave.ts'
@@ -127,26 +128,6 @@ function slow(id: string, agent: string, replies: string[], ms = 250): FakeRotat
   const s = new FakeRotationSession(id, agent, replies)
   s.delayMs = ms
   return s
-}
-
-/**
- * Wait for the console to have WRITTEN something, then act.
- *
- * Every test below that answers a pause uses this and a live `PassThrough` rather than
- * `script([...])`, and the first draft of this file is why. A timed script writes its line after
- * a fixed gap, and `/continue` that lands before the pause exists is answered with
- * `not paused (running)` and DROPPED -- so the run then sits at a pause nothing will ever answer
- * and the test hangs rather than failing. That is the sampling-instead-of-waiting fault #179
- * catalogued, and it is worse here than usual: the symptom is a suite that never finishes, which
- * reads as an environment problem rather than as a test that was written wrong.
- */
-async function untilText(what: string, text: () => string, re: RegExp, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms
-  for (;;) {
-    if (re.test(text())) return
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}:\n${text()}`)
-    await new Promise((r) => setTimeout(r, 20))
-  }
 }
 
 /** A run this file started, with what its teardown waits on. */
@@ -508,8 +489,7 @@ test('/checkpoint at a checkpoint pause, then /continue, tells the advisor the n
   await untilText('the replacement', out.text, /replaced the signalled checkpoint: the parser lands/)
   const pauses = () => (out.text().match(/paused operator_checkpoint/g) ?? []).length
   input.write('/continue\n')
-  const deadline = Date.now() + 10_000
-  while (pauses() < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25))
+  await untilText('the second checkpoint pause', out.text, /paused operator_checkpoint[\s\S]*paused operator_checkpoint/)
   assert.equal(pauses(), 2, `the run stops again at the docs checkpoint: ${out.text()}`)
   input.write('/abort\n')
   await afterRun
