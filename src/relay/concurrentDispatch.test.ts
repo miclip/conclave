@@ -1352,6 +1352,87 @@ test('stopping the relay with two seats mid-turn does not wait for either turn (
   for (const id of held) assert.match(lost[0]!, new RegExp(`\\b${id}\\b`), `naming ${id}`)
 })
 
+/**
+ * A seat whose held turn ends INSIDE its graceful close, and which says when the relay has read it.
+ *
+ * The shape of #526, made deterministic. `stop()` closes the participants in order, the advisor
+ * first, so by the time this seat's close runs the loop has already been thrown out of its advisor
+ * turn and has written the unfinished-turn note naming this seat's task. The turn then ends here,
+ * after the note, which is what a real adapter reconciling its transcript on close does. A turn
+ * released by the test after `stop()` returned would not show this: its poll has already been
+ * abandoned on the close signal, so it produces no report to land late.
+ *
+ * `consumed` is the observable end of the turn: `#exchangeTurn` reads the snapshot once, after
+ * `turn_end`, and everything from that read to the report being recorded is synchronous or
+ * microtask-bound -- so one macrotask after it, the turn has finished whatever it was going to do.
+ */
+class LateEndingSeat extends FakeRotationSession {
+  #released = false
+  consumed = false
+  override async close(mode?: Parameters<FakeRotationSession['close']>[0]): Promise<void> {
+    if (this.holding) {
+      this.#released = true
+      this.releaseTurn()
+    }
+    await super.close(mode)
+  }
+  override async snapshot(): ReturnType<FakeRotationSession['snapshot']> {
+    // Only the turn's own read: anything else that snapshots the seat after the close is not the
+    // turn finishing, and counting it would end the wait early.
+    const fromExchange = new Error().stack?.includes('#exchangeTurn') ?? false
+    const snap = await super.snapshot()
+    if (this.#released && fromExchange) this.consumed = true
+    return snap
+  }
+}
+
+test('a seat turn that ends after the run has ended is not recorded as a report to the advisor (#526)', async (t) => {
+  // Alpha reports and the advisor's turn that reads it is held; beta is still mid-turn. `stop()`
+  // throws the loop out of that advisor turn, so the loop's `finally` names beta's task as
+  // unfinished -- "their reports never reached the advisor" -- and only then does beta's turn end.
+  // Measured before the fix: the report was recorded anyway, `to: ['advisor']`, after the note
+  // that said it never arrived, and `--resume` replays the log as what was said.
+  const lead = new FakeRotationSession('lead-1', 'lead', ['@seat seat-alpha: Quick work.\n@seat seat-beta: Slow work.', 'Noted.', 'DONE', 'DONE'])
+  const alpha = new FakeRotationSession('alpha-1', 'alpha', ['ack', 'ALPHA FINISHED', 'NONE'])
+  const beta = new LateEndingSeat('beta-1', 'beta', ['ack', 'BETA FINISHED', 'NONE'])
+  const relay = await Relay.start({
+    registry: registryOf({ lead, alpha, beta }),
+    cwd: tempRepo(t),
+    lead: LEAD,
+    implementer: SEATS[0],
+    implementers: [...SEATS],
+    maxAdvisorTurns: 8,
+  })
+  t.after(() => relay.stop())
+  lead.holdTurn = 1 // Turn 0 answers the goal; turn 1 is the one handed alpha's report.
+  beta.holdTurn = 1 // Turn 0 is the briefing.
+  const run = relay.start('Keep the work moving.')
+  await waitFor('the advisor to be reading alpha\'s report while beta works', () => lead.holding && beta.holding)
+
+  await valueOf('stop()', tracked(relay.stop()))
+  assert.equal((await run.result()).reason, 'stopped')
+  await waitFor('beta\'s late turn to be read by the relay', () => beta.consumed)
+  await new Promise((r) => setImmediate(r))
+
+  const at = relay.log.findIndex((m) => m.kind === 'note' && /turn\(s\) unfinished/.test(m.text))
+  const dump = relay.log.map((m) => `${m.seq} ${m.kind} ${m.from}->${m.to.join(',')}: ${m.text}`).join('\n')
+  assert.ok(at >= 0, `precondition: the run named an unfinished turn; the log said:\n${dump}`)
+  assert.match(relay.log[at]!.text, /1 seat turn\(s\) unfinished: t-2\b/, 'precondition: and it is beta\'s')
+  const after = relay.log.slice(at + 1)
+  assert.deepEqual(
+    after.filter((m) => m.kind === 'report' && m.from === 'seat-beta').map((m) => m.text),
+    [],
+    `no report from beta may follow the note saying it never reached the advisor; the log said:\n${dump}`,
+  )
+  // Whatever IS kept of the late turn is kept as orchestrator record, never as something said to a
+  // participant: the log is what `--resume` replays as the conversation.
+  assert.deepEqual(
+    after.filter((m) => m.kind !== 'note').map((m) => `${m.kind} ${m.from}`),
+    [],
+    `only notes may follow the unfinished-turn note; the log said:\n${dump}`,
+  )
+})
+
 test('an abort accepted while a halt is measuring the child opens no pause (#523)', async (t) => {
   // `#halt` awaits a liveness reading before it opens the pause, so an abort can be accepted
   // after the halt began. The reading is where this test accepts it.
