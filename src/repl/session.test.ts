@@ -5165,6 +5165,9 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
   const runLog = join(dir, '.conclave', 'runs', 'mid-turn.ndjson')
   const logLines = () => readFileSync(runLog, 'utf8').split('\n').filter(Boolean).length
   let linesAtReturn: number | undefined
+  let outAtReturn: string | undefined
+  // Set by the relay's own routing, ahead of anything the console decides to show (#551).
+  let lateNote = false
   const degrading = slow('beta', 'beta', ['ack', 'Rewrote the docs.', 'NONE', 'NONE'], 300)
   degrading.childPid = 22
   // Turn 0 is the briefing, so turn 1 is the first turn that does work. Compaction there is
@@ -5204,6 +5207,9 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
     },
     input,
     output: out.stream,
+    onRelayLog: (m) => {
+      if (/transcript still showed the turn in progress/.test(m.text)) lateNote = true
+    },
   })
   try {
     const until = async (pred: (f: ReturnType<typeof resolveSession>) => boolean, ms = 30_000) => {
@@ -5277,6 +5283,7 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
     }
     input.end()
     await running
+    outAtReturn = out.text()
     linesAtReturn = logLines()
   }
 
@@ -5286,9 +5293,16 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
   // to the advisor -- about a second later, under a summary that said it never reached the advisor.
   await waitFor(() => consumed, { within: 10_000, describe: 'the relay to read the released turn' })
   await new Promise((r) => setImmediate(r))
-  // The late turn DID record something, or this proves nothing about the writer: the console is
-  // still handed every message, so the note shows up there.
-  assert.match(out.text(), /transcript still showed the turn in progress/, 'precondition: the late turn recorded a note')
+  await waitFor(() => lateNote, { within: 10_000, describe: 'the late turn to record its note' })
+  // The late turn DID record something, or this proves nothing about the writer or the console.
+  // Observed through the relay's own routing rather than the console's output, which is the
+  // thing that must now stay quiet (#551).
+  assert.equal(lateNote, true, 'precondition: the late turn recorded a note')
+  assert.equal(
+    out.text(),
+    outAtReturn,
+    `the console rendered after runSession resolved:\n${out.text().slice(outAtReturn?.length ?? 0)}`,
+  )
   assert.equal(
     logLines(),
     linesAtReturn,

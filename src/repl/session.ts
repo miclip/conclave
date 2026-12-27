@@ -342,6 +342,12 @@ export interface SessionOptions {
    */
   sendPreconditionMs?: number | undefined
   /**
+   * Handed every message the relay routes, before any console guard decides whether to record
+   * or render it. Test-only: it lets a test see that a message was produced without reading
+   * the console's output for it, which is what an output-stays-quiet assertion cannot do (#551).
+   */
+  onRelayLog?: ((m: RelayMessage) => void) | undefined
+  /**
    * A routing log to replay into both seats, continuing a run rather than restarting it.
    *
    * The console had neither half of this: it replayed nothing, and it RECORDED nothing, so a
@@ -1383,6 +1389,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
   const runLogPath =
     opts.runLog ?? join(opts.cwd, '.conclave', 'runs', `session-${Date.now()}.ndjson`)
   const runLog = new RunLogWriter(runLogPath)
+  // Set beside `runLog.close()` in the teardown `finally`: once `runSession` returns, its output
+  // belongs to the caller, and a seat turn that finishes late must not render into it (#551).
+  let renderClosed = false
 
   const relay = await Relay.start({
     // The same registry the seats were validated against above, not a second one built here.
@@ -1433,7 +1442,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // nothing to say which was which.
       //
       // Piped input has no box, so there this is the only copy and it must still print.
+      opts.onRelayLog?.(m)
       runLog.write(m)
+      if (renderClosed) return
       if (screen && injectedHere.delete(m.text)) return
       write(renderMessage(m, width))
     },
@@ -2872,7 +2883,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2925`, `src/repl/session.ts:2960`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2936`, `src/repl/session.ts:2971`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -3290,7 +3301,9 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // Last, on every exit from the session's main `try` -- a return, a throw, or a teardown
       // that threw -- so once this function has returned, a turn that finishes late cannot append
       // to a log the caller now owns (#526). NOT every exit after the writer and relay are created:
-      // a throw between `new RunLogWriter` and that `try` never reaches this `finally`.
+      // a throw between `new RunLogWriter` and that `try` never reaches this `finally`. The
+      // console's render of the same messages closes with it (#551).
+      renderClosed = true
       runLog.close()
     }
   }
