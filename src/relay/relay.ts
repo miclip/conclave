@@ -7947,6 +7947,18 @@ export class Relay {
      */
     const abandoned: string[] = []
     /**
+     * Set as THIS run's loop unwinds, before the note naming what was lost (#526).
+     *
+     * A turn still in flight then has no one left to route it, and the note has already told the
+     * reader its report never reached the advisor. Local to this call rather than read off the
+     * relay or the handle, for two reasons. `#ended` is relay-wide and cleared when the next run
+     * starts, so a turn from an old run finishing after that would read as live again. And the
+     * handle ends too EARLY: `stop()` settles it before it closes the sessions, and a verdict the
+     * close produces for the turn the loop is still waiting on is used, not discarded
+     * (stopWhilePaused.test.ts) -- that turn is not late, because the loop is still there to take it.
+     */
+    let unwound = false
+    /**
      * The last instruction text dispatched to each seat, used for repeat-suppression (#218).
      *
      * An exact `===` match between a reconstructed instruction and the last instruction sent to
@@ -8030,6 +8042,12 @@ export class Relay {
         // a send that fails never actually reached it, so it must not become the "last"
         // instruction a repeat is checked against (#218).
         lastInstructionBySeat.set(exec.seat, task.instruction)
+        // The loop that would have routed this has gone, and its note already said the report
+        // never reached the advisor. Recording it now would put a report addressed to the advisor
+        // in the log after that note, which `--resume` replays as said -- and, at the console,
+        // write to the run log after `runSession` has returned (#526). It is dropped here, the one
+        // place every turn's report is recorded, so nothing downstream needs to know.
+        if (unwound) return { task, seat, exec, report }
         const recorded = this.#record({
           from: seat.id,
           fromRank: 'implementer',
@@ -9822,6 +9840,7 @@ export class Relay {
       }
       return this.#end('budget')
     } finally {
+      unwound = true
       // Turns still outstanding when the run ended, named rather than dropped.
       //
       // A backstop now rather than the normal case. Every ending the loop DECIDES on drains

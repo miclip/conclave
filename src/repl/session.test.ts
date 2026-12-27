@@ -5075,7 +5075,7 @@ test('a participant-scoped pause samples that seat and no other, at every reason
   assert.deepEqual(sampled(pauseFor({ reason: 'rotation_candidate', participant: 'implementer-2' })), ['implementer-2'])
   assert.deepEqual(sampled(pauseFor({ reason: 'implementer_unanswered', participant: 'implementer-2' })), ['implementer-2'])
   // The ADVISOR is a participant like any other, and its own bad turn pauses the run
-  // (src/relay/relay.ts:8842). A rank scan for implementers sampled the wrong child here too.
+  // (src/relay/relay.ts:8860). A rank scan for implementers sampled the wrong child here too.
   assert.deepEqual(
     sampled(pauseFor({ reason: 'turn_incomplete', participant: 'advisor' }, { participant: 'advisor', endSeq: 2 })),
     ['advisor'],
@@ -5084,7 +5084,7 @@ test('a participant-scoped pause samples that seat and no other, at every reason
 
 test('a conclave- or workstream-scoped pause samples nobody, with no fall back to rank', () => {
   // Both conclave-scoped reasons. Resuming an `advisor_escalated` pause sends to the ADVISOR
-  // (src/relay/relay.ts:9230), so measuring implementer children was never the question; and
+  // (src/relay/relay.ts:9248), so measuring implementer children was never the question; and
   // `operator_requested` is consumed at an advisor-turn boundary. At N=1 that boundary has no
   // turn in flight; at N>1 its evidence may count sibling turns still outstanding (#377), but
   // `/continue` does not send into those children -- the dispatcher only hands work to a free
@@ -5092,7 +5092,7 @@ test('a conclave- or workstream-scoped pause samples nobody, with no fall back t
   assert.deepEqual(sampled(pauseFor({ reason: 'advisor_escalated' })), [])
   assert.deepEqual(sampled(pauseFor({ reason: 'operator_requested' })), [])
   // Workstream scope, and the id deliberately COLLIDES with a seat id -- at N=1 the workstream
-  // is named after the seat carrying the instruction (src/relay/relay.ts:9397), which is exactly
+  // is named after the seat carrying the instruction (src/relay/relay.ts:9415), which is exactly
   // the coincidence a guard could read as "so sample that seat". A workstream is not a seat.
   assert.deepEqual(sampled(pauseFor({ reason: 'authority_conflict', workstream: 'implementer' })), [])
 })
@@ -5108,7 +5108,7 @@ test('a scope naming a seat that is gone samples nobody rather than falling back
 test('a rotation_candidate pause on one seat resumes while the OTHER seat is genuinely mid-turn', async (t) => {
   // The production shape of the N>1 case the rank scan got wrong, and the reason it has to be
   // this shape: `rotation_candidate` carries NO `verdictOf` -- that field is set at two halt
-  // sites, both turn_incomplete (src/relay/relay.ts:8848, src/relay/relay.ts:9654) -- so under
+  // sites, both turn_incomplete (src/relay/relay.ts:8866, src/relay/relay.ts:9672) -- so under
   // the old expression this pause fell through to the rank scan and sampled EVERY implementer.
   // A simpler `turn_incomplete` fixture cannot show that: it populates the field, takes the
   // named-seat branch, and passes against the code being replaced.
@@ -5139,6 +5139,32 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
   const busySeat = new FakeRotationSession('alpha', 'alpha', ['ack', 'Did it.', 'NONE', 'NONE'])
   busySeat.holdTurn = 1
   busySeat.childPid = 11
+  // When the relay has READ the held turn, which is how its completion is observed below (#526).
+  // Only `#exchangeTurn`'s read counts: the console's run report snapshots every participant as it
+  // closes (`runReport`, src/relay/report.ts), and counting it ended the wait before the turn had,
+  // so the test passed with the late write still on its way.
+  //
+  // And that read is made to leave a mark the relay's own guard does not cover. After the release
+  // the transcript still shows the turn `in_progress`, past a settle window this test sets to 1ms,
+  // so `#exchangeTurn` records the "still showed the turn in progress" note BEFORE the report
+  // reaches `launch` -- an orchestrator note written by a turn that ended after the run did. The
+  // read itself waits out the window, so the first read is the last one; from its return to that
+  // note and on to the report is synchronous, and one macrotask after it the turn is over.
+  let released = false
+  let consumed = false
+  const snapshotOf = busySeat.snapshot.bind(busySeat)
+  busySeat.snapshot = async () => {
+    const fromExchange = new Error().stack?.includes('#exchangeTurn') ?? false
+    const snap = await snapshotOf()
+    if (!(released && fromExchange)) return snap
+    await new Promise((r) => setTimeout(r, 20))
+    consumed = true
+    const last = snap.turns.at(-1)
+    return last ? { ...snap, turns: [...snap.turns.slice(0, -1), { ...last, state: 'in_progress' as const }] } : snap
+  }
+  const runLog = join(dir, '.conclave', 'runs', 'mid-turn.ndjson')
+  const logLines = () => readFileSync(runLog, 'utf8').split('\n').filter(Boolean).length
+  let linesAtReturn: number | undefined
   const degrading = slow('beta', 'beta', ['ack', 'Rewrote the docs.', 'NONE', 'NONE'], 300)
   degrading.childPid = 22
   // Turn 0 is the briefing, so turn 1 is the first turn that does work. Compaction there is
@@ -5159,6 +5185,8 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
       { agent: 'beta', args: [] },
     ],
     rounds: 6,
+    runLog,
+    transcriptSettleMs: 1,
     // ARMS ROTATION, which is what makes degradation a pause instead of an ended run
     // (src/relay/relay.ts:6261). A command that exits 0 immediately: what the checks DO is
     // not what this test is about, only that a replacement would have something to reproduce.
@@ -5243,10 +5271,29 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
     // registered the scratch directory's cleanup before this test ran, and node:test runs `after`
     // hooks in registration order -- so a hooked shutdown fired after the directory was deleted
     // and recreated it. `finally` still runs on the failing path, which is why it was a hook.
-    if (busySeat.holding) busySeat.releaseTurn()
+    if (busySeat.holding) {
+      released = true
+      busySeat.releaseTurn()
+    }
     input.end()
     await running
+    linesAtReturn = logLines()
   }
+
+  // Nothing is written to the run log once `runSession` has returned (#526). The held turn was
+  // released just before the console closed, so it ends AFTER the run did: measured before the
+  // fix, the log had 15 lines when `running` resolved and a 16th -- this seat's report, addressed
+  // to the advisor -- about a second later, under a summary that said it never reached the advisor.
+  await waitFor(() => consumed, { within: 10_000, describe: 'the relay to read the released turn' })
+  await new Promise((r) => setImmediate(r))
+  // The late turn DID record something, or this proves nothing about the writer: the console is
+  // still handed every message, so the note shows up there.
+  assert.match(out.text(), /transcript still showed the turn in progress/, 'precondition: the late turn recorded a note')
+  assert.equal(
+    logLines(),
+    linesAtReturn,
+    `the run log grew after runSession resolved:\n${readFileSync(runLog, 'utf8').split('\n').slice(linesAtReturn).join('\n')}`,
+  )
 })
 
 test('an operator-requested pause samples nobody, even with a busy implementer child', async (t) => {

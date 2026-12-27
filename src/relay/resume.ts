@@ -39,14 +39,27 @@ import type { RelayMessage } from './message.ts'
 export class RunLogWriter {
   readonly path: string
   #failed = false
+  #closed = false
 
   constructor(path: string) {
     this.path = path
     mkdirSync(dirname(path), { recursive: true })
   }
 
+  /**
+   * The log is finished: nothing written after this reaches the file (#526).
+   *
+   * Called by the session that owns the log, as the last thing it does before returning. A seat
+   * turn still in flight when the run ended can finish after that, and what it records is not
+   * part of the run the log describes -- the summary has already said its report never arrived,
+   * and the caller may have moved or removed the directory the moment the session returned.
+   */
+  close(): void {
+    this.#closed = true
+  }
+
   write(message: RelayMessage): void {
-    if (this.#failed) return
+    if (this.#failed || this.#closed) return
     try {
       appendFileSync(this.path, `${JSON.stringify(message)}\n`)
     } catch (err) {
