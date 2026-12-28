@@ -551,6 +551,7 @@ export class FakeRotationSession implements AgentSession {
         state: t.verdict?.outcome ?? ('completed' as const),
         confidence: t.verdict?.confidence,
         provenance: t.verdict?.provenance,
+        ...(t.verdict?.modelRefusal ? { modelRefusal: t.verdict.modelRefusal } : {}),
         assistantText: t.prose,
         toolCalls: [],
       })),

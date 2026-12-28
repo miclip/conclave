@@ -42,6 +42,7 @@
  * decision by sidecar path as well as by content.
  */
 
+import { shellQuote } from '../process/shellQuote.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -640,18 +641,6 @@ export function notApplicableInSeatWorktree(seat: {
     runId: seat.runId,
     seat: seat.seatId,
   }
-}
-
-/**
- * A path as a single shell word, for a line an operator is meant to copy.
- *
- * Printed paths get pasted. An unquoted one breaks on a space and, worse, hands whatever the
- * path contains to the shell -- so a directory name is enough to run something the reader did
- * not type. Single quotes take everything literally; the dance around an embedded quote is the
- * only case that needs care.
- */
-function shellQuote(p: string): string {
-  return `'${p.split("'").join(`'"'"'`)}'`
 }
 
 export function formatCheckNotApplicableJson(r: CheckNotApplicable): string {

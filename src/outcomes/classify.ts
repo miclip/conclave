@@ -11,6 +11,7 @@
 
 import type {
   Confidence,
+  ModelRefusal,
   Outcome,
   Provenance,
   TurnLiveness,
@@ -59,6 +60,8 @@ export interface TranscriptState {
    * having to reach back into the transcript for it.
    */
   taskCompleteError?: string | undefined
+  /** Codex only: set alongside `taskCompleteError` when that error refused the model (#563). */
+  modelRefusal?: ModelRefusal | undefined
 }
 
 /**
@@ -241,7 +244,11 @@ export function classify(ev: Evidence): { state: TurnLiveness } & Partial<Verdic
       detail: 'the turn produced no report; the error is the only account of what happened',
       caveat: true,
     })
-    return { state: 'unknown_abnormal_end', ...verdict('unknown_abnormal_end', 'proven', p) }
+    return {
+      state: 'unknown_abnormal_end',
+      ...verdict('unknown_abnormal_end', 'proven', p),
+      ...(ev.transcript.modelRefusal ? { modelRefusal: ev.transcript.modelRefusal } : {}),
+    }
   }
 
   // 3. Positive completion, with no abort record to outrank it.

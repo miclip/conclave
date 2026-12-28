@@ -15,6 +15,7 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { MODEL_REFUSAL_ERROR, MODEL_REFUSAL_MESSAGE, UNRELATED_400_ERROR } from './modelRefusal.fixture.ts'
 import { parseClaude, parseCodex } from './parse.ts'
 
 // --- Claude Code -------------------------------------------------------------------
@@ -224,6 +225,49 @@ test('a task_complete carrying an error is not a completion (#35)', () => {
   // No report. Inventing one from the error text would put the vendor's words in the
   // participant's mouth and route them onward as though the advisor had said them.
   assert.equal(turns[0]!.report, undefined)
+})
+
+const errored = (error: { message: string; codex_error_info: string }) =>
+  parseCodex([
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'T1' } },
+    {
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'T1', last_agent_message: null, error },
+    },
+  ]).turns[0]!
+
+test('a provider refusal of the model is classified by its codes (#563)', () => {
+  const turn = errored(MODEL_REFUSAL_ERROR)
+  assert.deepEqual(turn.modelRefusal, {
+    code: 'model_not_found',
+    subreason: 'model_not_in_accessible_catalog',
+  })
+  assert.equal(turn.state, 'unknown_abnormal_end', 'still an errored ending')
+  assert.ok(
+    turn.provenance![0]!.detail.endsWith(MODEL_REFUSAL_MESSAGE),
+    'and the payload is still quoted whole',
+  )
+})
+
+test('a model refusal is recognised however its English is worded (#563)', () => {
+  const body = JSON.parse(MODEL_REFUSAL_MESSAGE)
+  body.error.message = 'reworded'
+  const turn = errored({ ...MODEL_REFUSAL_ERROR, message: JSON.stringify(body) })
+  assert.equal(turn.modelRefusal?.code, 'model_not_found')
+})
+
+test('an unrelated 400 is not a model refusal, even in the same words (#563)', () => {
+  const turn = errored(UNRELATED_400_ERROR)
+  assert.equal(turn.state, 'unknown_abnormal_end', 'precondition: it was read as an errored turn')
+  assert.equal(turn.modelRefusal, undefined)
+})
+
+test('an error message that is not the JSON envelope is not a model refusal, and does not throw (#563)', () => {
+  for (const message of ['model_not_found', 'null', '"model_not_found"', '{"error":null}', '{']) {
+    const turn = errored({ message, codex_error_info: 'other' })
+    assert.equal(turn.state, 'unknown_abnormal_end', message)
+    assert.equal(turn.modelRefusal, undefined, message)
+  }
 })
 
 test('an ordinary task_complete with no message is still a completion', () => {

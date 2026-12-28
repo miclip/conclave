@@ -16,7 +16,7 @@
  * compaction, restart, or known delivery loss.
  */
 
-import type { Confidence, Outcome, Provenance, TurnLiveness, Verdict } from './outcome.ts'
+import type { Confidence, ModelRefusal, Outcome, Provenance, TurnLiveness, Verdict } from './outcome.ts'
 
 /** Opaque. `prompt_id` on Claude Code, `turn_id` on Codex. Never parse it. */
 export type TurnKey = string & { readonly __brand: unique symbol }
@@ -353,6 +353,8 @@ export interface TurnRecord {
   state: TurnLiveness
   confidence?: Confidence | undefined
   provenance?: Provenance[] | undefined
+  /** See `Verdict.modelRefusal`. */
+  modelRefusal?: ModelRefusal | undefined
   /**
    * Everything the model wrote this turn, in order, blocks separated by a blank line.
    *

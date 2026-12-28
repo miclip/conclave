@@ -492,9 +492,9 @@ test('a refused command nested in an allowed one is refused', () => {
   // says it best, because the refused tail would run once per interval rather than once.
   //
   // It was given up for `/compact then /clear` while `/loop` was itself refused, on the grounds
-  // that the ruling would stop at the head and prove nothing about the tail. #431 and #432 made
-  // `/loop` allowed on Claude again and the weaker fixture outlived the reason for it (#446), so
-  // the original is back. Both are kept, because one leads with a command taking an ARGUMENT and
+  // that the ruling would stop at the head and prove nothing about the tail. `/loop` is allowed
+  // on Claude, and the weaker fixture had outlived the reason for it (#446), so the original is
+  // back. Both are kept, because one leads with a command taking an ARGUMENT and
   // the other with a bare one -- not because any fault is known to tell them apart: the one
   // mutation that reads only the head fails both, which is stated here rather than implied.
   const ruling = ruleOnCommand(CLAUDE_COMMAND_POLICY, '/loop 5m /clear')

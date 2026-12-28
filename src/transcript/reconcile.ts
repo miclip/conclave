@@ -787,6 +787,7 @@ export class TranscriptSessionView {
             provenance: turn.provenance ?? [
               { source: 'transcript', detail: 'derived from transcript state' },
             ],
+            ...(turn.modelRefusal ? { modelRefusal: turn.modelRefusal } : {}),
           },
           // Nothing announced this to us; we concluded it by reading the file.
           synthesized: true,

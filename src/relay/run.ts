@@ -33,6 +33,7 @@ import type { Verdict } from '../contract/outcome.ts'
 import type { ChildLiveness, LivenessReading } from '../outcomes/liveness.ts'
 import type { RotationResult } from '../rotation/rotate.ts'
 import type { ResolutionRequest } from './resolution.ts'
+import { modelRefusalBlock, type PauseModelRefusal } from './modelRefusal.ts'
 import { requiresStatedReason } from './rotationIntent.ts'
 
 export type RunState = 'running' | 'paused' | 'ended'
@@ -478,6 +479,12 @@ export interface RunPause {
    * needs to sort compactions by whether the seat noticed.
    */
   candidate?: { assessedAs: 'degraded' | 'corroborated' | 'unbacked' | 'nothing' } | undefined
+  /**
+   * Set when the provider refused this seat's model, on any `turn_incomplete` (#563).
+   *
+   * `options` is then `abort` alone, and the handle refuses every verb that would send.
+   */
+  modelRefusal?: PauseModelRefusal | undefined
   /** Set once the verdict named above has been withdrawn. See `PauseSupersession`. */
   superseded?: PauseSupersession | undefined
   /** Set when the operator chose to keep waiting rather than answer. See `PauseWait`. */
@@ -849,6 +856,7 @@ export class RunHandle {
 
   /** Resume from a pause. Throws if the run is not paused — silence would be worse. */
   async continue(): Promise<void> {
+    this.#refuseIfModelRefused()
     this.#release({ kind: 'continue' })
   }
 
@@ -905,6 +913,8 @@ export class RunHandle {
     if (this.#state !== 'paused') {
       throw new Error(`can only rotate from a paused run; this one is '${this.#state}'`)
     }
+    // A replacement is launched from the same argv, so it would ask for the same model.
+    this.#refuseIfModelRefused()
     if (!this.rotationNeedsReason()) {
       // An accepted candidate. The proxy is what spoke, so the proxy's detail is what the record
       // carries -- whatever was passed.
@@ -1019,6 +1029,7 @@ export class RunHandle {
   injectConstraint(text: string, audience: Audience = 'all'): RelayMessage {
     if (this.#state === 'ended') throw new Error('the run has ended')
     if (this.#stopRequested) throw new Error('/abort was accepted and the run is ending, so nothing was queued')
+    this.#refuseIfModelRefused()
     return this.#control.constrain(text, audience)
   }
 
@@ -1029,6 +1040,12 @@ export class RunHandle {
     this.#control.requestStop(detail)
     if (this.#state === 'paused') this.#release({ kind: 'abort', detail })
     return this.result()
+  }
+
+  /** Here rather than in a front end, so no caller can retry a refused model (#563). */
+  #refuseIfModelRefused(): void {
+    const block = modelRefusalBlock(this.#pause)
+    if (block) throw new Error(block)
   }
 
   #release(d: Decision): void {
@@ -1174,6 +1191,8 @@ export class RunHandle {
    */
   wait(info: PauseWait): boolean {
     if (this.#state !== 'paused' || !this.#pause) return false
+    // The turn is proven over; there is nothing left to wait for.
+    if (this.#pause.modelRefusal) return false
     this.#pause.waiting = info
     if (this.#pause.verdictOf) {
       this.#waitMemory.set(this.#verdictKey(this.#pause.verdictOf), info)

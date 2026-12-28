@@ -69,7 +69,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import type { Confidence, Provenance } from '../contract/outcome.ts'
+import type { Confidence, ModelRefusal, Provenance } from '../contract/outcome.ts'
 import type { RunCeilings } from '../relay/guardrails.ts'
 import type { RunDeadlines } from '../relay/deadlines.ts'
 import type { RelayEvent } from '../relay/observe.ts'
@@ -167,6 +167,8 @@ export interface SessionTurnStatus {
   confidence?: Confidence | undefined
   /** Ordered, most decisive first. The reason a verdict is believed, not just the verdict. */
   provenance?: Provenance[] | undefined
+  /** Set when the provider refused the seat's model (#563). */
+  modelRefusal?: ModelRefusal | undefined
 }
 
 /**
@@ -1317,6 +1319,7 @@ export interface RecordableRelay {
           state: string
           confidence?: Confidence | undefined
           provenance?: Provenance[] | undefined
+          modelRefusal?: ModelRefusal | undefined
         }[]
         /** Optional, so a stand-in written before #246 satisfies this by omission. */
         cliVersions?: readonly string[] | undefined
@@ -1849,6 +1852,7 @@ export function recordSession(
             state: t.state,
             confidence: t.confidence,
             provenance: t.provenance,
+            ...(t.modelRefusal ? { modelRefusal: t.modelRefusal } : {}),
           })),
         ])
         // Under the SAME ordering guard as the turns, and for the same reason: an out-of-order

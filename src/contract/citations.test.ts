@@ -456,7 +456,7 @@ test('an undeclared citation is reported, and an exemption covers only where it 
     // rewritten by `npm run citations:fix`, and a fixture pointing at a line the table no
     // longer declares would make this test fail for a reason that has nothing to do with the
     // filter it is about.
-    { cite: 'src/relay/run.ts:52', path: 'src/relay/run.ts', start: 52, end: 52, at: 'src/relay/x.ts:7' },
+    { cite: 'src/relay/run.ts:53', path: 'src/relay/run.ts', start: 53, end: 53, at: 'src/relay/x.ts:7' },
     { cite: 'src/relay/relay.ts:214', path: 'src/relay/relay.ts', start: 214, end: 214, at: 'src/repl/demo.ts:48' },
     { cite: 'src/relay/relay.ts:214', path: 'src/relay/relay.ts', start: 214, end: 214, at: 'src/relay/y.ts:9' },
     { cite: 'src/relay/relay.ts:31344', path: 'src/relay/relay.ts', start: 31337, end: 31337, at: 'src/relay/z.ts:3' },

@@ -26,6 +26,7 @@ import test from 'node:test'
 import { isChildOutput } from '../contract/session.ts'
 import { suiteTempDir, tempDir } from '../testkit/tempDir.ts'
 import { TranscriptSessionView } from './reconcile.ts'
+import { MODEL_REFUSAL_ERROR } from './modelRefusal.fixture.ts'
 import { parseClaude, parseCodex } from './parse.ts'
 import { guaranteesFor } from '../contract/session.ts'
 import type { AgentEvent, SessionSnapshot } from '../contract/session.ts'
@@ -798,4 +799,18 @@ test('SYNTHETIC: concurrent poll() and snapshot() neither duplicate nor skip rec
     TURNS,
     'and the append made under the readers is picked up, by that read or by the next one',
   )
+})
+
+test('a model refusal read from the transcript is on the turn_end derived from it (#563)', async () => {
+  const path = join(SCRATCH, 'model-refusal.jsonl')
+  const record = (payload: Record<string, unknown>) => JSON.stringify({ type: 'event_msg', payload })
+  writeFileSync(
+    path,
+    [
+      record({ type: 'task_started', turn_id: 'T1' }),
+      record({ type: 'task_complete', turn_id: 'T1', last_agent_message: null, error: MODEL_REFUSAL_ERROR }),
+    ].join('\n') + '\n',
+  )
+  const end = (await view(path, 'codex').poll()).find((e) => e.type === 'turn_end')
+  assert.equal(end?.verdict.modelRefusal?.code, 'model_not_found')
 })
