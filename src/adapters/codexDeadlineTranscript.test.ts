@@ -41,6 +41,7 @@ import type { TestContext } from 'node:test'
 import type { AgentEvent, AgentSession, RevisionEvent, TurnEndEvent } from '../contract/session.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
+import { MODEL_REFUSAL_ERROR, UNRELATED_400_ERROR } from '../transcript/modelRefusal.fixture.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
 
 /**
@@ -243,6 +244,39 @@ test('codex: a deadline on a turn whose task_complete carried an ERROR is supers
     await session.close()
   }
 })
+
+for (const [name, error, expected] of [
+  [
+    'a model refusal reaches the verdict and the snapshot',
+    MODEL_REFUSAL_ERROR,
+    { code: 'model_not_found', subreason: 'model_not_in_accessible_catalog' },
+  ],
+  ['an unrelated 400 is not reported as a model refusal', UNRELATED_400_ERROR, undefined],
+] as const) {
+  test(`codex: ${name} (#563)`, async (t) => {
+    const path = transcriptOf(
+      t,
+      started(TURN),
+      prompt('hang please'),
+      failed(TURN, error.codex_error_info, error.message),
+    )
+    const session = await sessionOver(path)
+    try {
+      await session.send('hang please', { kind: 'orchestrator' })
+      const ended = (e: AgentEvent[]) =>
+        endsOf(e).find((x) => x.verdict.outcome === 'unknown_abnormal_end')
+      const end = ended(await collect(session, (e) => ended(e) !== undefined, 20_000))
+      assert.ok(end, 'precondition: the errored ending was reported')
+      assert.deepEqual(end.verdict.modelRefusal, expected)
+
+      const turn = (await session.snapshot()).turns.find((x) => String(x.key) === TURN)
+      assert.equal(turn?.state, 'unknown_abnormal_end', 'precondition: the snapshot has the turn')
+      assert.deepEqual(turn.modelRefusal, expected, 'events() and snapshot() must agree')
+    } finally {
+      await session.close()
+    }
+  })
+}
 
 test('codex: a deadline on a turn the transcript shows IN PROGRESS stands, and refuses a send', async (t) => {
   // #117's subject. `task_started` and narration, no terminal record of any kind. Nothing has

@@ -37,6 +37,8 @@ function sameVerdict(a: Verdict, b: Verdict): boolean {
   return (
     a.outcome === b.outcome &&
     a.confidence === b.confidence &&
+    a.modelRefusal?.code === b.modelRefusal?.code &&
+    a.modelRefusal?.subreason === b.modelRefusal?.subreason &&
     a.provenance.length === b.provenance.length &&
     a.provenance.every((p, i) => p.detail === b.provenance[i]!.detail)
   )
@@ -105,6 +107,7 @@ export class TurnVerdictTracker {
       outcome: got.outcome!,
       confidence: got.confidence!,
       provenance: got.provenance!,
+      ...(got.modelRefusal ? { modelRefusal: got.modelRefusal } : {}),
     }
     if (previous && sameVerdict(previous, next)) return undefined
     this.#verdict = next
@@ -171,6 +174,7 @@ export class TurnVerdictTracker {
       outcome: got.outcome!,
       confidence: got.confidence!,
       provenance: got.provenance!,
+      ...(got.modelRefusal ? { modelRefusal: got.modelRefusal } : {}),
     }
 
     if (!this.#verdict) {

@@ -145,11 +145,27 @@ export interface Provenance {
   caveat?: boolean | undefined
 }
 
+/**
+ * The provider refused the MODEL this seat was launched with (#563).
+ *
+ * Structured rather than left in the provenance prose, because it changes what an operator can
+ * usefully do: re-sending goes to the same model and fails the same way. Holds the provider's
+ * own codes, which are what it was recognised by.
+ */
+export interface ModelRefusal {
+  /** e.g. `model_not_found`. */
+  code: string
+  /** e.g. `model_not_in_accessible_catalog`. Absent when the provider gave none. */
+  subreason?: string | undefined
+}
+
 export interface Verdict {
   outcome: Outcome
   confidence: Confidence
   /** Ordered, most decisive first. Never empty. */
   provenance: Provenance[]
+  /** Present only when the turn ended because the provider refused the seat's model. */
+  modelRefusal?: ModelRefusal | undefined
 }
 
 /**

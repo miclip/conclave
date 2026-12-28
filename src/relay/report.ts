@@ -27,7 +27,7 @@
  * ambiguity `rotationWatch` exists to remove.
  */
 
-import type { Confidence, Provenance } from '../contract/outcome.ts'
+import type { Confidence, ModelRefusal, Provenance } from '../contract/outcome.ts'
 import type { ParticipantLaunch } from '../registry/launch.ts'
 import type { ForceRecord, RunOutcome } from './run.ts'
 import type { RotationRecord } from './rotationIntent.ts'
@@ -47,6 +47,8 @@ export interface ReportedTurn {
   confidence?: Confidence | undefined
   /** Ordered, most decisive first. The reason a verdict is believed, not just the verdict. */
   provenance?: Provenance[] | undefined
+  /** Set when the provider refused the seat's model (#563). */
+  modelRefusal?: ModelRefusal | undefined
   /** Tool names only. The arguments are evidence and can be large; the log has them. */
   tools: string[]
   startedAt?: number | undefined
@@ -346,6 +348,7 @@ export async function runReport(relay: Relay, input: ReportInput): Promise<RunRe
         state: t.state,
         confidence: t.confidence,
         provenance: t.provenance,
+        ...(t.modelRefusal ? { modelRefusal: t.modelRefusal } : {}),
         tools: t.toolCalls.map((c) => c.tool),
         startedAt: t.startedAt,
         endedAt: t.endedAt,

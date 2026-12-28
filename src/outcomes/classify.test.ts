@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { classify, evidence, emptyTranscriptState } from './classify.ts'
 import type { Evidence, TranscriptState } from './classify.ts'
+import { TurnVerdictTracker } from './tracker.ts'
 import type { Outcome } from '../contract/outcome.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
@@ -439,4 +440,41 @@ test('an errored task_complete outranks a deadline, and is not weakened by input
     { outcome: 'unknown_abnormal_end', confidence: 'proven' },
     'external input ownership weakens attribution of an UNSEEN ending, not a recorded one',
   )
+})
+
+// --- a provider refusal of the model (#563) -----------------------------------------
+
+const refusal = { code: 'model_not_found', subreason: 'model_not_in_accessible_catalog' }
+const refusedTranscript: TranscriptState = {
+  ...emptyTranscriptState(),
+  exists: true,
+  taskComplete: true,
+  taskCompleteError: 'other: the provider said no',
+  modelRefusal: refusal,
+}
+
+test('a model refusal reaches the verdict as structure, not only as prose (#563)', () => {
+  const got = classify(evidence({ agent: 'codex', transcript: refusedTranscript }))
+  assert.equal(got.outcome, 'unknown_abnormal_end')
+  assert.deepEqual(got.modelRefusal, refusal)
+})
+
+test('the tracker keeps a model refusal on both paths that rebuild a verdict (#563)', () => {
+  const reset = new TurnVerdictTracker({ agent: 'codex' })
+  assert.deepEqual(reset.resetTranscript(refusedTranscript)?.verdict?.modelRefusal, refusal, 'reset')
+
+  const observed = new TurnVerdictTracker({ agent: 'codex' })
+  assert.deepEqual(observed.observeTranscript(refusedTranscript)?.verdict?.modelRefusal, refusal, 'observe')
+})
+
+test('a refusal recognised late revises a verdict that lacked it (#563)', () => {
+  // Each pair differs in one field alone, so neither comparison can stand in for the other.
+  const codeOnly = { code: refusal.code }
+  for (const [before, later] of [[undefined, codeOnly], [codeOnly, refusal]] as const) {
+    const tracker = new TurnVerdictTracker({ agent: 'codex' })
+    tracker.resetTranscript({ ...refusedTranscript, modelRefusal: before })
+    const update = tracker.resetTranscript({ ...refusedTranscript, modelRefusal: later })
+    assert.deepEqual(update?.verdict?.modelRefusal, later)
+    assert.ok(update?.supersedes, 'the verdict it replaces is withdrawn')
+  }
 })
