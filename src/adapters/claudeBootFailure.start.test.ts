@@ -24,7 +24,7 @@ import { ClaudePtyHookAdapter } from './claude.ts'
 import { FAKE_CLI } from './fakeCli.ts'
 import { PtyProcess } from '../process/pty.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
-import { waitFor } from '../testkit/waitFor.ts'
+import { ConditionNeverMet } from '../testkit/waitFor.ts'
 
 containAdapterRunDirs()
 const DIR = suiteTempDir('orch-claude-boot-failure')
@@ -272,12 +272,25 @@ test('#511 start(): once the un-negotiated child is dead, the refusal stops prom
 
         const { pid } = JSON.parse(readFileSync(report, 'utf8')) as { pid: number }
         process.kill(pid, 'SIGKILL')
-        await waitFor(() => !alive(pid), { within: 10_000, describe: `the stand-in (pid ${pid}) to exit` })
-
-        const dead = await session.send('while dead', { kind: 'orchestrator' }).then(
-          () => undefined,
-          (e: unknown) => e,
-        )
+        // Wait for the death as the ADAPTER sees it, not as the OS does. The adapter learns of it
+        // through the pty's exit event, which on a slow runner can land after the pid is already
+        // gone (#562), so the witness polled here is the refusal itself: send until it stops being
+        // the live form. Async, so `waitFor` (synchronous predicates only) cannot carry it.
+        const within = 10_000
+        const started = Date.now()
+        let dead: unknown
+        for (;;) {
+          dead = await session.send('while dead', { kind: 'orchestrator' }).then(
+            () => undefined,
+            (e: unknown) => e,
+          )
+          if (!(dead instanceof Error && /^session is not accepting input: boot waited /.test(dead.message))) break
+          const waited = Date.now() - started
+          if (waited >= within) {
+            throw new ConditionNeverMet(`the adapter to observe the stand-in (pid ${pid}) exit and give the dead-child refusal`, waited)
+          }
+          await new Promise((r) => setTimeout(r, 25))
+        }
         assert.ok(dead instanceof Error)
         assert.equal(dead.message, 'session is not accepting input')
         assert.doesNotMatch(dead.message, /without a restart/, 'a dead child is not going to negotiate later')
@@ -289,13 +302,3 @@ test('#511 start(): once the un-negotiated child is dead, the refusal stops prom
     delete process.env['ORCH_FAKE_REPORT']
   }
 })
-
-/** Whether a pid still exists. Signal 0 tests for the process without touching it. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
