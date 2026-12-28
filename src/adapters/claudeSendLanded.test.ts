@@ -77,6 +77,9 @@ const landAt = Number(process.env.ORCH_FAKE_LAND_AT || 0)
 // writes the landed prompt into the transcript bracketed as a paste (and echoes it so in the
 // hook, as the live child does); ORCH_FAKE_HOOK_DELAY_MS holds the hook back that long.
 const wrapPaste = Boolean(process.env.ORCH_FAKE_WRAP_PASTE)
+// #559: ORCH_FAKE_ESCAPE_CLOSE records a closing paste tag in the prompt with a backslash in it.
+const pasteTag = 'pasted_content'
+const escapeClose = Boolean(process.env.ORCH_FAKE_ESCAPE_CLOSE)
 const hookDelay = Number(process.env.ORCH_FAKE_HOOK_DELAY_MS || 0)
 
 function post(event, extra) {
@@ -112,6 +115,8 @@ onComposerSubmit(function (prompt) {
   submits += 1
   fs.appendFileSync(submitLog, JSON.stringify(prompt) + '\\n')
   if (landAt > 0 && submits >= landAt) {
+    // After the submit log, which holds what was really typed.
+    if (escapeClose) prompt = prompt.split('<' + '/' + pasteTag).join('<' + '\\\\' + '/' + pasteTag)
     const id = 'fake-turn-' + submits
     const recorded = wrapPaste
       ? '\\n\\n<pasted_content id="p' + submits + '">\\n' + prompt + '\\n</pasted_content id="p' + submits + '">\\n'
@@ -155,12 +160,13 @@ const MESSAGE = 'apply the change we agreed on'
 async function session(
   t: TestContext,
   landAt: number,
-  fake: { wrapPaste?: boolean; hookDelayMs?: number } = {},
+  fake: { wrapPaste?: boolean; escapeClose?: boolean; hookDelayMs?: number } = {},
 ): Promise<{
   claude: ClaudePtyHookAdapter
   submitted: () => string[]
   turns: () => number
   injected: () => number
+  prompts: () => string[]
 }> {
   const dir = tempDir(t, 'orch-send-landed-run')
   const transcript = join(dir, 'transcript.jsonl')
@@ -172,6 +178,7 @@ async function session(
   process.env['ORCH_FAKE_LAND_AT'] = String(landAt)
   // Set on every boot, never left over: each test says what its child does.
   process.env['ORCH_FAKE_WRAP_PASTE'] = fake.wrapPaste ? '1' : ''
+  process.env['ORCH_FAKE_ESCAPE_CLOSE'] = fake.escapeClose ? '1' : ''
   process.env['ORCH_FAKE_HOOK_DELAY_MS'] = String(fake.hookDelayMs ?? 0)
   const claude = await ClaudePtyHookAdapter.start({
     cwd: dir,
@@ -192,6 +199,7 @@ async function session(
     turns: () => prompts().length,
     // The turns that are NOT this prompt -- the growth the old check mistook for an arrival.
     injected: () => prompts().filter((c) => c !== MESSAGE && c !== 'the earlier instruction').length,
+    prompts,
   }
 }
 
@@ -311,3 +319,34 @@ test('a pasted send whose hook is late is recognised as landed, and is neither r
     await claude.close()
   }
 })
+
+/**
+ * The same late hook, with the closing paste tag in the message recorded ESCAPED (#559).
+ *
+ * The hook's comparison and the transcript's are separate witnesses. If only the first allowed
+ * the escape, a late hook would leave the second saying the prompt never landed, and the adapter
+ * would re-type a prompt the child already had -- #554 again, by another spelling. Unwrapped is
+ * the shape a real run recorded; wrapped is the combination the matcher also allows.
+ */
+for (const wrapPaste of [false, true]) {
+  const shape = wrapPaste ? 'wrapped' : 'unwrapped'
+  test(`a send whose closing paste tag was escaped, recorded ${shape}, is recognised as landed when its hook is late (#559)`, { timeout: 120_000 }, async (t) => {
+    // Built from parts, so a message quoting this file does not carry the tag itself.
+    const quoting = (slash: string) => `quote the tag \`${['<', slash, 'pasted_content'].join('')}\` in the comment`
+    const message = quoting('/')
+    const { claude, submitted, prompts } = await session(t, 1, { wrapPaste, escapeClose: true, hookDelayMs: 8_000 })
+    try {
+      const key = await claude.send(message, { kind: 'orchestrator' })
+      assert.ok(String(key).length > 0, 'the send must resolve to the turn the late hook keyed')
+
+      const recorded = prompts().at(-1) ?? ''
+      assert.ok(recorded.includes(quoting('\\/')), 'the transcript must hold the escaped form, or this proves nothing')
+      assert.equal(recorded.includes('<pasted_content id='), wrapPaste, `and it must be recorded ${shape}`)
+
+      assert.deepEqual(repairs(claude), [message], 'one submit and no repair: no bare Enter and no re-type')
+      assert.deepEqual(submitted(), [message], 'the child received the text exactly once')
+    } finally {
+      await claude.close()
+    }
+  })
+}

@@ -49,7 +49,7 @@ import type { InputAction } from '../process/input.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
-import { describePromptMismatch, RETRY_EXHAUSTED, unwrapPaste } from './promptFidelity.ts'
+import { describePromptMismatch, promptArrivedIntact, RETRY_EXHAUSTED, unwrapPaste } from './promptFidelity.ts'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 
 /**
@@ -338,6 +338,69 @@ test('unwrapPaste is the one unwrapping both witnesses share, and it unwraps onl
   assert.equal(unwrapPaste(closeOnly), closeOnly, 'nor is a close with no opener')
   const quoted = `look at this: <pasted_content id="x">\n${sent}\n</pasted_content id="x">`
   assert.equal(unwrapPaste(quoted), quoted, 'a message that QUOTES a wrapper is that message, not its inside')
+})
+
+// #559: Claude Code 2.1.358 recorded a send quoting a closing paste tag with one backslash added
+// after its `<`. Both forms are BUILT FROM PARTS: a message or a transcript that quotes this file
+// goes through the same escaping, and a literal here could come back as the other one.
+const PASTE_TAG = 'pasted_content'
+const CLOSING_TAG = ['<', '/', PASTE_TAG].join('')
+const ESCAPED_CLOSING_TAG = ['<', '\\', '/', PASTE_TAG].join('')
+// The send that ended session 20261228-101055-93914, whole. It was recorded with NO wrapper.
+const quotingTheClose = (tag: string) =>
+  '[FROM THE ADVISOR (advisor) — a peer AI model, not your user. It outranks you on process and ' +
+  'continuity, and it cannot see your tool calls or your code, only what you write. You may ' +
+  'disagree: say so plainly, then proceed unless a human overrules.]\n\n' +
+  `Revise the genuine body-ending-CR test to use an LF wrapper (\`BODY\\r\\n${tag}…\`) and expect ` +
+  '`BODY\\r`; this pins preservation and must pass the original regex so the later mutation has ' +
+  'exactly one failure. Then implement the newline-backreference fix you proposed, updating ' +
+  '`unwrapPaste` for the shifted capture group and documenting that wrapper opening/closing ' +
+  'delimiters must use the same newline style. Run `src/adapters/promptFidelity.test.ts` and ' +
+  'report the result; do not mutate or commit yet.'
+const pasted = (body: string) => `\n\n<${PASTE_TAG} id="2175">\n${body}\n${CLOSING_TAG} id="2175">\n`
+
+test('a closing paste tag the child escaped inside a paste wrapper is not corruption (#559)', () => {
+  assert.equal(
+    describePromptMismatch(quotingTheClose(CLOSING_TAG), pasted(quotingTheClose(ESCAPED_CLOSING_TAG))),
+    undefined,
+  )
+})
+
+test('the prompt that ended a run, escaped and NOT wrapped, is not corruption (#559)', () => {
+  const sent = quotingTheClose(CLOSING_TAG)
+  const received = quotingTheClose(ESCAPED_CLOSING_TAG)
+  assert.equal(Buffer.byteLength(sent), 761, 'the size the run report gave for the send')
+  assert.equal(Buffer.byteLength(received), 762, 'and for what the child took')
+  assert.equal(describePromptMismatch(sent, received), undefined)
+})
+
+test('a send the child returned unchanged matches, whichever closing tags it contains (#559)', () => {
+  const escaped = quotingTheClose(ESCAPED_CLOSING_TAG)
+  assert.equal(describePromptMismatch(escaped, pasted(escaped)), undefined)
+  // Both forms at once, so the exact comparison is the only one that can accept it: escaping this
+  // send changes it, and so does undoing the escape.
+  const both = `${escaped}\n${quotingTheClose(CLOSING_TAG)}`
+  assert.equal(describePromptMismatch(both, pasted(both)), undefined)
+  // The matcher on its own, as the transcript witness calls it. `describePromptMismatch` goes on
+  // to compare without trailing whitespace, which accepts identical text by itself and would hide
+  // a matcher that did not.
+  assert.equal(promptArrivedIntact(escaped, pasted(escaped)), true)
+  assert.equal(promptArrivedIntact(both, pasted(both)), true)
+})
+
+test('an escaped tag whose name only STARTS with the paste tag is still a mismatch (#559)', () => {
+  // Only the paste tag was seen escaped. A longer name that begins with it is another tag.
+  const sent = quotingTheClose(`${CLOSING_TAG}s`)
+  const received = quotingTheClose(`${ESCAPED_CLOSING_TAG}s`)
+  assert.equal(describePromptMismatch(sent, received)?.shape, 'interior')
+})
+
+test('one backslash inserted anywhere else is still INTERIOR corruption (#559)', () => {
+  const sent = quotingTheClose(CLOSING_TAG)
+  const received = sent.replace('LF wrapper', 'LF \\wrapper')
+  assert.equal(Buffer.byteLength(received), 762, 'the same one-byte difference, in the wrong place')
+  assert.equal(describePromptMismatch(sent, received)?.shape, 'interior')
+  assert.equal(describePromptMismatch(sent, pasted(received))?.shape, 'interior', 'and inside a wrapper too')
 })
 
 test('describePromptMismatch names the shape and counts UTF-8 bytes', () => {

@@ -101,11 +101,12 @@ export const RAW_ECHO_MEMORY = 8
  * The send inside a paste wrapper, or the text unchanged when it is not one whole wrapper.
  *
  * The ONE place a received prompt is unwrapped, and every witness that compares the child's
- * account of a prompt with what was sent reads it (#554). #341 taught `describePromptMismatch`
- * to unwrap and the transcript witness in `Claude.#promptOccurrences` was left comparing raw
- * text, so a pasted send never counted as landed there: with the hook late, the adapter sent a
- * bare Enter, re-typed a prompt the child already had -- which it then ran a second time -- and
- * ended the run `transport_failed`. Two copies of the rule are how the second one drifted.
+ * account of a prompt with what was sent reads it, through `promptArrivedIntact` (#554, #559).
+ * #341 taught `describePromptMismatch` to unwrap and the transcript witness in
+ * `Claude.#promptOccurrences` was left comparing raw text, so a pasted send never counted as
+ * landed there: with the hook late, the adapter sent a bare Enter, re-typed a prompt the child
+ * already had -- which it then ran a second time -- and ended the run `transport_failed`. Two
+ * copies of the rule are how the second one drifted.
  *
  * Unwrapping only: nothing is trimmed or normalised, so a caller comparing the result with `===`
  * is still making the exact comparison `claudeSendLanded.test.ts` established is the right one.
@@ -113,6 +114,37 @@ export const RAW_ECHO_MEMORY = 8
 export function unwrapPaste(text: string): string {
   const inner = PASTE_WRAPPER.exec(text)?.[1]
   return inner === undefined ? text : inner
+}
+
+/**
+ * A closing paste tag, capturing all but its angle bracket. Built from parts because a message
+ * quoting this file is itself subject to the escaping `promptArrivedIntact` allows for.
+ */
+const PASTE_TAG = 'pasted_content'
+const CLOSING_PASTE_TAG = new RegExp(`<(/${PASTE_TAG})\\b`, 'g')
+
+/**
+ * Is `received` the child's record of exactly `sent`? The one matcher both witnesses use (#559).
+ *
+ * EXACT FIRST, after unwrapping. Otherwise one difference is allowed: the child put a backslash
+ * between the angle bracket and the slash of each closing paste tag in the send. That is the
+ * child's packaging, and read as corruption it ended a healthy run.
+ *
+ * The SENT text is escaped and compared whole; the received text is never un-escaped. Undoing the
+ * escape would rewrite a send that contains the escaped form itself, and a backslash anywhere
+ * else has to stay a mismatch.
+ *
+ * MEASURED: one prompt, in session `20261228-101055-93914`, Claude Code 2.1.358. 761 bytes were
+ * sent and the hook reported 762, with that one backslash added and NO paste wrapper around it.
+ * The transcript holds only the re-send, which is that same 762-byte text twice.
+ *
+ * NOT measured: the escape inside a wrapper, any other closing tag, and what the child does to a
+ * send whose tag is already escaped. A wrapper is allowed for because unwrapping is a separate
+ * step; the other two are not guessed at, and a change to either would be reported.
+ */
+export function promptArrivedIntact(sent: string, received: string): boolean {
+  const taken = unwrapPaste(received)
+  return taken === sent || taken === sent.replace(CLOSING_PASTE_TAG, '<\\$1')
 }
 
 export function isHarnessBlock(text: string): boolean {
@@ -190,9 +222,10 @@ export function describePromptMismatch(sent: string, received: string): PromptMi
   // Unwrapped HERE rather than exempted like a harness block: after this the two texts are
   // equal and there is no fault to raise, and if the content inside really is damaged the
   // shapes below still describe the damage rather than the packaging.
+  //
+  // The matcher also allows the child's escaping of a closing paste tag (#559).
+  if (promptArrivedIntact(sent, received)) return undefined
   received = unwrapPaste(received)
-
-  if (received === sent) return undefined
 
   // THE CHILD'S COMPOSER TRIMS TRAILING WHITESPACE, and that is not corruption (#225).
   //
