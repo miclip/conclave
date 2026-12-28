@@ -93,6 +93,8 @@ for arg in "$@"; do
 done
 
 say() { echo "release: $*"; }
+# The checkout this script came from, resolved before anything changes directory.
+RELEASE_SRC=$(cd "$(dirname "$0")/.." && pwd)
 run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else eval "$@"; fi; }
 
 # The EXIT trap armed once a release tag is public (#474). Set to the tag at the push and
@@ -946,22 +948,19 @@ run "npm run test"
 run "npm run typecheck"
 run "npm run conformance"
 
-# Every place the version is written. Missing one produces an install script that fetches
-# the previous release, silently.
+# Every place the version is written, and ONLY those (#423). Missing one produces an install
+# script that fetches the previous release, silently; moving one too many is how README's
+# "before v0.5.33" was swept along to the release being cut for fourteen releases running. This
+# used to be `sed s/<current>/<next>/g` over these files, which moves every string that happens
+# to equal the current version. The bump now rewrites the manifests' own version fields and the
+# pointers declared in `VERSION_POINTERS`, and refuses, writing nothing, if any one of them is
+# not exactly where it is declared to be. `versionStrings.test.ts` holds the documents to the
+# same list, under the `npm run test` above.
+#
+# From this script's own checkout rather than the tree being released, like the script itself.
 say "bumping to $VERSION"
 CURRENT=$(node -e "console.log(require('./package.json').version)")
-# Dots escaped, because they are regex wildcards: an unescaped `0.5.11` also matches
-# `0X5Y11`, and package-lock.json is exactly the kind of file where something would.
-CURRENT_RE=$(printf '%s' "$CURRENT" | sed 's/\./\\./g')
-for f in package.json package-lock.json README.md scripts/install.sh; do
-  # `-i.bak` rather than BSD's `-i ''`: the empty-argument form is a GNU sed error, so the
-  # bare macOS spelling would fail on Linux. The suffixed form is what both accept.
-  run "sed -i.bak 's/$CURRENT_RE/$VERSION/g' '$f' && rm -f '$f.bak'"
-done
-if [ "$DRY" = 0 ] && grep -rn "$CURRENT" package.json package-lock.json README.md scripts/install.sh >/dev/null 2>&1; then
-  say "a reference to $CURRENT survived the bump — stopping"
-  exit 1
-fi
+run "node '$RELEASE_SRC/src/contract/versionBump.ts' '$CURRENT' '$VERSION'"
 
 run "git add -A"
 run "git commit -q -m '$TAG'"
