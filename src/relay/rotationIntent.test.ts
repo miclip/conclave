@@ -28,6 +28,7 @@ function pauseFor(subject: ResolutionSubject, over: Partial<RunPause> = {}): Run
     detail: 'compaction generation rose 0 → 1',
     evidence: [],
     options: ['continue', 'rotate', 'constrain', 'abort'],
+    optionInvocations: {},
     atSeq: 7,
     at: 1,
     ...over,

@@ -28,12 +28,13 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { PassThrough, Writable } from 'node:stream'
 import test, { type TestContext } from 'node:test'
 import type { AgentSession } from '../contract/session.ts'
 import { AgentRegistry } from '../registry/registry.ts'
+import type { RunPause } from '../relay/run.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { endAfterRunEnded } from '../testkit/afterRun.ts'
@@ -41,6 +42,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { untilText } from '../testkit/untilText.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
+import { formatSessionJson } from '../workspace/sessionView.ts'
 import { main } from '../../bin/conclave.ts'
 import { HELP, runSession, type SessionOptions } from './session.ts'
 
@@ -1164,6 +1166,14 @@ test('an event that arrives during an abort teardown is rendered before the run 
   assert.ok(ended > finished, `and before the run is reported over: ${text}`)
 })
 
+/** Every section a replacement needs, so a rotation gets past the parse. */
+const HANDOFF = ['BRIEF', 'STATE', 'DECISIONS', 'EVIDENCE', 'FILES', 'DISAGREEMENT', 'NEXT']
+  .map((h) => `## ${h}\n- none`)
+  .join('\n\n')
+
+/** What a replacement says when it has run the one configured check and agrees with the record. */
+const ACCEPTED = 'CHECK 1: exit 0\n\nRead work.ts and ran the check. It matches the handoff.'
+
 /** A one-seat run at its checkpoint pause, for the options that do not end the run. */
 async function pausedAtCheckpoint(t: TestContext, checks: string[]) {
   let input: PassThrough | undefined
@@ -1175,10 +1185,10 @@ async function pausedAtCheckpoint(t: TestContext, checks: string[]) {
     checks,
     checkpoint: 'the parser lands',
     registry: registryOf({
-      // The second reply is the handoff when a test rotates. It has no headings, so the rotation
-      // rolls back: what is covered here is that the command acts, not `rotate.ts`.
-      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', 'no headings here', 'DONE'])],
-      claude: [slow('impl', 'claude', ['ack', 'NONE']), slow('fresh', 'claude', [])],
+      // The second reply is the handoff when a test rotates, and `fresh` accepts it, so a
+      // rotation that is really taken completes.
+      codex: [slow('advisor', 'codex', ['MILESTONE: the parser lands.', HANDOFF, 'DONE'])],
+      claude: [slow('impl', 'claude', ['ack', 'NONE']), slow('fresh', 'claude', [ACCEPTED, 'NONE'])],
     }),
   }, {
     release: () => void input?.write('/abort\n'),
@@ -1223,4 +1233,198 @@ test('/constrain at a checkpoint acts, or says how to constrain (#464)', async (
   assert.match(said, />both <message> queues it .* leaves a pause open/)
   assert.match(await answerTo('>both keep the public API as it is', out, input), /queued for everyone/)
   assert.equal(status(dir)['state'], 'paused', 'constraining does not answer the checkpoint')
+})
+
+// ---------------------------------------------------------------------------
+// What a pause advertises, typed at the console exactly as advertised (#467)
+// ---------------------------------------------------------------------------
+
+type Advertised = Pick<RunPause, 'options' | 'optionInvocations'>
+const PLAIN_MESSAGE = 'keep the public API as it is'
+const REASON = 'a fresh reader for the next phase'
+
+/** The pause as `conclave status --json` prints it. */
+function pauseJson(dir: string): RunPause {
+  const found = resolveSession(dir)
+  assert.ok('session' in found, 'the run must have written a session record')
+  const doc = JSON.parse(formatSessionJson(found.session)) as { state: string; pause?: RunPause }
+  assert.equal(doc.state, 'paused')
+  assert.ok(doc.pause, 'a paused document carries its pause')
+  return doc.pause
+}
+
+/** The line a driver would type for `option`, from the document alone. */
+function lineFor(p: Advertised, option: string): string {
+  const how = (p.optionInvocations as Record<string, RunPause['optionInvocations'][RunPause['options'][number]]>)[option]
+  assert.ok(how, `${option} is offered with no word on how to take it`)
+  if (how.kind === 'command') {
+    if (!how.argument) return how.command
+    assert.deepEqual(how.argument, { name: 'reason', required: true })
+    return `${how.command} ${REASON}`
+  }
+  assert.deepEqual(how, { kind: 'message', prefixed: false, resumes: true })
+  return PLAIN_MESSAGE
+}
+
+/**
+ * What the console does when each option is really taken. `resumed` is whether the run leaves the
+ * pause by continuing, read off the event stream; `/continue` itself prints nothing. An option missing from here has no known effect, and `take` refuses it.
+ */
+const EFFECT: Record<string, { says?: RegExp; resumed: boolean }> = {
+  continue: { resumed: true },
+  constrain: { says: /delivered, and resuming/, resumed: true },
+  wait: { says: /waiting 15m/, resumed: false },
+  rotate: { says: /rotating the seat this pause is about/, resumed: false },
+  abort: { says: /aborting — the run is ending/, resumed: false },
+}
+
+/** Type `option` as `p` says to, and require the dispatcher to have done what the option means. */
+async function take(
+  p: Advertised,
+  option: string,
+  s: { dir: string; out: { text: () => string }; input: PassThrough },
+): Promise<void> {
+  const line = lineFor(p, option)
+  const from = s.out.text().length
+  const said = await answerTo(line, s.out, s.input)
+  assert.doesNotMatch(said, /unknown command|is not a command/, `${option}: the console refused ${line}`)
+  assert.doesNotMatch(said, /why are you rotating/, `${option}: ${line} was incomplete and the console asked for more`)
+  const effect = EFFECT[option]
+  assert.ok(effect, `${option} is offered and this test does not know what taking it does`)
+  if (effect.says) assert.match(said, effect.says, `${option}: ${line} answered ${JSON.stringify(said)}`)
+  const resumed = (): boolean => {
+    const path = status(s.dir)['eventsPath'] as string
+    return readFileSync(path, 'utf8').split('\n').some((l) => l !== '' && JSON.parse(l).type === 'resume')
+  }
+  if (effect.resumed) await waitFor(resumed, { within: 10_000, describe: `${option} to resume the run` })
+  else assert.ok(!resumed(), `${option} must not continue the run`)
+  if (option === 'rotate') {
+    await untilText('the rotation to complete', () => s.out.text().slice(from), /rotated into fresh; still paused/)
+  }
+  if (option === 'constrain') {
+    assert.ok(s.out.text().slice(from).includes(PLAIN_MESSAGE), 'the message must be delivered, not only resumed on')
+  }
+}
+
+test('status --json says how each option at a pause is taken, and constrain is a message (#467)', async (t) => {
+  const { dir, out } = await pausedAtCheckpoint(t, ['true'])
+  const pause = pauseJson(dir)
+  assert.deepEqual(pause.options, ['continue', 'rotate', 'constrain', 'abort'], 'the list itself is unchanged')
+  assert.deepEqual(pause.optionInvocations, {
+    continue: { kind: 'command', command: '/continue' },
+    rotate: { kind: 'command', command: '/rotate', argument: { name: 'reason', required: true } },
+    constrain: { kind: 'message', prefixed: false, resumes: true },
+    abort: { kind: 'command', command: '/abort' },
+  })
+  // The console's menu is drawn from the same entries: the commands, and no `/constrain`.
+  await untilText('the pause menu', out.text, /these resolve the pause/)
+  const menu = out.text().split('\n').find((l) => l.includes('these resolve the pause'))
+  assert.match(menu!, /\/continue   \/rotate   \/abort\b/)
+  assert.doesNotMatch(menu!, /constrain/)
+})
+
+test('every option a checkpoint pause advertises works when typed as advertised (#467)', async (t) => {
+  // The list comes off a real pause, so an option added to it later is walked without an edit here.
+  const { dir } = await pausedAtCheckpoint(t, ['true'])
+  const advertised = pauseJson(dir).options
+  assert.ok(advertised.length > 0)
+  // One session each: most options end the pause they were offered at.
+  for (const option of advertised) {
+    await t.test(option, async (t) => {
+      const s = await pausedAtCheckpoint(t, ['true'])
+      await take(pauseJson(s.dir), option, s)
+      if (option === 'rotate') {
+        const [made, ...more] = status(s.dir)['rotations'] as { intent: string; reason: string }[]
+        assert.equal(more.length, 0)
+        assert.equal(made?.intent, 'operator_requested')
+        assert.equal(made?.reason, REASON, 'and it is recorded in the words the argument asked for')
+      }
+    })
+  }
+})
+
+test('a rotation candidate advertises /rotate with no argument, and it works bare (#467, #75)', async (t) => {
+  let input: PassThrough | undefined
+  const impl = slow('impl', 'claude', ['ack', 'Did it.', 'NONE'])
+  impl.compactOnTurn = 1
+  const s = startSession(t, {
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: ['true'],
+    registry: registryOf({
+      codex: [slow('advisor', 'codex', ['Do it.', HANDOFF, 'DONE'])],
+      claude: [impl, slow('fresh', 'claude', [ACCEPTED, 'NONE'])],
+    }),
+  }, { release: () => void input?.write('/abort\n') })
+  input = s.input
+  await untilText('the candidate pause', s.out.text, /paused rotation_candidate/)
+  const pause = pauseJson(s.dir)
+  assert.deepEqual(pause.optionInvocations.rotate, { kind: 'command', command: '/rotate' })
+  await take(pause, 'rotate', s)
+  const made = (status(s.dir)['rotations'] as { intent: string }[])[0]
+  assert.equal(made?.intent, 'candidate_accepted')
+})
+
+test('the wait a pause advertises for a working child works when typed as advertised (#467)', async (t) => {
+  // `wait` is offered only where the relay MEASURES a child on the CPU, and the console has no
+  // seam into that reading, so the child is a real one that is really busy.
+  const busy = spawn(process.execPath, ['-e', 'for (;;);'], { stdio: 'ignore' })
+  t.after(() => void busy.kill('SIGKILL'))
+  let input: PassThrough | undefined
+  const impl = slow('impl', 'claude', ['ack', 'Did it, slowly.', 'NONE'])
+  assert.ok(busy.pid, 'the busy child must have started')
+  impl.childPid = busy.pid
+  impl.endTurn = {
+    index: 1,
+    verdict: {
+      outcome: 'timed_out',
+      confidence: 'uncertain',
+      provenance: [{ source: 'orchestrator', detail: 'past the watchdog with no Stop' }],
+    },
+  }
+  const s = startSession(t, {
+    goal: 'Build the parser.',
+    lead: 'codex',
+    implementer: 'claude',
+    rounds: 4,
+    checks: [],
+    registry: registryOf({ codex: [slow('advisor', 'codex', ['Do it.', 'DONE'])], claude: [impl] }),
+  }, { release: () => void input?.write('/abort\n') })
+  input = s.input
+  await untilText('the incomplete-turn pause', s.out.text, /paused turn_incomplete/)
+  const pause = pauseJson(s.dir)
+  assert.ok(pause.options.includes('wait'), `a busy child is worth waiting for: ${pause.evidence.join(' | ')}`)
+  await take(pause, 'wait', s)
+  assert.equal(typeof pauseJson(s.dir).waiting?.until, 'number', 'and the wait is on the record')
+})
+
+test('an option nobody implements fails the walk, however it is described (#467)', async (t) => {
+  // The walk above has to be able to fail, or it says nothing about the options it passes.
+  const s = await pausedAtCheckpoint(t, [])
+  const real = pauseJson(s.dir)
+  await assert.rejects(take(real, 'summon', s), /offered with no word on how to take it/)
+  const claimed = {
+    options: [...real.options, 'summon'],
+    optionInvocations: { ...real.optionInvocations, summon: { kind: 'command', command: '/summon' } },
+  } as unknown as Advertised
+  await assert.rejects(take(claimed, 'summon', s), /summon: the console refused \/summon/)
+  // The state this issue was filed against: `constrain` described as a command.
+  const asCommand = {
+    ...real,
+    optionInvocations: { ...real.optionInvocations, constrain: { kind: 'command', command: '/constrain' } },
+  } as Advertised
+  await assert.rejects(take(asCommand, 'constrain', s), /constrain: the console refused \/constrain/)
+  assert.equal(pauseJson(s.dir).reason, 'operator_checkpoint', 'and the pause is still open')
+})
+
+test('a /rotate advertised without its reason fails the walk (#467)', async (t) => {
+  const s = await pausedAtCheckpoint(t, ['true'])
+  const real = pauseJson(s.dir)
+  const bare = {
+    ...real,
+    optionInvocations: { ...real.optionInvocations, rotate: { kind: 'command', command: '/rotate' } },
+  } as Advertised
+  await assert.rejects(take(bare, 'rotate', s), /rotate: \/rotate was incomplete/)
 })

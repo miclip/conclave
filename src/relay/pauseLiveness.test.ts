@@ -179,6 +179,11 @@ function livenessLine(p: RunPause | undefined): string | undefined {
   return p?.evidence.find((e) => e.startsWith(`child pid ${CHILD_PID} `))
 }
 
+/** `options` and `optionInvocations` name the same things, whichever way `wait` last moved (#467). */
+function assertInvocationsMatch(p: RunPause): void {
+  assert.deepEqual(Object.keys(p.optionInvocations).sort(), [...p.options].sort())
+}
+
 test('the evidence a paused run publishes changes when the child does', async (t) => {
   const dir = repo(t)
   const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it, slowly.'])
@@ -264,6 +269,9 @@ test('the evidence a paused run publishes changes when the child does', async (t
     // the evidence it reads can move underneath it (#83).
     assert.ok(first.options.includes('wait'), 'a working child is worth waiting for')
     assert.ok(!last.options.includes('wait'), 'a quiet one is not')
+    assert.deepEqual(first.optionInvocations.wait, { kind: 'command', command: '/wait' })
+    assertInvocationsMatch(first)
+    assertInvocationsMatch(last)
     assert.deepEqual(
       last.options.filter((o) => o !== 'wait'),
       first.options.filter((o) => o !== 'wait'),
@@ -403,6 +411,49 @@ test('a refresh that finds the child unmeasurable replaces the working reading a
       'and nothing else about the menu moves',
     )
 
+    await run.abort()
+  } finally {
+    await relay.stop()
+    await recording.close()
+  }
+})
+
+test('a refresh that finds a quiet child working offers wait, and says how to take it (#467)', async (t) => {
+  const dir = repo(t)
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it, slowly.'])
+  impl.endTurn = { index: 1, verdict: TIMED_OUT }
+  impl.childPid = CHILD_PID
+  let reads = 0
+  const relay = await relayOf(dir, new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE']), [impl], {
+    liveness: async () => ({ ...(++reads === 1 ? QUIET : WORKING), measuredAt: Date.now() }),
+    livenessRefreshMs: 30,
+    livenessRefreshLimit: 2,
+  })
+  const id = newSessionId(Date.now(), process.pid)
+  const recording = recordSession(relay, {
+    repoRoot: dir,
+    id,
+    goal: 'Keep the work moving.',
+    front: 'session',
+    startedAt: Date.now(),
+    build: 'test',
+  })
+  try {
+    const run = relay.start('Keep the work moving.')
+    const pause = await run.untilPause()
+    assert.ok(pause)
+    recording.set('paused', { pause })
+    const first = recordedPause(dir, id)!
+    assert.ok(!first.options.includes('wait'), 'the premise: a quiet child is not waited for')
+    assertInvocationsMatch(first)
+
+    const after = await until('the refresh to reach the record', () => {
+      const p = recordedPause(dir, id)
+      return p?.liveness && p.liveness.refreshes > 0 ? p : undefined
+    })
+    assert.ok(after.options.includes('wait'), 'a child that started working is')
+    assert.deepEqual(after.optionInvocations.wait, { kind: 'command', command: '/wait' })
+    assertInvocationsMatch(after)
     await run.abort()
   } finally {
     await relay.stop()

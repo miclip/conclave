@@ -37,7 +37,7 @@ import { readSession, recordSession } from '../workspace/sessionRecord.ts'
 import { runReport } from './report.ts'
 import { permissionHold, Relay, type RelayOptions } from './relay.ts'
 import { resolutionFor } from './resolution.ts'
-import { PAUSE_HOLD, RunHandle, type RunControl, type RunPause } from './run.ts'
+import { PAUSE_HOLD, RunHandle, type PauseRequest, type RunControl } from './run.ts'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -242,7 +242,7 @@ function inertControl(): RunControl {
   }
 }
 
-function pauseShape(): Omit<RunPause, 'at'> {
+function pauseShape(): PauseRequest {
   return {
     reason: 'turn_incomplete',
     resolution: resolutionFor({ reason: 'turn_incomplete', participant: 'implementer' }, { rotationArmed: false }),
