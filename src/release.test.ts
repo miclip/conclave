@@ -1273,6 +1273,15 @@ const REPAIR = /repair it with: scripts\/release\.sh --install-only/
  * `slowVersion` makes the RELEASED version's `--version` take seconds, which is the only window
  * wide enough to interrupt the script between the push and the PATH check without racing it.
  */
+/** README and install.sh with their pointers at `pointer`; everything else is fixed at v9.9.10. */
+const BUMPED_README = (pointer: string) =>
+  `curl -fsSL https://raw.githubusercontent.com/miclip/conclave/v${pointer}/scripts/install.sh | sh\n` +
+  `A registration written before v9.9.10 does name one.\n`
+const BUMPED_INSTALL = (pointer: string) =>
+  `#   curl -fsSL https://raw.githubusercontent.com/miclip/conclave/v${pointer}/scripts/install.sh | sh\n` +
+  `#   ~/.local/bin/conclave -> ~/.local/share/conclave-releases/v${pointer}/bin/conclave\n` +
+  `# script from v9.9.10 that installs v9.9.10, silently. Bare 9.9.10 too.\n`
+
 function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
   const git = (...a: string[]) =>
     execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: m.repo })
@@ -1297,9 +1306,11 @@ function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
   const pkg = JSON.parse(readFileSync(join(m.repo, 'package.json'), 'utf8'))
   pkg.scripts = { test: 'true', typecheck: 'true', conformance: 'true' }
   writeFileSync(join(m.repo, 'package.json'), JSON.stringify(pkg, null, 2))
-  writeFileSync(join(m.repo, 'README.md'), `version ${pkg.version}\n`)
+  // The three declared pointers, beside fixed strings that EQUAL the current version, so a
+  // bump that moved by matching rather than by declaration would visibly move them too (#423).
+  writeFileSync(join(m.repo, 'README.md'), BUMPED_README(pkg.version))
   mkdirSync(join(m.repo, 'scripts'), { recursive: true })
-  writeFileSync(join(m.repo, 'scripts', 'install.sh'), `VERSION=${pkg.version}\n`)
+  writeFileSync(join(m.repo, 'scripts', 'install.sh'), BUMPED_INSTALL(pkg.version))
   if (opts.slowVersion) {
     const entry = join(m.repo, 'bin', 'conclave.ts')
     const src = readFileSync(entry, 'utf8')
@@ -1328,6 +1339,40 @@ test('#474 a release whose install verifies exits 0 and says nothing about a rep
   // THE DISARM. Without it every release, however clean, would exit through the safeguard.
   assert.equal(r.code, 0, r.out)
   assert.doesNotMatch(r.out, PUBLIC, 'a verified install is not reported as a stranded release')
+})
+
+test('#423 a release moves the declared pointers and the manifests, and no other string equal to the version', (t) => {
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  const r = cut(m)
+  assert.equal(r.code, 0, r.out)
+  const at = (file: string) => execFileSync('git', ['show', `v9.9.11:${file}`], { cwd: m.repo, encoding: 'utf8' })
+  // The historical claim and the examples were at the CURRENT version, which is exactly what the
+  // old `sed s/9.9.10/9.9.11/g` swept along. Compared whole, so an extra move anywhere shows.
+  assert.equal(at('README.md'), BUMPED_README('9.9.11'))
+  assert.equal(at('scripts/install.sh'), BUMPED_INSTALL('9.9.11'))
+  assert.equal(JSON.parse(at('package.json')).version, '9.9.11')
+  const lockfile = JSON.parse(at('package-lock.json'))
+  assert.equal(lockfile.version, '9.9.11')
+  assert.equal(lockfile.packages[''].version, '9.9.11')
+})
+
+test('#423 a release whose pointer is not where it is declared refuses before it commits anything', (t) => {
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  const git = (...a: string[]) => execFileSync('git', a, { cwd: m.repo, encoding: 'utf8' }).trim()
+  // The installer URL left one release behind: the bump cannot find it at the current version.
+  writeFileSync(join(m.repo, 'README.md'), BUMPED_README('9.9.9'))
+  git('commit', '-qam', 'a pointer left behind')
+  git('push', '-q', 'origin', 'main')
+  const head = git('rev-parse', 'HEAD')
+  const r = cut(m)
+  assert.notEqual(r.code, 0, r.out)
+  assert.match(r.out, /README\.md: expected the pointer .*v9\.9\.10.* once, found it 0 times/)
+  assert.match(r.out, /nothing was rewritten/)
+  assert.equal(git('rev-parse', 'HEAD'), head, 'no release commit')
+  assert.equal(git('status', '--porcelain'), '', 'and no half-applied bump in the tree')
+  assert.ok(!onOrigin(m, 'v9.9.11'), 'and no tag pushed')
 })
 
 test('#474 a release whose install was never touched cannot report success', (t) => {
