@@ -3418,7 +3418,11 @@ export class Relay {
     // failure the whole checkpoint exists to make impossible, and it must not be the one thing
     // the record does not mention.
     const unreached = this.#checkpointUnreachedNote()
-    if (unreached) detail = detail === undefined ? unreached : `${detail}. ${unreached}`
+    // A detail that already ends a sentence gets a space, not a second period (#554): a
+    // swallowed-input refusal ends "...so no work was lost." and the join produced "lost.. the".
+    if (unreached) {
+      detail = detail === undefined ? unreached : `${detail}${/[.!?]$/.test(detail) ? ' ' : '. '}${unreached}`
+    }
     if (!this.#ended) {
       this.#ended = true
       // The instant the run is over is the instant its clock stops. Before this, both figures

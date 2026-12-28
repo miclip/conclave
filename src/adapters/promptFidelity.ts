@@ -97,6 +97,24 @@ const PASTE_WRAPPER = /^\s*<pasted_content\b[^>]*>\r?\n([\s\S]*)\r?\n<\/pasted_c
  */
 export const RAW_ECHO_MEMORY = 8
 
+/**
+ * The send inside a paste wrapper, or the text unchanged when it is not one whole wrapper.
+ *
+ * The ONE place a received prompt is unwrapped, and every witness that compares the child's
+ * account of a prompt with what was sent reads it (#554). #341 taught `describePromptMismatch`
+ * to unwrap and the transcript witness in `Claude.#promptOccurrences` was left comparing raw
+ * text, so a pasted send never counted as landed there: with the hook late, the adapter sent a
+ * bare Enter, re-typed a prompt the child already had -- which it then ran a second time -- and
+ * ended the run `transport_failed`. Two copies of the rule are how the second one drifted.
+ *
+ * Unwrapping only: nothing is trimmed or normalised, so a caller comparing the result with `===`
+ * is still making the exact comparison `claudeSendLanded.test.ts` established is the right one.
+ */
+export function unwrapPaste(text: string): string {
+  const inner = PASTE_WRAPPER.exec(text)?.[1]
+  return inner === undefined ? text : inner
+}
+
 export function isHarnessBlock(text: string): boolean {
   const head = text.trimStart()
   return HARNESS_TAGS.some((tag) => head.startsWith(tag))
@@ -172,8 +190,7 @@ export function describePromptMismatch(sent: string, received: string): PromptMi
   // Unwrapped HERE rather than exempted like a harness block: after this the two texts are
   // equal and there is no fault to raise, and if the content inside really is damaged the
   // shapes below still describe the damage rather than the packaging.
-  const inner = PASTE_WRAPPER.exec(received)?.[1]
-  if (inner !== undefined) received = inner
+  received = unwrapPaste(received)
 
   if (received === sent) return undefined
 
