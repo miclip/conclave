@@ -465,6 +465,14 @@ test('#390 `mutations begin` over an orphaned backup exits 1, names both files, 
 })
 
 /**
+ * Every line conclave itself wrote to stderr, whole. Node 24.0.2, the oldest version CI runs,
+ * puts an ExperimentalWarning about type stripping there first, and that is not ours to pin.
+ */
+function diagnostics(stderr: string): string[] {
+  return stderr.split('\n').filter((line) => line.startsWith('conclave: '))
+}
+
+/**
  * Two files, `f.ts` begun and then mutated, `g.ts` never begun, and a snapshot of every byte a
  * verb could touch: both files and the whole bookkeeping directory, by name and content.
  */
@@ -508,7 +516,7 @@ for (const action of ['begin', 'end', 'restore']) {
     for (const args of [[], ['--note', 'x'], ['--note', 'f.ts'], ['--note', 'g.ts']]) {
       const r = run(action, ...args)
       assert.equal(r.status, 1, args.join(' '))
-      assert.equal(r.stderr, `conclave: mutations ${action} needs a path\n`, args.join(' '))
+      assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action} needs a path`], args.join(' '))
       assert.equal(r.stdout, '')
       assert.deepEqual(snapshot(), before, `${args.join(' ')} touched nothing`)
     }
@@ -528,7 +536,7 @@ for (const action of ['begin', 'end', 'restore']) {
     for (const args of [['-x'], ['-y'], ['--note', 'why', '-x'], ['-y', '--note', 'why']]) {
       const r = run(action, ...args)
       assert.equal(r.status, 1, args.join(' '))
-      assert.equal(r.stderr, `conclave: mutations ${action} needs a path\n`, args.join(' '))
+      assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action} needs a path`], args.join(' '))
       assert.equal(r.stdout, '')
       assert.deepEqual([snapshot(), dashed()], before, `${args.join(' ')} touched nothing`)
     }
@@ -542,7 +550,7 @@ for (const action of ['begin', 'end', 'restore']) {
       for (const args of [[path, '--note'], ['--note', '--force', path], ['--note', '-x', path]]) {
         const r = run(action, ...args)
         assert.equal(r.status, 1, args.join(' '))
-        assert.equal(r.stderr, `conclave: mutations ${action}: --note needs a value\n`, args.join(' '))
+        assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action}: --note needs a value`], args.join(' '))
         assert.equal(r.stdout, '')
         assert.deepEqual(snapshot(), before, `${args.join(' ')} touched nothing`)
       }
