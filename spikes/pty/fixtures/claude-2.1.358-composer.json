@@ -1,0 +1,129 @@
+{
+ "version": "2.1.358",
+ "recorded": "2026-12-28",
+ "cols": 100,
+ "rows": 30,
+ "note": "Raw pty output from the installed Claude Code 2.1.358, one entry per keystroke group; each raw is the output that arrived after that group was sent, and 'sent' says what that was. How it was recorded: on 2026-12-28, two throwaway node scripts (not in the repository) spawned `claude` with node-pty at 100x30 in an already-trusted directory, wrote each group's bytes, slept 0.3-9 s, and saved the output that arrived since the previous group. 'editing-keys' and 'esc-and-ctrl-c' are their two runs; the second sends one tiny prompt so Esc has a running turn to interrupt. Session ids and the account plan name redacted, the latter to a placeholder of the same length. To re-check against a newer CLI, repeat that procedure and replay the result through src/process/terminalScreen.ts.",
+ "recordings": [
+  {
+   "name": "editing-keys",
+   "phases": [
+    {
+     "name": "boot",
+     "sent": "",
+     "raw": "\u001b7\u001b[r\u001b8\u001b[?25h\u001b[?25l\u001b[?2004h\u001b[?2031h\u001b[?1004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b]0;Claude Code\u0007\u001b[2G\u001b[38;5;174m▐\u001b[48;5;16m▛███▛█\u001b[12G\u001b[0;1mClaude Code \u001b[0;38;5;248mv2.1.358\u001b[m\r\r\n\u001b[38;5;174m▝▜\u001b[48;5;16m█████\u001b[49m█▀  \u001b[38;5;248mOpus 5.5 with medium effort · Claude Plan \u001b[m\r\r\n \u001b[38;5;174m▝▝  \u001b[6G ▝▝  \u001b[11G \u001b[38;5;248m~/workspace/conclave\u001b[m\r\r\n\r\n  \u001b[38;5;174m✉ \u001b[5G\u001b[0;1mYou've got mail \u001b[0;38;5;248m· \u001b[23Ga letter from the Claude Code team · \u001b[60G\u001b[0;4m/letter\u001b[68G\u001b[0;38;5;248mto open\u001b[m\r\r\n\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[m\r\r\n❯ \u001b[2mTry \"refactor session.ts\"\u001b[m\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[m\r\r\n  \u001b[38;5;220m⏵⏵ auto mode on\u001b[m\r\r\n\u001b[3G\u001b[3A\u001b[?25h\u001b]0;✳ Claude Code\u0007\u001b[3B\r\u001b[K\u001b[19G\u001b[A\u001b[38;5;248m(shift+tab to cycle) · \u001b[42G← \u001b[44Gfor agents\r\r\n  tmux focus-events off · \u001b[27Gadd 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tra…\u001b[m\r\r\n\u001b[3G\u001b[4A\u001b[?25h\u001b[>0q\u001b[?u\u001b]7501;?\u0007\u001b[c\u001b[?25l\u001b[2D\u001b[4B\u001b[2K\u001b[G\u001b[1A\u001b[K\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "pasted3",
+     "sent": "bracketed paste: three lines",
+     "raw": "\u001b(B\u000f\u001b[?2004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[3Aalpha line one\u001b[K\r\u001b[1B  bravo line two\u001b[K\r\u001b[2C\u001b[1Bcharlie line three\u001b[K\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[3G\u001b[38;5;220m⏵⏵\u001b[6Gauto\u001b[11Gmode\u001b[16Gon\u001b[38;5;248m (shift+tab\u001b[30Gto\u001b[33Gcycle)\u001b[39m\r\r\n\u001b[20C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlA",
+     "sent": "\\x01 (Ctrl+A)",
+     "raw": "\u001b[?25l\u001b[18D\u001b[?25h"
+    },
+    {
+     "name": "ctrlK",
+     "sent": "\\x0b (Ctrl+K)",
+     "raw": "\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[3A\u001b[K\r\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlAK2",
+     "sent": "\\x01\\x0b (Ctrl+A, Ctrl+K)",
+     "raw": ""
+    },
+    {
+     "name": "pasted2",
+     "sent": "bracketed paste: two lines",
+     "raw": "\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[3Adelta\u001b[9Gone\r\u001b[1B  echo two\u001b[K\r\u001b[1B\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[3G\u001b[38;5;220m⏵⏵\u001b[6Gauto\u001b[11Gmode\u001b[16Gon\u001b[38;5;248m (shift+tab\u001b[30Gto\u001b[33Gcycle)\u001b[39m\r\r\n\u001b[10C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlU",
+     "sent": "\\x15 (Ctrl+U)",
+     "raw": "\u001b[?25l\u001b[10D\u001b[3B\r\u001b[2C\u001b[3A\u001b[K\r\u001b[70C\u001b[2B\u001b[38;5;248mctrl+y to paste deleted text\u001b[39m\r\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlU2",
+     "sent": "\\x15 (Ctrl+U)",
+     "raw": "\u001b[?25l\u001b[2D\u001b[3B\u001b[2K\u001b[G\u001b[1A\r\u001b[2A\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\r\u001b[1B\u001b[39m  \u001b[38;5;220m⏵⏵ auto mode on\u001b[38;5;248m (shift+tab to cycle)\u001b[39m                                \u001b[38;5;248mctrl+y to paste deleted text\u001b[39m\u001b[K\r\u001b[1B\u001b[K\u001b[11C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlU3",
+     "sent": "\\x15 (Ctrl+U)",
+     "raw": "\u001b[?25l\u001b[11D\u001b[3B\r\u001b[2C\u001b[3A\u001b[K\r\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "exit",
+     "sent": "\\x03 \\x03 (Ctrl+C twice, 500 ms apart)",
+     "raw": "\u001b[?25l\u001b[2D\u001b[3B\u001b[2K\u001b[1A\u001b[2K\u001b[G\u001b[1A\r\u001b[2C\u001b[3A\u001b[2mTry \"refactor session.ts\"\r\u001b[1B\u001b[22m\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\r\u001b[2C\u001b[1B\u001b[38;5;248mctrl+c again to exit\u001b[71Gctrl+y to paste deleted text\r\u001b[1B\u001b[39m\u001b[K\r\u001b[1B\u001b[K\r\u001b[1A\u001b[2C\u001b[3A\u001b[?25h\u001b[2D\u001b[3B\u001b[?1004l\u001b[>4m\u001b[<u\u001b[?2031l\u001b[?2004l\u001b(B\u000f\u001b[0m\u001b[?1016l\u001b[?1006l\u001b[?1003l\u001b[?1002l\u001b[?1000l\u001b[?7h\u001b[?25h\u001b7\u001b[r\u001b8\u001b]0;\u0007"
+    }
+   ]
+  },
+  {
+   "name": "esc-and-ctrl-c",
+   "phases": [
+    {
+     "name": "boot",
+     "sent": "",
+     "raw": "\u001b7\u001b[r\u001b8\u001b[?25h\u001b[?25l\u001b[?2004h\u001b[?2031h\u001b[?1004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b]0;Claude Code\u0007\u001b[2G\u001b[38;5;174m▐\u001b[48;5;16m▛███▛█\u001b[12G\u001b[0;1mClaude Code \u001b[0;38;5;248mv2.1.358\u001b[m\r\r\n\u001b[38;5;174m▝▜\u001b[48;5;16m█████\u001b[49m█▀  \u001b[38;5;248mOpus 5.5 with medium effort · Claude Plan \u001b[m\r\r\n \u001b[38;5;174m▝▝  \u001b[6G ▝▝  \u001b[11G \u001b[38;5;248m~/workspace/conclave\u001b[m\r\r\n\r\n  \u001b[38;5;174m✉ \u001b[5G\u001b[0;1mYou've got mail \u001b[0;38;5;248m· \u001b[23Ga letter from the Claude Code team · \u001b[60G\u001b[0;4m/letter\u001b[68G\u001b[0;38;5;248mto open\u001b[m\r\r\n\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[m\r\r\n❯ \u001b[2mTry \"create a util logging.py that…\"\u001b[m\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[m\r\r\n  \u001b[38;5;220m⏵⏵ auto mode on\u001b[m\r\r\n\u001b[3G\u001b[3A\u001b[?25h\u001b]0;✳ Claude Code\u0007\u001b[3B\r\u001b[K\u001b[19G\u001b[A\u001b[38;5;248m(shift+tab to cycle) · \u001b[42G← \u001b[44Gfor agents\r\r\n  tmux focus-events off · \u001b[27Gadd 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tra…\u001b[m\r\r\n\u001b[3G\u001b[4A\u001b[?25h\u001b[>0q\u001b[?u\u001b]7501;?\u0007\u001b[c\u001b[?25l\u001b[2D\u001b[4B\u001b[2K\u001b[G\u001b[1A\u001b[K\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "pasted3",
+     "sent": "bracketed paste: three lines",
+     "raw": "\u001b(B\u000f\u001b[?2004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[3Aalpha line one\u001b[K\r\u001b[1B  bravo line two\u001b[K\r\u001b[2C\u001b[1Bcharlie line three\u001b[K\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[3G\u001b[38;5;220m⏵⏵\u001b[6Gauto\u001b[11Gmode\u001b[16Gon\u001b[38;5;248m (shift+tab\u001b[30Gto\u001b[33Gcycle)\u001b[39m\r\r\n\u001b[20C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "esc1",
+     "sent": "\\x1b (Esc, composer holding text, no turn running)",
+     "raw": "\u001b[?25l\u001b[20D\u001b[3B\r\u001b[80C\u001b[1A\u001b[38;5;248mesc again to clear\u001b[39m\r\r\n\u001b[20C\u001b[3A\u001b[?25h\u001b[?25l\u001b[20D\u001b[3B\r\u001b[80C\u001b[1A\u001b[K\r\r\n\u001b[20C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "esc2",
+     "sent": "\\x1b (Esc again)",
+     "raw": "\u001b[?25l\u001b[20D\u001b[3B\r\u001b[80C\u001b[1A\u001b[38;5;248mesc again to clear\u001b[39m\r\r\n\u001b[20C\u001b[3A\u001b[?25h\u001b[?25l\u001b[20D\u001b[3B\r\u001b[80C\u001b[1A\u001b[K\r\r\n\u001b[20C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "pasted2",
+     "sent": "bracketed paste: two lines",
+     "raw": "\u001b[?25l\u001b[20D\u001b[3B\r\u001b[20C\u001b[3Ax\u001b[23Gone\r\u001b[1B  y two\u001b[K\r\u001b[1B\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[3G\u001b[38;5;220m⏵⏵\u001b[6Gauto\u001b[11Gmode\u001b[16Gon\u001b[38;5;248m (shift+tab\u001b[30Gto\u001b[33Gcycle)\u001b[39m\r\r\n\u001b[7C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlC_full",
+     "sent": "\\x03 (Ctrl+C, composer holding five lines)",
+     "raw": "\u001b[?25l\u001b[7D\u001b[3B\u001b[2K\u001b[1A\u001b[2K\u001b[1A\u001b[2K\u001b[G\u001b[1A\r\u001b[2C\u001b[3A\u001b[2mTry \"create a util logging.py that…\"\r\u001b[1B\u001b[22m\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\r\u001b[2C\u001b[1B\u001b[38;5;248mctrl+c again to exit\u001b[39m\u001b[K\r\u001b[1B\u001b[K\r\u001b[1B\u001b[K\r\u001b[1B\u001b[K\r\u001b[2A\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[1A\u001b[38;5;220m⏵⏵ auto mode on\u001b[19G\u001b[38;5;248m(shift+tab to cycle)\u001b[39m\r\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "after4s",
+     "sent": "(nothing)",
+     "raw": ""
+    },
+    {
+     "name": "submitted",
+     "sent": "typed \"say only the word ok\", then Enter",
+     "raw": "\u001b(B\u000f\u001b[?2004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[3Asay only the word ok\u001b[K\r\r\n\r\n\r\n\u001b[22C\u001b[3A\u001b[?25h\u001b[?25l\u001b[22D\u001b[3B\r\u001b[4A\u001b[48;5;236m\u001b[38;5;248m❯ \u001b[38;5;231msay only the word ok\u001b[39m                                                                              \r\u001b[1B\u001b[49m\u001b[K\r\u001b[1B\u001b[38;5;174m✽\u001b[39m \u001b[38;5;174mAccomplishing… \u001b[39m\u001b[K\r\u001b[2C\u001b[1B\u001b[K\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[38;5;248m❯ \u001b[39m\r\r\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\r\r\n\u001b[3G\u001b[38;5;220m⏵⏵\u001b[6Gauto\u001b[11Gmode\u001b[16Gon\u001b[38;5;248m (shift+tab\u001b[30Gto\u001b[33Gcycle)\u001b[40G·\u001b[42Gesc\u001b[46Gto\u001b[49Ginterrupt\u001b[39m\r\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[17C\u001b[6A\u001b[38;5;248m(running UserPromptSubmit hooks… 0/2 · 0s)\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[50C\u001b[6A\u001b[38;5;248m1\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[6A\u001b[38;5;174m✻\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[6A\u001b[38;5;174m✶\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[17C\u001b[6A\u001b[K\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[6A\u001b[38;5;174m✳\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[6A\u001b[38;5;174m✢\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "escAfterSubmit",
+     "sent": "\\x1b (Esc, 600 ms after the submit, turn running)",
+     "raw": "\u001b[?25l\u001b[2D\u001b[3B\u001b[2K\u001b[1A\u001b[2K\u001b[1A\u001b[2K\u001b[1A\u001b[2K\u001b[G\u001b[1A\r\u001b[4A\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\r\u001b[1B\u001b[39m❯ say\u001b[7Gonly\u001b[12Gthe\u001b[16Gword\u001b[21Gok\r\u001b[1B\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────\r\u001b[2C\u001b[1B\u001b[38;5;220m⏵⏵ auto mode on\u001b[38;5;248m (shift+tab to cycle)\r\u001b[1B\u001b[39m\u001b[K\r\u001b[1B\u001b[K\r\u001b[1B\u001b[K\r\u001b[1B\u001b[K\r\u001b[3A\u001b[22C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "ctrlC_restored",
+     "sent": "\\x03 (Ctrl+C, composer holding the restored prompt)",
+     "raw": "\u001b[?25l\u001b[22D\u001b[3B\r\u001b[2C\u001b[3A\u001b[K\r\u001b[2C\u001b[2B\u001b[38;5;248mctrl+c again to\u001b[19Gexit\u001b[39m\u001b[K\r\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[1A\u001b[38;5;220m⏵⏵ auto mode on\u001b[19G\u001b[38;5;248m(shift+tab to cycle)\u001b[39m\r\r\n\u001b[2C\u001b[3A\u001b[?25h"
+    },
+    {
+     "name": "idle",
+     "sent": "(nothing, 6 s)",
+     "raw": ""
+    },
+    {
+     "name": "exit",
+     "sent": "\\x03 \\x03 (Ctrl+C twice, 300 ms apart)",
+     "raw": "\u001b(B\u000f\u001b[?2004h\u001b[<u\u001b[>5u\u001b[>4;2m\u001b[?25l\u001b[2D\u001b[3B\r\u001b[2C\u001b[1A\u001b[38;5;248mctrl+c again to\u001b[19Gexit\u001b[39m\u001b[K\r\r\n\u001b[2C\u001b[3A\u001b[?25h\u001b[2D\u001b[3B\u001b[?1004l\u001b[>4m\u001b[<u\u001b[?2031l\u001b[?2004l\u001b(B\u000f\u001b[0m\u001b[?1016l\u001b[?1006l\u001b[?1003l\u001b[?1002l\u001b[?1000l\u001b[?7h\u001b[?25h\u001b7\u001b[r\u001b8\u001b]0;\u0007\r\nResume this session with:\r\nclaude --resume 00000000-0000-0000-0000-000000000000\r\n"
+    }
+   ]
+  }
+ ]
+}

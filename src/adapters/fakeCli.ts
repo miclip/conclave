@@ -36,21 +36,82 @@ import { suiteTempDir } from '../testkit/tempDir.ts'
 export const COMPOSER_JS = `
 function onComposerSubmit(handler) {
   let composer = ''
+  // Where the next keystroke edits, as an index into the composer. Claude Code's editing keys
+  // act on the line the cursor is on, which is what makes Ctrl+K and Ctrl+U line-local (#560).
+  let cursor = 0
   let pending = ''
   let pasting = false
+  // What the last submission held, until an ESC takes it back. See ORCH_FAKE_RESTORE_ON_ESC.
+  let lastSubmitted = ''
+  // Ctrl+C on an empty composer arms an exit, and a second inside the window takes it.
+  let exitArmedUntil = 0
+  let flush = null
+  function insert(text) {
+    composer = composer.slice(0, cursor) + text + composer.slice(cursor)
+    cursor += text.length
+  }
+  function lineStart() {
+    return composer.lastIndexOf('\\n', cursor - 1) + 1
+  }
+  function lineEnd() {
+    const at = composer.indexOf('\\n', cursor)
+    return at === -1 ? composer.length : at
+  }
+  // The composer as Claude Code 2.1.358 draws it: a rule, the glyph and the first line, the
+  // continuation lines indented two columns, a rule, a footer. The empty composer shows a DIM
+  // placeholder, which is not input -- the case the adapter has to read past (#560). The frame
+  // is drawn with the cursor hidden, and the cursor is then shown at the edit point, just past
+  // the glyph when the composer is empty, as the real CLI leaves it. Redrawn from a cleared
+  // screen each time, which is not how the real CLI paints but leaves the same picture, and the
+  // picture is what is read.
+  //
+  // Not drawn until the first keystroke arrives. A fresh real CLI draws its composer at once,
+  // but the boot-failure suites pin the exact tail of what a dying child printed, and a box in
+  // front of the error is noise there. Nothing reads the composer before it has been typed into.
+  //
+  // ORCH_FAKE_NO_SCREEN draws nothing at all: a child whose composer cannot be read.
+  //
+  // asEmpty draws the frame of an empty composer whatever the composer holds: the transient
+  // frames of a screen in flux. See ORCH_FAKE_FLICKER_MS.
+  function draw(asEmpty) {
+    if (process.env.ORCH_FAKE_NO_SCREEN) return
+    const shown = asEmpty ? '' : composer
+    const rule = '\\u2500'.repeat(60)
+    const body = shown === ''
+      ? '\\x1b[2mTry "a placeholder"\\x1b[22m'
+      // ORCH_FAKE_DRAW_FAINT: the composer's text drawn dim, which only the placeholder may be.
+      // A frame that is whole and quiet and still cannot say what the composer holds (#560).
+      : (process.env.ORCH_FAKE_DRAW_FAINT ? '\\x1b[2m' : '') + shown.split('\\n').join('\\r\\n  ') +
+        (process.env.ORCH_FAKE_DRAW_FAINT ? '\\x1b[22m' : '')
+    const upTo = shown.slice(0, asEmpty ? 0 : cursor).split('\\n')
+    const row = 2 + upTo.length - 1
+    const col = 3 + upTo[upTo.length - 1].length
+    const footer = Date.now() < exitArmedUntil ? '  ctrl+c again to exit' : '  a footer'
+    process.stdout.write(
+      '\\x1b[?25l\\x1b[2J\\x1b[H' + rule + '\\r\\n\\u276f ' + body + '\\r\\n' + rule + '\\r\\n' + footer +
+      // ORCH_FAKE_CURSOR_ASTRAY: the frame is whole, but the cursor is left below it rather
+      // than at the edit point -- a screen whose composer cannot be PROVEN empty (#560).
+      (process.env.ORCH_FAKE_CURSOR_ASTRAY ? '\\x1b[20;1H' : '\\x1b[' + row + ';' + col + 'H') + '\\x1b[?25h'
+    )
+  }
   // A terminator can straddle two reads, so never commit the last few bytes of a partial one.
+  // What is held is let go shortly after if nothing follows -- the escape timeout every
+  // terminal application has -- so a lone ESC is an ESC when it ARRIVES, not when the next
+  // keystroke does. A cancellation the child only noticed once the re-send was typed would put
+  // the restore after the retry's look at the composer, which is the one ordering #560 is not.
   function holdBack() {
     const keep = Math.max(0, pending.length - 5)
-    composer += pending.slice(0, keep)
+    insert(pending.slice(0, keep))
     pending = pending.slice(keep)
+    clearTimeout(flush)
+    if (pending !== '' && !pasting) flush = setTimeout(function () { consume(true) }, 30)
   }
-  process.stdin.on('data', function (d) {
-    pending += d.toString()
+  function consume(final) {
     for (;;) {
       if (pasting) {
         const close = pending.indexOf('\\x1b[201~')
         if (close === -1) return holdBack()
-        composer += pending.slice(0, close)
+        insert(pending.slice(0, close))
         pending = pending.slice(close + 6)
         pasting = false
         continue
@@ -60,42 +121,117 @@ function onComposerSubmit(handler) {
       // commit the ESC into the composer as text.
       const open = pending.indexOf('\\x1b[200~')
       const esc = pending.indexOf('\\x1b')
-      const m = /[\\r\\n]/.exec(pending)
-      const enter = m ? m.index : -1
-      const at = Math.min.apply(null, [open, esc, enter].filter(function (i) { return i !== -1 }))
-      if (at === Infinity) return holdBack()
+      const m = /[\\r\\n\\x01\\x03\\x0b\\x15]/.exec(pending)
+      const key = m ? m.index : -1
+      const at = Math.min.apply(null, [open, esc, key].filter(function (i) { return i !== -1 }))
+      if (at === Infinity) {
+        if (!final) return holdBack()
+        insert(pending)
+        pending = ''
+        return
+      }
       if (esc === at && esc !== open) {
         // A paste opener begins with ESC too, so an ESC near the end might still become one.
-        if (esc > pending.length - 6) return holdBack()
-        // A bare ESC CLEARS the composer -- that is what cancel() means, and what both CLIs do
-        // with Escape. Buffering it as a character instead would make the NEXT prompt start
-        // with a stray control byte, which the #174 comparison then reports as corruption the
-        // transport never caused.
+        if (esc > pending.length - 6 && !final) return holdBack()
+        insert(pending.slice(0, esc))
+        // A bare ESC empties the composer here. The real CLI does NOT -- Esc at an idle
+        // composer leaves the text where it is and offers "esc again to clear", and Esc on a
+        // running turn puts that turn's prompt back (both measured on 2.1.358, #560) -- but
+        // every suite that predates #560 was written against this fixture's emptying, so it is
+        // kept unless a test asks for the measured behaviour below. Buffering the ESC as a character would
+        // make the NEXT prompt start with a stray control byte, which the #174 comparison then
+        // reports as corruption the transport never caused.
         //
         // ORCH_FAKE_DEAF drops the byte and changes nothing: a child that is deaf to the
         // cancellation. It does not clear, it does not stop, and it says nothing -- so from
         // outside, an interrupted turn and a turn still running the fragment are the same
         // picture. That is the case the #174 retry must refuse rather than type into.
         pending = pending.slice(esc + 1)
-        if (!process.env.ORCH_FAKE_DEAF) composer = ''
+        if (!process.env.ORCH_FAKE_DEAF) {
+          composer = ''
+          cursor = 0
+        }
+        // ORCH_FAKE_RESTORE_ON_ESC: the ESC that cancels a turn puts that turn's prompt BACK in
+        // the composer (#560), with the cursor at its end, so whatever is typed next lands after
+        // it. Restores what the composer SUBMITTED. ORCH_FAKE_LOSE mangles only what the child
+        // reports taking, so the two knobs together leave the whole message in the composer.
+        // One restore per submission: a second ESC finds no turn to cancel, and clears.
+        if (process.env.ORCH_FAKE_RESTORE_ON_ESC && !process.env.ORCH_FAKE_DEAF) {
+          composer = lastSubmitted
+          cursor = composer.length
+          lastSubmitted = ''
+        }
         // ORCH_FAKE_INTERRUPT_TRANSCRIPT: record the interruption the way Claude Code does --
         // in the TRANSCRIPT, as a user message, and with no hook of any kind (#225). That
         // combination is the whole point: a child that is silent on every hook conclave listens
         // for, and yet has written down that it stopped.
+        //
+        // ORCH_FAKE_DRAW_DELAY_MS: the composer has changed -- the restore above has happened --
+        // but the screen still shows the frame from before the ESC until that long after it.
+        // The stale picture #560's retry must not read as the composer's state.
+        const drawDelay = Number(process.env.ORCH_FAKE_DRAW_DELAY_MS || 0)
+        if (drawDelay > 0) setTimeout(draw, drawDelay)
+        else draw()
+        // ORCH_FAKE_FLICKER_MS: that long after the ESC, a screen that starts redrawing every
+        // 50 ms and never stops, each frame showing an EMPTY composer while the composer holds
+        // the restored prompt. Before it starts the screen is quiet, so a reader that remembered
+        // that earlier quiet spell would take the last flickering frame as settled (#560).
+        const flicker = Number(process.env.ORCH_FAKE_FLICKER_MS || 0)
+        if (flicker > 0) {
+          setTimeout(function () { setInterval(function () { draw(true) }, 50) }, flicker)
+        }
         continue
       }
       if (open === at) {
-        composer += pending.slice(0, open)
+        insert(pending.slice(0, open))
         pending = pending.slice(open + 6)
         pasting = true
         continue
       }
-      composer += pending.slice(0, enter)
-      pending = pending.slice(enter + 1)
-      const prompt = composer
-      composer = ''
-      handler(prompt)
+      insert(pending.slice(0, key))
+      const k = pending.charAt(key)
+      pending = pending.slice(key + 1)
+      // The editing keys, as Claude Code 2.1.358 was measured treating an EXPANDED multiline
+      // composer (#560). Line-local, every one of them but Ctrl+C -- so a fix that reaches for
+      // the readline keys clears one line and leaves the rest for the re-send to land after.
+      //
+      // ORCH_FAKE_CTRL_C_INERT: a child whose Ctrl+C does not clear, which is what a CLI that
+      // rebinds the key looks like from outside. The composer keeps its text, and the retry
+      // must see that rather than assume its keystroke worked.
+      if (k === '\\x01') {
+        cursor = lineStart()
+      } else if (k === '\\x0b') {
+        composer = composer.slice(0, cursor) + composer.slice(lineEnd())
+      } else if (k === '\\x15') {
+        const from = lineStart()
+        // Nothing before the cursor on this line: the key takes the newline instead, joining it
+        // to the line above -- the second Ctrl+U in the recording.
+        const cut = from === cursor && cursor > 0 ? cursor - 1 : from
+        composer = composer.slice(0, cut) + composer.slice(cursor)
+        cursor = cut
+      } else if (k === '\\x03') {
+        // Every Ctrl+C arms the exit, one that cleared text included; a second inside the
+        // window ends the session. Both measured on 2.1.358.
+        if (Date.now() < exitArmedUntil) process.exit(0)
+        exitArmedUntil = Date.now() + 2000
+        if (!process.env.ORCH_FAKE_CTRL_C_INERT) {
+          composer = ''
+          cursor = 0
+        }
+      } else {
+        const prompt = composer
+        composer = ''
+        cursor = 0
+        lastSubmitted = prompt
+        handler(prompt)
+      }
+      draw()
     }
+  }
+  process.stdin.on('data', function (d) {
+    clearTimeout(flush)
+    pending += d.toString()
+    consume(false)
   })
 }
 `
@@ -116,8 +252,14 @@ function onComposerSubmit(handler) {
  * makes it a child that opens a turn when it is told to stop, which is the one condition under
  * which a corrupted prompt must NOT be re-sent. ORCH_FAKE_DEAF is the quieter version of the
  * same hazard: it ignores the ESC completely and reports nothing, so nothing the child produces
- * ever says the turn ended. ORCH_FAKE_RAW puts it in raw mode, as both real CLIs are, which is
- * what a test needs before it can send it more than MAX_CANON bytes.
+ * ever says the turn ended. ORCH_FAKE_RESTORE_ON_ESC makes it a child that hears the ESC, stops,
+ * and hands the cancelled prompt back in the composer (#560); ORCH_FAKE_CTRL_C_INERT and
+ * ORCH_FAKE_NO_SCREEN are two ways the retry may fail to see it cleared, and
+ * ORCH_FAKE_DRAW_DELAY_MS leaves a stale frame on screen after the ESC, and
+ * ORCH_FAKE_FLICKER_MS a screen that never settles; ORCH_FAKE_CURSOR_ASTRAY draws a whole frame
+ * whose composer still cannot be proven empty, and ORCH_FAKE_DRAW_FAINT one it cannot be read from. ORCH_FAKE_RAW puts it in raw mode,
+ * as both real CLIs are, which is what a test needs before it can send it more than MAX_CANON
+ * bytes.
  */
 export const FAKE_CLI = `#!/usr/bin/env node
 const { appendFileSync, readFileSync } = require('node:fs')
@@ -353,12 +495,12 @@ if (process.env.ORCH_FAKE_RAW || process.env.ORCH_FAKE_ESC_TURN || process.env.O
 // ORCH_FAKE_INTERRUPT_TRANSCRIPT: what Claude Code does with an interruption -- it writes it
 // into the TRANSCRIPT and dispatches no hook for it (#225).
 //
-// Listened for HERE rather than in COMPOSER_JS, because a lone ESC never reaches that branch:
-// InputQueue.cancel() writes exactly one byte, and the composer holds back the last five of
-// any read in case they are a partial paste terminator, so a one-byte chunk is held for a
-// continuation that never comes. That is a property of the fixture. This listener answers the
-// question the fixture is actually being asked -- did the child see the cancellation -- using
-// the same bare-ESC test the listener below already uses.
+// Listened for HERE rather than in COMPOSER_JS. That was forced once: InputQueue.cancel() writes
+// exactly one byte, and the composer held back the last five of any read in case they were a
+// partial paste terminator, so a lone ESC waited for a continuation that never came. The
+// composer now lets a held ESC go after an escape timeout (#560), but this listener still
+// answers the question the fixture is being asked -- did the child see the cancellation -- at
+// once, using the same bare-ESC test the listener below already uses.
 //
 // No backticks anywhere in this comment: it lives inside a template literal.
 if (process.env.ORCH_FAKE_INTERRUPT_TRANSCRIPT) {

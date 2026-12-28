@@ -419,3 +419,28 @@ export function promptRetryNotAttempted(mismatch: PromptMismatch, why: string): 
     `${mismatch.message}`
   )
 }
+
+/**
+ * The child mangled the message, the malformed turn was cancelled and the child confirmed it
+ * ended -- and the re-send was still not typed, because the composer could not be seen empty
+ * (#560).
+ *
+ * The same token as the other two, for the reason `RETRY_EXHAUSTED` gives: to a caller the fact
+ * is the same. The REASON is what must not be borrowed. A spent retry says the transport is not
+ * delivering, which sends an operator to the pty and the tty queue, and that was the diagnosis
+ * #560's doubled prompt produced while the transport was fine. Nothing here implicates it: the
+ * child did what it was told, put the cancelled prompt back where Claude Code puts it, and
+ * conclave declined to type on top of text it could not account for. So this says where to look
+ * instead -- the composer.
+ */
+export function promptRetryComposerUnconfirmed(mismatch: PromptMismatch, why: string): string {
+  return (
+    `${RETRY_EXHAUSTED}: the child accepted a corrupted prompt, the malformed turn was ` +
+    `cancelled and the child confirmed it ended, but the message was NOT sent again, because ${why}. ` +
+    `Claude Code puts a cancelled prompt back in its composer, so a re-send typed without first ` +
+    `seeing the composer empty is appended to that text and delivers the message twice in one ` +
+    `prompt (#560). This is not evidence about the transport. Check the seat's composer, clear ` +
+    `it if it still holds text, and send again.\n` +
+    `${mismatch.message}`
+  )
+}

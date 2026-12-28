@@ -233,6 +233,198 @@ test('#225 a transcript that still shows the turn RUNNING is not confirmation', 
   assert.match(error.message, /no interruption recorded in its transcript/)
 })
 
+test('#560 a cancelled prompt the child RESTORES to its composer is not sent twice by the retry', async () => {
+  // The #225 retry above works against a child whose composer is empty after the ESC. Claude
+  // Code's is not. Observed live on 2.1.358: Esc put the exact submitted prompt back in the
+  // composer, so a retry that types straight away delivers the message TWICE in one prompt.
+  // That can only be judged corrupt, so RETRY EXHAUSTED is guaranteed, and the child is left
+  // running the instruction twice over.
+  //
+  // Multiline, because the editing keys are line-local on 2.1.358: Ctrl+A then Ctrl+K, or
+  // Ctrl+U, empties the line the cursor is on and leaves the ones above it (measured on expanded
+  // text, recording in spikes/pty/fixtures/claude-2.1.358-composer.json). An earlier report that
+  // Ctrl+A/Ctrl+K cleared the whole composer did not reproduce. A one-line message would let a
+  // fix that used them pass here and double the prompt for real.
+  //
+  // #444 is NOT evidence of this. Its retry was refused rather than typed, and its first
+  // accepted prompt was already oversized. It exercises the related recovery path only.
+  const message = ['the first line of an instruction', '', 'and a last line, mangled exactly once'].join('\n')
+  const knobs = {
+    ORCH_FAKE_LOSE: 'tail:9',
+    ORCH_FAKE_LOSE_TURNS: '1',
+    ORCH_FAKE_WRITE_TRANSCRIPT: '1',
+    ORCH_FAKE_INTERRUPT_TRANSCRIPT: '1',
+    ORCH_FAKE_RESTORE_ON_ESC: '1',
+  }
+  writeFileSync(TRANSCRIPT, '')
+  Object.assign(process.env, knobs)
+  let session: ClaudePtyHookAdapter | undefined
+  try {
+    session = await ClaudePtyHookAdapter.start({
+      cwd: RUN,
+      role: 'implementer' as const,
+      readyTimeoutMs: 20_000,
+      promptRecoveryMs: 6_000,
+    })
+    const outcome = await session.send(message, { kind: 'orchestrator' }).then(
+      (key) => ({ key: String(key), error: undefined }),
+      (e: Error) => ({ key: undefined, error: e.message }),
+    )
+
+    // The child's own transcript, which holds what its composer submitted. Checked before the
+    // outcome because it names the defect, where the outcome only says the retry was spent.
+    const records = readFileSync(TRANSCRIPT, 'utf8')
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => (JSON.parse(line) as { message: { content: string } }).message.content)
+    assert.deepEqual(
+      records,
+      [message, '[Request interrupted by user]', message],
+      'the cancelled attempt, the interruption, then exactly ONE copy of the message',
+    )
+    assert.equal(outcome.error, undefined, `the retry should have resolved: ${outcome.error ?? ''}`)
+    assert.equal(outcome.key, 'fake-turn-2', 'and with the turn that took the whole message')
+  } finally {
+    for (const name of Object.keys(knobs)) delete process.env[name]
+    await session?.close()
+  }
+})
+
+/**
+ * A corrupted, cancelled send at a child that RESTORES the prompt, with one more knob: how the
+ * child lets the retry see its composer. What comes back is the send's outcome and what the
+ * child's composer submitted, in order.
+ */
+async function restoredComposerSend(
+  extra: Record<string, string>,
+  message = ['the first line of an instruction', '', 'and a last line, mangled exactly once'].join('\n'),
+): Promise<{ error: string | undefined; records: string[]; actions: readonly { kind: string }[] }> {
+  const knobs = {
+    ORCH_FAKE_LOSE: 'tail:9',
+    ORCH_FAKE_LOSE_TURNS: '1',
+    ORCH_FAKE_WRITE_TRANSCRIPT: '1',
+    ORCH_FAKE_INTERRUPT_TRANSCRIPT: '1',
+    ORCH_FAKE_RESTORE_ON_ESC: '1',
+    ...extra,
+  }
+  writeFileSync(TRANSCRIPT, '')
+  Object.assign(process.env, knobs)
+  let session: ClaudePtyHookAdapter | undefined
+  try {
+    session = await ClaudePtyHookAdapter.start({
+      cwd: RUN,
+      role: 'implementer' as const,
+      readyTimeoutMs: 20_000,
+      promptRecoveryMs: 6_000,
+    })
+    const error = await session.send(message, { kind: 'orchestrator' }).then(
+      () => undefined,
+      (e: Error) => e.message,
+    )
+    // Long enough for a re-send that was typed to have reached the child's transcript, so an
+    // absent third record is the retry not typing rather than the read being early.
+    await new Promise((r) => setTimeout(r, 1_000))
+    const records = readFileSync(TRANSCRIPT, 'utf8')
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => (JSON.parse(line) as { message: { content: string } }).message.content)
+    return { error, records: records.map((r) => (r === message ? 'MESSAGE' : r)), actions: [...session.inputLog] }
+  } finally {
+    for (const name of Object.keys(knobs)) delete process.env[name]
+    await session?.close()
+  }
+}
+
+test('#560 a composer the clear did not empty is NOT typed into, and says so', async () => {
+  // The guard that makes the fix safe rather than lucky. The child restores the prompt and its
+  // Ctrl+C does nothing -- a CLI that rebound the key looks like this from outside. Typing now
+  // is the #560 defect again, so the retry must look AFTER its keystroke and refuse.
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_CTRL_C_INERT: '1' })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /composer still held \d+ B/)
+  // The diagnosis is the composer's, not the transport's: that was the wrong one #560 produced.
+  assert.doesNotMatch(error, /transport to this seat is not delivering/)
+  assert.doesNotMatch(error, /corrupted it a second time/)
+})
+
+test('#560 a composer that cannot be READ is not typed into either', async () => {
+  // The other half: a screen with no composer on it is not an empty composer. A reader that
+  // defaulted to "empty" when it found nothing would type here and double the prompt.
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_NO_SCREEN: '1' })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  // No frame at all, so nothing drawn after the ESC either; the refusal names both.
+  assert.match(error, /had not redrawn its composer/)
+  assert.match(error, /no composer box .* is on the screen/)
+  assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#560 a frame from BEFORE the ESC does not authorise the re-send: a late redraw is waited for', async () => {
+  // The child has restored the prompt -- its composer holds the message -- but has not redrawn
+  // yet, so the screen still shows the composer the submit emptied. That stale frame proves an
+  // empty composer as well as a fresh one would; only WHEN it was drawn tells them apart. Read it,
+  // and the re-send lands after the restored text: the message twice in one prompt.
+  //
+  // 2.5 s puts the redraw after the cancellation's own wait, where a reader of the current
+  // screen would already have typed, and inside the bound the retry gives a fresh frame.
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '2500' })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]', 'MESSAGE'], 'one copy, after the late frame')
+  assert.equal(error, undefined, `the retry should have resolved: ${error ?? ''}`)
+})
+
+test('#560 and a child that never redraws after the ESC is refused, not trusted', async () => {
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '60000' })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /had not redrawn its composer \d+ ms after the ESC/)
+  assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#560 a quiet spell EARLIER does not settle a screen still changing at the deadline', async () => {
+  // The stale frame from before the ESC sits quiet first -- long enough to count as settled --
+  // and is rightly not read, being stale. Then the child starts redrawing and never stops, every
+  // frame fresh and every frame showing an empty composer, while the composer holds the restored
+  // prompt. The last of those frames is fresh and reads empty; what it is not is settled. Taking
+  // it on the strength of the quiet spell before it types after the restored text.
+  const { error, records } = await restoredComposerSend({
+    ORCH_FAKE_DRAW_DELAY_MS: '60000',
+    ORCH_FAKE_FLICKER_MS: '2500',
+  })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /screen was still changing when \d+ ms ran out/)
+  assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#560 after the Ctrl+C, a fresh, settled frame that cannot PROVE the composer empty is refused', async () => {
+  // The restored prompt reads as text and is cleared; the child redraws at once and the screen
+  // goes quiet -- fresh and settled both -- but leaves the cursor below the box, so the now-blank
+  // composer row cannot be told from a row of spaces. Clearing is not proof of clear: refused.
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_CURSOR_ASTRAY: '1' })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /after one Ctrl\+C the composer could not be read from the screen: .*cursor/)
+})
+
+test('#560 before any clear, a fresh, settled frame the composer cannot be READ from is refused', async () => {
+  // The restore is drawn faint. Dim is how the placeholder is drawn, not a licence to ignore
+  // what else is dim, so the first look at the composer says neither empty nor text. Treat that
+  // as empty and the re-send lands after the restored prompt; treat it as text and a Ctrl+C goes
+  // at a composer nobody has seen. Neither: nothing is typed, not even the Ctrl+C.
+  //
+  // ONE line, because a taller box is text whatever it is drawn in -- its height says it holds a
+  // newline -- and that case is cleared and retried, correctly, on the evidence of the height.
+  const { error, records, actions } = await restoredComposerSend(
+    { ORCH_FAKE_DRAW_FAINT: '1' },
+    'a one-line instruction, mangled exactly once',
+  )
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /the composer could not be read from the screen: the composer shows faint text/)
+  assert.equal(actions.filter((a) => a.kind === 'raw').length, 0, 'and no key was sent to clear it')
+})
+
 test('#235 no comment in the tree says the child records a cancellation NOWHERE', () => {
   // The third time this exact claim has gone stale, which is why it is now a test rather than a
   // correction. #225 fixed the code and one comment; an audit found twelve more sites still

@@ -42,6 +42,7 @@ import { sanitizedCopy } from '../process/childenv.ts'
 import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
 import { exitStatusPhrase, lastShowed, terminalTail } from './bootDiagnostics.ts'
 import { InputQueue } from '../process/input.ts'
+import { renderScreen, rowText, ScreenModel, type Cell, type Screen } from '../process/terminalScreen.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import { PINNED_HOOKS_VAR } from '../hooks/client.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
@@ -57,6 +58,7 @@ import {
   RAW_ECHO_MEMORY,
   PROMPT_SEND_ATTEMPTS,
   promptRetryExhausted,
+  promptRetryComposerUnconfirmed,
   promptRetryNotAttempted,
   type PromptMismatch,
   unwrapPaste,
@@ -600,6 +602,142 @@ const DEADLINE_OUTCOMES = new Set(['timed_out', 'unknown_abnormal_end'])
  */
 const RECOVERY_POLL_MS = 50
 
+/**
+ * What the composer holds, read off the SCREEN (#560).
+ *
+ * Claude Code 2.1.358 puts a cancelled prompt back in its composer. Observed live, with the
+ * recording kept in `spikes/pty/fixtures/claude-2.1.358-composer.json`: a prompt submitted and
+ * then interrupted with Esc came back, exactly, as the composer's contents. The #174 retry types
+ * the message after that Esc, so without this the child received the message twice in one
+ * prompt -- 1524 B for a 762 B send in session 20261228-101055-93914 -- which can only be judged
+ * corrupt, and the retry was spent by construction.
+ *
+ * Nothing but the screen says what the composer holds: no hook reports it and the transcript
+ * records only what was submitted. So the reading is of the shape 2.1.358 draws:
+ *
+ *     ──────────────────────    a rule
+ *     ❯ first line              the glyph, then the text
+ *       second line             continuation rows, indented
+ *     ──────────────────────    a rule
+ *
+ * `empty` is a PROOF, not a default, and only the two empty layouts that were recorded prove it:
+ * a one-row box whose row is the glyph and nothing else, or the glyph and a faint placeholder of
+ * the recorded form (`Try "..."`, every cell of it dim) -- with, in both, the cursor shown and
+ * parked just after the glyph, where 2.1.358 leaves it on an empty composer. The cursor is what
+ * separates an empty row from a row of spaces, which draws identically.
+ *
+ * `text` is positive evidence of input: a taller box (a composer holding a newline is text even
+ * if every row is blank) or a non-blank character that is not dim. Everything else is `unknown`:
+ * no box, a box with no closing rule, dim text that is not the placeholder, a blank row with the
+ * cursor elsewhere. `unknown` refuses the retry. Being wrong in that direction is a refusal an
+ * operator sees; being wrong the other way is a doubled prompt nobody does.
+ *
+ * `drawnAt` is the raw-stream offset of the last write anywhere in the box, so a caller can ask
+ * whether this is a frame drawn after its keystroke or one left over from before it.
+ */
+export type ComposerReading =
+  | { state: 'empty'; drawnAt: number }
+  | { state: 'text'; text: string; drawnAt: number }
+  | { state: 'unknown'; why: string; drawnAt: number }
+
+/** Claude Code's composer prompt glyph, on 2.1.358. */
+const COMPOSER_GLYPH = '\u276f'
+
+/**
+ * The empty composer's placeholder, as 2.1.358 drew it: `Try "refactor session.ts"` and
+ * `Try "create a util logging.py that…"` in the recording. Only this shape, and only drawn
+ * faint, is allowed to stand for empty.
+ */
+const COMPOSER_PLACEHOLDER = /^Try "[^"]+"$/
+
+/** The column the cursor sits at on an empty composer: just past the glyph and its space. */
+const COMPOSER_EMPTY_COL = 2
+
+function isRule(row: Cell[]): boolean {
+  const text = rowText(row).trim()
+  return text.length >= Math.min(20, row.length / 2) && /^\u2500+$/.test(text)
+}
+
+export function readComposer(raw: string, cols: number, rows: number): ComposerReading {
+  return readComposerFrom(renderScreen(raw, cols, rows))
+}
+
+/** `readComposer` over a screen already rendered -- by `ScreenModel`, on the retry's poll. */
+export function readComposerFrom(screen: Screen): ComposerReading {
+  const { grid, cursor, cursorVisible } = screen
+  // The LAST box on screen: the live composer is drawn at the bottom of the frame, and an
+  // earlier prompt echoed into the transcript above it starts with the same glyph.
+  for (let top = grid.length - 1; top > 0; top--) {
+    const glyphRow = grid[top]!
+    if (glyphRow[0]?.ch !== COMPOSER_GLYPH || !isRule(grid[top - 1]!)) continue
+    let bottom = top + 1
+    while (bottom < grid.length && !isRule(grid[bottom]!)) bottom++
+    const box = grid.slice(top - 1, Math.min(bottom + 1, grid.length))
+    const drawnAt = Math.max(...box.flat().map((cell) => cell.at))
+    if (bottom >= grid.length) return { state: 'unknown', why: 'the composer box on screen has no closing rule', drawnAt }
+    const body = grid.slice(top, bottom)
+    // Every character the box shows, dim or not, so nothing is discarded before it is judged.
+    // Past the glyph and its space on the first row, past the two-column indent on the rest.
+    const asText = body.map((row) => rowText(row.slice(COMPOSER_EMPTY_COL))).join('\n')
+    // Blank is any whitespace: 2.1.358 separates the glyph from the text with a NO-BREAK space
+    // (U+00A0), which a test for ' ' alone reads as a typed character.
+    const solid = body.some((row, i) => row.some((cell, c) => !(i === 0 && c === 0) && !/\s/.test(cell.ch) && !cell.dim))
+    if (body.length > 1 || solid) return { state: 'text', text: asText, drawnAt }
+
+    // One row, nothing solid on it. Empty only in a recorded empty layout.
+    const after = glyphRow.slice(1)
+    if (after[0]?.ch !== ' ' && after[0]?.ch !== '\u00a0') {
+      return { state: 'unknown', why: `the composer glyph is not followed by a space`, drawnAt }
+    }
+    const shown = after.slice(1)
+    // Every visible cell here is dim: a solid one returned `text` above.
+    const faint = rowText(shown)
+    if (faint !== '') {
+      if (!COMPOSER_PLACEHOLDER.test(faint)) {
+        return { state: 'unknown', why: `the composer shows faint text that is not a recorded placeholder: ${JSON.stringify(faint.slice(0, 60))}`, drawnAt }
+      }
+    }
+    if (!cursorVisible || cursor.row !== top || cursor.col !== COMPOSER_EMPTY_COL) {
+      return {
+        state: 'unknown',
+        why:
+          `the composer row is blank but the cursor is ${cursorVisible ? '' : 'hidden, '}at row ${cursor.row + 1}, ` +
+          `column ${cursor.col + 1}, not just past the glyph -- it may hold spaces, or the frame is not finished`,
+        drawnAt,
+      }
+    }
+    return { state: 'empty', drawnAt }
+  }
+  return {
+    state: 'unknown',
+    why: `no composer box (a ${COMPOSER_GLYPH} row between two rules) is on the screen`,
+    drawnAt: -1,
+  }
+}
+
+/**
+ * How long the retry waits for the screen to show the composer empty after clearing it.
+ *
+ * The redraw after Ctrl+C was measured at well under the 1.5 s the live probe left between
+ * keystrokes; this is a bound for a loaded machine, not an expected wait.
+ */
+const COMPOSER_CLEAR_MS = 3_000
+
+/**
+ * How long the retry waits, after the child confirmed the turn ended, for a composer frame the
+ * child drew AFTER the ESC. 2.1.358 redrew the box at once on interrupting, restored prompt
+ * included; a frame from before the ESC shows the composer the submit emptied, which is exactly
+ * the stale picture that would let the retry type on top of a restore still to come.
+ */
+const COMPOSER_FRESH_MS = 4_000
+
+/**
+ * Quiet the screen must have been before the composer is read. A read mid-frame would see half
+ * a box; a read inside a burst of redraws may see a frame the next one replaces. Not best effort:
+ * a screen that will not go quiet inside the bound is refused, not read.
+ */
+const COMPOSER_SETTLE_MS = 250
+
 
 const SUBMIT_LANDED_MS = 6_000
 
@@ -743,8 +881,8 @@ export function answerableFolderTrustDialog(raw: string): boolean {
  * drive a coding session in one directory.
  *
  * Esc is therefore the only key sent. It declines, it is the affordance the dialog itself
- * advertises, and it is inert if the match was wrong -- Esc at a live composer clears a draft
- * that this adapter did not put there, where Enter would submit one.
+ * advertises, and it is inert if the match was wrong -- Esc at an idle composer leaves its
+ * draft where it is (measured on 2.1.358, #560), where Enter would submit one.
  *
  * Required structurally rather than by phrase, for the reason `ANSWERABLE_SIGNATURE` gives:
  * the title alone appears whenever a model narrates it or this file is on screen.
@@ -975,6 +1113,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
 
   #pty!: PtyProcess
   #input!: InputQueue
+  /** The pty's screen, kept rendered up to a committed offset (#560). Built on first use. */
+  #screenModel: ScreenModel | undefined
   #receiver!: HookReceiver
   #events = new AsyncQueue<AgentEvent>()
   #turns = new Map<string, TurnState>()
@@ -2496,8 +2636,10 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * What is required now is CHILD-DERIVED closure for the malformed turn specifically -- its
    * own `Stop`, a `SessionEnd`, the process exiting, or, on Codex, the transcript recording how
    * it ended. See `TurnState.childClosure`. The ESC is still typed, because cancelling is the
-   * right thing to do with a turn running text nobody sent and because it clears the composer
-   * before anything is re-typed; it just no longer counts as the child having answered.
+   * right thing to do with a turn running text nobody sent; it just no longer counts as the
+   * child having answered. It does NOT clear the composer, which this comment used to say:
+   * Claude Code puts the cancelled prompt back in it (#560), so the composer is cleared and
+   * READ empty separately, in `#emptyComposerForRetry`, before anything is re-typed.
    *
    * The cost is stated rather than hidden: on Claude, which emits nothing when interrupted, a
    * corrupted prompt whose turn does not end on its own will be cancelled and REFUSED rather
@@ -2521,6 +2663,11 @@ export class ClaudePtyHookAdapter implements AgentSession {
 
     const refuse = (why: string): Error => new Error(promptRetryNotAttempted(bad.mismatch, why))
     const until = Date.now() + this.#recoveryMs
+    // Where the screen stood before the ESC. Anything the child draws past this offset is a frame
+    // it drew after being cancelled -- the only kind allowed to say what the composer holds now
+    // (#560). Drained first so nothing queued earlier is drawn in after the mark.
+    await this.#input.drain()
+    const escMark = this.#pty?.output.length ?? 0
 
     let timer: NodeJS.Timeout | undefined
     const outcome = await Promise.race([
@@ -2575,6 +2722,140 @@ export class ClaudePtyHookAdapter implements AgentSession {
     if (open) throw refuse(`the transport is open again, on turn ${String(open.key)}`)
     if (this.#state !== 'running' || !this.acceptsInput) {
       throw refuse(`the session is ${this.#state} and no longer accepting input`)
+    }
+    // Last, because it is the one step that types: everything above has to have established
+    // that the child is idle before a key goes anywhere near it.
+    await this.#emptyComposerForRetry(bad, escMark)
+  }
+
+  /**
+   * Make sure the composer is EMPTY before the retry types into it (#560), or refuse.
+   *
+   * Measured on Claude Code 2.1.358, against the installed binary, with the raw output kept in
+   * `spikes/pty/fixtures/claude-2.1.358-composer.json`:
+   *
+   *   - Esc on a running turn interrupts it AND puts the exact submitted prompt back in the
+   *     composer, redrawing the box at once. That is the whole of #560: the retry typed after
+   *     it, and the child took the message twice in one prompt.
+   *   - Ctrl+C with text in the composer clears ALL of it, multiline included. Every Ctrl+C --
+   *     one that cleared text too -- then shows "ctrl+c again to exit", and a second inside that
+   *     window ends the session. So it is sent at most once, and only when the screen shows text.
+   *   - Ctrl+A then Ctrl+K does NOT clear an expanded multiline composer: it empties the current
+   *     line and leaves the lines above it. Ctrl+U is the same, one line at a time, then joins.
+   *     An earlier report that Ctrl+A/Ctrl+K cleared everything was not reproduced on expanded
+   *     text, and is not relied on.
+   *   - Esc with text in an idle composer leaves the text and shows "esc again to clear".
+   *     Cancelling a turn does not clear the composer.
+   *
+   * Every one of those is a claim about another program. None of them is what makes this safe.
+   * Two things are, and both are required:
+   *
+   *   - FRESH evidence. A frame drawn before the ESC shows the composer the submit emptied --
+   *     the stale picture that would let the retry type on top of a restore still to come. Only
+   *     a composer box the child drew after `escMark` is read, and after the Ctrl+C only one
+   *     drawn after that keystroke.
+   *   - SETTLED evidence. The screen must have been quiet for `COMPOSER_SETTLE_MS` first, so the
+   *     frame read is the last one of a burst and not half of one.
+   *
+   * Then `readComposer` must PROVE empty. If any of that cannot be had inside its bound, the
+   * retry is refused rather than typed, and the refusal says which part was missing.
+   *
+   * ## A known, accepted refusal: the turn that stopped before the ESC
+   *
+   * If the malformed turn sent its own `Stop` before conclave's ESC reached the child, the ESC
+   * lands on an idle composer. On 2.1.358 that redraws only the footer ("esc again to clear"),
+   * never the composer box (`esc1` in the recording), so no fresh frame arrives and the retry is
+   * REFUSED here -- even though nothing was interrupted and so nothing can have been restored.
+   * Kept deliberately. Exempting it would trust a frame drawn before the ESC on the strength of
+   * a claim about another program (that an idle Esc never restores), and a stale frame is the
+   * exact evidence this method exists to refuse. The cost is a lost retry an operator can redo by
+   * hand; the alternative's cost is a doubled prompt. The fake CLI redraws on every ESC, so the
+   * `promptFidelity.test.ts` retries that stop at 300 ms pass there and would be refused on a
+   * real seat.
+   */
+  async #emptyComposerForRetry(bad: CorruptedPromptError, escMark: number): Promise<void> {
+    const held = (why: string): Error => new Error(promptRetryComposerUnconfirmed(bad.mismatch, why))
+    const pty = this.#pty
+    if (!pty) throw held('there is no terminal to read the composer from')
+    // Behind anything already queued, so the screen read reflects every keystroke sent so far.
+    await this.#input.drain()
+
+    const first = await this.#composerFrame(pty, escMark, COMPOSER_FRESH_MS, () => true)
+    if ('missing' in first) throw held(`${first.missing} after the ESC`)
+    const before = first.reading
+    if (before.state === 'unknown') throw held(`the composer could not be read from the screen: ${before.why}`)
+    if (before.state === 'empty') return
+
+    const mark = pty.output.length
+    await this.#input.raw(
+      '\x03',
+      'orchestrator',
+      `Ctrl+C: clearing ${Buffer.byteLength(before.text)} B the child put back in its composer after the ESC (#560)`,
+    )
+    const second = await this.#composerFrame(pty, mark, COMPOSER_CLEAR_MS, (r) => r.state === 'empty')
+    const tail = 'and a second would end the session rather than clear it'
+    // Whatever the last frame showed, a missing condition is the reason: an unsettled or stale
+    // frame that happens to read empty is not evidence of anything.
+    if ('missing' in second) throw held(`${second.missing} after one Ctrl+C, ${tail}`)
+    const after = second.reading
+    if (after.state === 'empty') return
+    throw held(
+      after.state === 'unknown'
+        ? `after one Ctrl+C the composer could not be read from the screen: ${after.why}`
+        : `the composer still held ${Buffer.byteLength(after.text)} B ${COMPOSER_CLEAR_MS} ms after one Ctrl+C, ${tail}`,
+    )
+  }
+
+  /**
+   * The first composer frame drawn after `since`, read once the screen has been quiet for
+   * `COMPOSER_SETTLE_MS`, that `accept` takes -- or, at the bound, what was missing and the
+   * last reading made.
+   *
+   * Quiet is measured from the moment this starts watching, not assumed from before it: the
+   * screen has to be SEEN still. And it is a property of the reading being returned, at the
+   * moment it is made -- on the deadline path too. A quiet spell earlier in the wait says nothing
+   * about a frame drawn after it, so a screen still changing when the bound runs out is refused,
+   * never read: the last frame of a redraw in progress is exactly the frame not to trust.
+   */
+  async #composerFrame(
+    pty: PtyProcess,
+    since: number,
+    boundMs: number,
+    accept: (r: ComposerReading) => boolean,
+  ): Promise<{ reading: ComposerReading } | { missing: string; last: ComposerReading }> {
+    // Incremental: the stream is the whole session and this runs every poll. See `ScreenModel`.
+    const model = (this.#screenModel ??= new ScreenModel(pty.size.cols, pty.size.rows))
+    const read = () => readComposerFrom(model.render(pty.output, pty.size.cols, pty.size.rows))
+    const deadline = Date.now() + boundMs
+    let seen = pty.output.length
+    let quietSince = Date.now()
+    for (;;) {
+      if (pty.output.length !== seen) {
+        seen = pty.output.length
+        quietSince = Date.now()
+      }
+      const quiet = Date.now() - quietSince >= COMPOSER_SETTLE_MS
+      // Read only while quiet. The read is synchronous and the pty delivers between event-loop
+      // turns, so the frame read is the one the quiet test measured; nothing can land between.
+      const r = quiet ? read() : undefined
+      const settled = r !== undefined
+      if (settled && r.drawnAt >= since && accept(r)) return { reading: r }
+      if (Date.now() >= deadline) {
+        const last = r ?? read()
+        if (last.drawnAt < since) {
+          const shows = last.state === 'unknown' ? ` (what the screen does show: ${last.why})` : ''
+          return { missing: `the child had not redrawn its composer ${boundMs} ms${shows}`, last }
+        }
+        if (!settled) {
+          return {
+            missing: `the screen was still changing when ${boundMs} ms ran out -- it had not been quiet for ${COMPOSER_SETTLE_MS} ms`,
+            last,
+          }
+        }
+        // Fresh and settled, just not what was asked for: a real reading, for the caller to judge.
+        return { reading: last }
+      }
+      await new Promise((r) => setTimeout(r, RECOVERY_POLL_MS))
     }
   }
 
