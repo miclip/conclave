@@ -2628,6 +2628,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
     const relay = await Relay.start({
       registry,
       cwd: process.cwd(),
+      runLog: recordPath,
       ...(prior.length > 0 ? { resume: prior } : {}),
       ...(flag('operator', '') === 'agent' ? { operator: 'agent' as const } : {}),
       lead: leadSpec,

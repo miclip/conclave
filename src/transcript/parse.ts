@@ -14,6 +14,7 @@
  *   correlation   claude: prompt_id           codex: turn_id
  */
 
+import type { ModelRefusal } from '../contract/outcome.ts'
 import type { TurnRecord } from '../contract/session.ts'
 import { turnKey } from '../contract/session.ts'
 
@@ -231,6 +232,33 @@ export const TASK_COMPLETE_ERROR = 'task_complete carried an error -- '
 
 // --- Codex -------------------------------------------------------------------------
 
+/**
+ * Whether an errored `task_complete` is the provider refusing the seat's model (#563).
+ *
+ * Observed on codex-cli 0.153.4: `codex_error_info` says only `other`, and the provider's
+ * response is a JSON document inside the `message` STRING. See `modelRefusal.fixture.ts`.
+ *
+ * Decided by `code` alone. The English beside it names the model and is reworded freely, so it
+ * is never consulted; `subreason` is carried for the reader and not required, because a model
+ * the provider cannot find is unavailable whether or not it says why.
+ */
+function codexModelRefusal(message: unknown): ModelRefusal | undefined {
+  if (typeof message !== 'string') return undefined
+  let body: { error?: { code?: unknown; subreason?: unknown } | null } | null
+  try {
+    body = JSON.parse(message)
+  } catch {
+    // Ordinary: most errors here are prose, `usage_limit_exceeded` among them.
+    return undefined
+  }
+  const error = body?.error
+  if (error?.code !== 'model_not_found') return undefined
+  return {
+    code: error.code,
+    ...(typeof error.subreason === 'string' ? { subreason: error.subreason } : {}),
+  }
+}
+
 export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
   const turns: TurnRecord[] = []
   const byId = new Map<string, TurnRecord>()
@@ -401,6 +429,8 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
                   detail: `${TASK_COMPLETE_ERROR}${info}${err.message ?? 'no message'}`,
                 },
               ]
+              const refusal = codexModelRefusal(err.message)
+              if (refusal) rec.modelRefusal = refusal
               // Deliberately no `report`. There is no assistant message, and inventing one
               // from the error text would put the vendor's words into the participant's
               // mouth and route them onward as though the advisor had said them.
