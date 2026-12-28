@@ -3164,6 +3164,7 @@ export class Relay {
       if (refused && pending.handle.pause) {
         pending.handle.pause.modelRefusal = refused
         pending.handle.pause.options = ['abort']
+        pending.handle.refreshInvocations()
       }
       const amended = this.#supersede(pending, note, e.verdict)
       this.#verdictPause = undefined
