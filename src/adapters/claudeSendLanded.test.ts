@@ -72,6 +72,12 @@ const url = process.env.ORCH_HOOK_URL
 const transcript = process.env.ORCH_FAKE_TRANSCRIPT
 const submitLog = process.env.ORCH_FAKE_SUBMIT_LOG
 const landAt = Number(process.env.ORCH_FAKE_LAND_AT || 0)
+// #554: a send that arrives as one burst is recorded by the child WRAPPED, and on a seat that
+// has just booted its UserPromptSubmit can be later than SUBMIT_LANDED_MS. ORCH_FAKE_WRAP_PASTE
+// writes the landed prompt into the transcript bracketed as a paste (and echoes it so in the
+// hook, as the live child does); ORCH_FAKE_HOOK_DELAY_MS holds the hook back that long.
+const wrapPaste = Boolean(process.env.ORCH_FAKE_WRAP_PASTE)
+const hookDelay = Number(process.env.ORCH_FAKE_HOOK_DELAY_MS || 0)
 
 function post(event, extra) {
   return fetch(url, {
@@ -107,8 +113,13 @@ onComposerSubmit(function (prompt) {
   fs.appendFileSync(submitLog, JSON.stringify(prompt) + '\\n')
   if (landAt > 0 && submits >= landAt) {
     const id = 'fake-turn-' + submits
-    append({ type: 'user', sessionId: 'fake-session', message: { role: 'user', content: prompt } })
-    post('UserPromptSubmit', { prompt_id: id, turn_id: id, prompt: prompt })
+    const recorded = wrapPaste
+      ? '\\n\\n<pasted_content id="p' + submits + '">\\n' + prompt + '\\n</pasted_content id="p' + submits + '">\\n'
+      : prompt
+    append({ type: 'user', sessionId: 'fake-session', message: { role: 'user', content: recorded } })
+    setTimeout(function () {
+      post('UserPromptSubmit', { prompt_id: id, turn_id: id, prompt: recorded })
+    }, hookDelay)
   } else {
     // Swallowed. The keystrokes never became a prompt -- and the transcript grows anyway,
     // because the turn already running is what is writing to it.
@@ -144,6 +155,7 @@ const MESSAGE = 'apply the change we agreed on'
 async function session(
   t: TestContext,
   landAt: number,
+  fake: { wrapPaste?: boolean; hookDelayMs?: number } = {},
 ): Promise<{
   claude: ClaudePtyHookAdapter
   submitted: () => string[]
@@ -158,6 +170,9 @@ async function session(
   process.env['ORCH_FAKE_TRANSCRIPT'] = transcript
   process.env['ORCH_FAKE_SUBMIT_LOG'] = submitLog
   process.env['ORCH_FAKE_LAND_AT'] = String(landAt)
+  // Set on every boot, never left over: each test says what its child does.
+  process.env['ORCH_FAKE_WRAP_PASTE'] = fake.wrapPaste ? '1' : ''
+  process.env['ORCH_FAKE_HOOK_DELAY_MS'] = String(fake.hookDelayMs ?? 0)
   const claude = await ClaudePtyHookAdapter.start({
     cwd: dir,
     role: 'implementer',
@@ -261,6 +276,37 @@ test('a send that never becomes a prompt is reported as swallowed input, not as 
       'three submits and no fourth: the run gives up rather than typing at the child forever',
     )
     assert.ok(injected() >= 2, 'the transcript advanced on both swallowed submits, and still did not count')
+  } finally {
+    await claude.close()
+  }
+})
+
+/**
+ * A send that LANDED, recorded wrapped, with its hook late, is not repaired (#554).
+ *
+ * Session `20261228-081431-31996`: the briefing reached the child at once and the transcript
+ * recorded it bracketed as a paste. The seat had just booted, so `UserPromptSubmit` was later
+ * than the six-second landed threshold, and `#submit` asked the transcript instead. The
+ * transcript witness compared prompts exactly and did not unwrap, so it said the prompt was not
+ * there. Conclave then sent a bare Enter, RE-TYPED THE WHOLE MESSAGE -- which the child ran a
+ * second time -- and ended the run `transport_failed`, saying that no work was lost.
+ *
+ * The child here records the prompt wrapped the moment it is typed, and holds the hook back past
+ * SUBMIT_LANDED_MS but well inside the 30s hook timeout. The transcript is right from the start,
+ * so there is nothing to repair.
+ */
+test('a pasted send whose hook is late is recognised as landed, and is neither re-entered nor re-typed', { timeout: 120_000 }, async (t) => {
+  const { claude, submitted } = await session(t, 1, { wrapPaste: true, hookDelayMs: 8_000 })
+  try {
+    const key = await claude.send(MESSAGE, { kind: 'orchestrator' })
+    assert.ok(String(key).length > 0, 'the send must resolve to the turn the late hook keyed')
+
+    assert.deepEqual(
+      repairs(claude),
+      [MESSAGE.slice(0, 120)],
+      'one submit and no repair: no bare Enter and no re-type, because the prompt was in the transcript',
+    )
+    assert.deepEqual(submitted(), [MESSAGE], 'the child received the text exactly once, so it ran it exactly once')
   } finally {
     await claude.close()
   }

@@ -565,6 +565,35 @@ test('a run that ends with nothing signalled is the only one that claims the che
   assert.equal(relay.checkpoint?.state, 'armed')
 })
 
+test('the unreached-checkpoint note joins a detail that already ends a sentence with ONE period (#554)', async (t) => {
+  // Seen live as `...so no work was lost.. the operator's checkpoint was NOT reached`: the
+  // swallowed-input refusal ends in a period and `#end` joined the note with `. ` regardless.
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['Do a thing.', 'Do another.'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it.'])
+  // The implementer's second send fails with a detail that is already a finished sentence.
+  impl.failSendOnTurn = 1
+  const original = impl.send.bind(impl)
+  impl.send = async (message: string, ...rest: unknown[]) => {
+    try {
+      return await (original as (m: string, ...r: unknown[]) => ReturnType<typeof impl.send>)(message, ...rest)
+    } catch (e) {
+      if ((e as Error).message === 'no UserPromptSubmit hook after send') {
+        throw new Error('the text was typed but never became a prompt. The turn was not started, so no work was lost.')
+      }
+      throw e
+    }
+  }
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+
+  const run = relay.start('Build the parser.', { checkpoint: 'the parser lands' })
+  const outcome = await run.result()
+  assert.equal(outcome.reason, 'transport_failed', `the precondition: ${JSON.stringify(outcome)}`)
+  assert.match(outcome.detail ?? '', /so no work was lost\. the operator's checkpoint was NOT reached/)
+  assert.doesNotMatch(outcome.detail ?? '', /\.\./, `no doubled period anywhere: ${JSON.stringify(outcome.detail)}`)
+})
+
 // ---------------------------------------------------------------------------
 // Identity: a continuation resolves the checkpoint that raised its pause, and no other.
 // ---------------------------------------------------------------------------

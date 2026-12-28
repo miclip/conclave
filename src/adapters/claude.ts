@@ -59,6 +59,7 @@ import {
   promptRetryExhausted,
   promptRetryNotAttempted,
   type PromptMismatch,
+  unwrapPaste,
 } from './promptFidelity.ts'
 
 const CLIENT = join(import.meta.dirname, '..', 'hooks', 'client.ts')
@@ -2707,7 +2708,11 @@ export class ClaudePtyHookAdapter implements AgentSession {
   async #promptOccurrences(message: string): Promise<number | undefined> {
     if (!this.#view) return undefined
     try {
-      return (await this.#view.snapshot()).turns.filter((t) => t.prompt === message).length
+      // Unwrapped first, then EXACT (#554). A send that arrived as one burst is recorded
+      // bracketed as a paste, and compared raw it never counted -- so a late hook had the
+      // adapter re-type a prompt the child already had. The same helper `describePromptMismatch`
+      // reads, so the two witnesses cannot disagree about what the child received.
+      return (await this.#view.snapshot()).turns.filter((t) => unwrapPaste(t.prompt) === message).length
     } catch {
       return undefined
     }
