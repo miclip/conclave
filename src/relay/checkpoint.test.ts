@@ -1106,3 +1106,68 @@ test('a checkpoint replaced before its briefing was sent is never briefed', asyn
   assert.ok(!advisor.received.join('\n').includes('  the parser lands\n'), 'the displaced one is never briefed')
   await run.abort()
 })
+
+// ---------------------------------------------------------------------------
+// A refused `COMMAND:` beside a DONE that would end the run (#522).
+//
+// The refusal is queued by `#tellLead`, and a DONE that ends the run leaves no further prompt to
+// drain it into. So the DONE is refused while a lead notice is pending: the advisor is asked once
+// more, with the notice, and that reply decides. With no turn left to ask on, the run still ends
+// `done` on that DONE, and its outcome detail and the log say what was never delivered.
+// ---------------------------------------------------------------------------
+
+test('a command refused in the reply to a command-only re-ask holds back the DONE beside it, and is reported once (#522)', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['COMMAND: /compact', 'COMMAND: /compact\nDONE', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const outcome = await relay.start('Build the parser.').result()
+  assert.equal(advisor.received.length, 3, `the DONE beside the second refusal is refused and the advisor asked again: ${JSON.stringify(advisor.received)}`)
+  assert.ok(advisor.received[1]!.includes('was NOT run'), `the re-ask carries the first refusal: ${advisor.received[1]}`)
+  assert.ok(advisor.received[2]!.includes('was NOT run'), `the prompt after the DONE carries the second: ${advisor.received[2]}`)
+  assert.equal(copies(advisor.received, 'was NOT run'), 2, `each refusal exactly once: ${JSON.stringify(advisor.received)}`)
+  assert.equal(outcome.reason, 'done', `the run ends on the DONE that follows: ${outcome.detail}`)
+})
+
+test('a command refused beside a DONE in an ordinary reply holds the DONE back, and is reported once (#522)', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['COMMAND: /compact\nDONE', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const outcome = await relay.start('Build the parser.').result()
+  assert.equal(advisor.received.length, 2, `the DONE is refused and the advisor asked again: ${JSON.stringify(advisor.received)}`)
+  assert.ok(advisor.received[1]!.includes('was NOT run'), `that prompt carries the refusal: ${advisor.received[1]}`)
+  assert.equal(copies(advisor.received, 'was NOT run'), 1, `and nothing carries it again: ${JSON.stringify(advisor.received)}`)
+  assert.equal(outcome.reason, 'done', `the run ends on the DONE that follows: ${outcome.detail}`)
+})
+
+test('a command refused beside a DONE with no advisor turn left is named in the outcome as not delivered (#522)', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['COMMAND: /compact\nDONE', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl, { maxAdvisorTurns: 1 })
+  t.after(() => relay.stop())
+  const outcome = await relay.start('Build the parser.').result()
+  assert.equal(advisor.received.length, 1, `no turn remains to ask on: ${JSON.stringify(advisor.received)}`)
+  assert.equal(outcome.reason, 'done', `the DONE still ends the run: ${outcome.reason}: ${outcome.detail}`)
+  assert.match(outcome.detail ?? '', /not delivered/, `the outcome says a notice was not delivered: ${outcome.detail}`)
+  assert.ok((outcome.detail ?? '').includes('/compact'), `and names the refused command: ${outcome.detail}`)
+  const notes = relay.log.filter((m) => m.kind === 'note' && m.from === 'orchestrator').map((m) => m.text)
+  assert.ok(
+    notes.some((n) => /never delivered/.test(n) && n.includes('/compact')),
+    `the log records the refusal as never delivered: ${JSON.stringify(notes)}`,
+  )
+})
+
+test('a DONE with no refusal pending ends the run on that turn (#522 control)', async (t) => {
+  const dir = repo(t)
+  const advisor = new FakeRotationSession('advisor', 'codex', ['DONE', 'DONE'])
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'NONE'])
+  const relay = await relayOf(dir, advisor, impl)
+  t.after(() => relay.stop())
+  const outcome = await relay.start('Build the parser.').result()
+  assert.equal(advisor.received.length, 1, `the DONE ends the run with no further prompt: ${JSON.stringify(advisor.received)}`)
+  assert.equal(outcome.reason, 'done', `${outcome.detail}`)
+})

@@ -5084,7 +5084,7 @@ test('a participant-scoped pause samples that seat and no other, at every reason
 
 test('a conclave- or workstream-scoped pause samples nobody, with no fall back to rank', () => {
   // Both conclave-scoped reasons. Resuming an `advisor_escalated` pause sends to the ADVISOR
-  // (src/relay/relay.ts:9252), so measuring implementer children was never the question; and
+  // (src/relay/relay.ts:9298), so measuring implementer children was never the question; and
   // `operator_requested` is consumed at an advisor-turn boundary. At N=1 that boundary has no
   // turn in flight; at N>1 its evidence may count sibling turns still outstanding (#377), but
   // `/continue` does not send into those children -- the dispatcher only hands work to a free
@@ -5092,7 +5092,7 @@ test('a conclave- or workstream-scoped pause samples nobody, with no fall back t
   assert.deepEqual(sampled(pauseFor({ reason: 'advisor_escalated' })), [])
   assert.deepEqual(sampled(pauseFor({ reason: 'operator_requested' })), [])
   // Workstream scope, and the id deliberately COLLIDES with a seat id -- at N=1 the workstream
-  // is named after the seat carrying the instruction (src/relay/relay.ts:9419), which is exactly
+  // is named after the seat carrying the instruction (src/relay/relay.ts:9465), which is exactly
   // the coincidence a guard could read as "so sample that seat". A workstream is not a seat.
   assert.deepEqual(sampled(pauseFor({ reason: 'authority_conflict', workstream: 'implementer' })), [])
 })
@@ -5108,7 +5108,7 @@ test('a scope naming a seat that is gone samples nobody rather than falling back
 test('a rotation_candidate pause on one seat resumes while the OTHER seat is genuinely mid-turn', async (t) => {
   // The production shape of the N>1 case the rank scan got wrong, and the reason it has to be
   // this shape: `rotation_candidate` carries NO `verdictOf` -- that field is set at two halt
-  // sites, both turn_incomplete (src/relay/relay.ts:8870, src/relay/relay.ts:9676) -- so under
+  // sites, both turn_incomplete (src/relay/relay.ts:8870, src/relay/relay.ts:9722) -- so under
   // the old expression this pause fell through to the rank scan and sampled EVERY implementer.
   // A simpler `turn_incomplete` fixture cannot show that: it populates the field, takes the
   // named-seat branch, and passes against the code being replaced.

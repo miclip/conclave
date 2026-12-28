@@ -9205,6 +9205,52 @@ export class Relay {
             // who keeps talking extends the session rather than making it unstoppable.
             continue
           }
+          // A lead notice still queued -- a `COMMAND:` refused in this reply, or in the reply to the
+          // note/command re-ask -- has no later prompt to ride on once this DONE is accepted (#522).
+          // Asked here, after the checkpoint, outstanding-work and human branches above, because
+          // each of those leads to a prompt that drains the queue itself. With a turn left the
+          // DONE is held back once and the advisor is told what it did not know when it sent it;
+          // DONE again then ends the run, since that exchange drained the queue. Bounded: the
+          // re-ask is an exchange, and `noTurnLeft` stops it on the last one. With no turn left the
+          // run still ends on the advisor's DONE, and the outcome says what never reached it.
+          if (this.#leadNotices.length > 0) {
+            if (!noTurnLeft()) {
+              this.#record({
+                from: 'orchestrator',
+                fromRank: 'human',
+                to: [],
+                kind: 'note',
+                text:
+                  `advisor reported the work complete while an orchestrator notice for it was still undelivered ` +
+                  `— it is told and asked again before the run ends`,
+              })
+              next = await askAdvisor(
+                [
+                  this.#drain(lead.id),
+                  this.#drainLeadNotices(),
+                  `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nYour DONE was held back so ` +
+                    `that you see the above before the run ends. If the work is still finished, reply ` +
+                    `exactly DONE again; otherwise give the implementer its next instruction.`,
+                  advisorTurnsLeftNotice(advisorExchanges + 1, maxAdvisorTurns),
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              )
+              continue
+            }
+            const lost = this.#leadNotices.map((n) => n.text.replace(/^\[ORCHESTRATOR — mechanical, not a participant speaking\]\n\n/, ''))
+            this.#leadNotices = []
+            for (const text of lost) {
+              this.#record({
+                from: 'orchestrator',
+                fromRank: 'human',
+                to: [],
+                kind: 'note',
+                text: `orchestrator notice never delivered to the advisor: the run ended on its DONE with no advisor turn left to carry it: ${text}`,
+              })
+            }
+            instruction = [instruction, ...lost.map((text) => `orchestrator notice not delivered to the advisor: ${text}`)].join('; ')
+          }
           // Recorded here, where the run is certain to end, and not at the DONE that first skipped
           // these seats: until now an instruction could still have delivered the message.
           if (holding.length > 0) {
