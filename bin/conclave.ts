@@ -292,7 +292,7 @@ Commands:
                                    scraping the console, answer a pause, and act on how it
                                    ended. Bare, it says where the skill is; "install" copies
                                    it into ~/.claude/skills. Never installed for you.
-  mutations      [begin|end|restore <path>] [--note "..."]
+  mutations      [begin <path> [--note "..."] | end <path> | restore <path>]
                                    Track files that are deliberately broken for mutation
                                    testing, so a crash between breaking one and restoring
                                    it leaves a record instead of a diff that looks like
@@ -1804,14 +1804,29 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
     const root = process.cwd()
     const action = sub && !sub.startsWith('--') ? sub : 'list'
     if (action === 'begin' || action === 'end' || action === 'restore') {
-      const target = rest.find((a) => !a.startsWith('--'))
+      // Read in order, so a note is never a candidate for the path (#516). Taking the first
+      // word that was not a flag took the note itself when the path was left out, and a note
+      // naming a real file would have recorded, or restored over, the wrong one.
+      let target: string | undefined
+      let note: string | undefined
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i]!
+        if (arg === '--note') {
+          const value = rest[++i]
+          if (value === undefined || value.startsWith('-')) {
+            console.error(`conclave: mutations ${action}: --note needs a value`)
+            return 1
+          }
+          note ??= value
+        } else if (!arg.startsWith('-')) {
+          target ??= arg
+        }
+      }
       if (!target) {
         console.error(`conclave: mutations ${action} needs a path`)
         return 1
       }
       if (action === 'begin') {
-        const noteAt = rest.indexOf('--note')
-        const note = noteAt >= 0 ? rest[noteAt + 1] : undefined
         let b: ReturnType<typeof beginMutation>
         try {
           b = beginMutation(root, target, { ...(note === undefined ? {} : { note }) })
