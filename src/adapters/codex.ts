@@ -1341,6 +1341,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           record.provenance
             ?.find((p) => p.detail.startsWith(TASK_COMPLETE_ERROR))
             ?.detail.slice(TASK_COMPLETE_ERROR.length) ?? 'no message'
+        state.modelRefusal = record.modelRefusal
       }
       // The child's own file saying this turn ended is an OBSERVATION of the child, so it may
       // close the transport -- and it must do so BEFORE the update is applied, or the
@@ -1911,6 +1912,9 @@ export class CodexPtyHookAdapter implements AgentSession {
       if (confidence) merged.confidence = confidence
       const provenance = verdict?.provenance ?? record?.provenance
       if (provenance) merged.provenance = provenance
+      // From whichever of the two supplied the state, never a mix of both.
+      const modelRefusal = verdict ? verdict.modelRefusal : record?.modelRefusal
+      if (modelRefusal) merged.modelRefusal = modelRefusal
       const text = turn.assistantText ?? record?.assistantText
       if (text) merged.assistantText = text
       merged.startedAt = record?.startedAt ?? turn.startedAt

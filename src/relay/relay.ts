@@ -89,6 +89,7 @@ import {
   type RunPause,
 } from './run.ts'
 import { actorFor, resolutionFor, type ResolutionSubject } from './resolution.ts'
+import { describeModelRefusal, type PauseModelRefusal } from './modelRefusal.ts'
 import { rotationIntentFor, type RotationIntent, type RotationRecord } from './rotationIntent.ts'
 import {
   attributable,
@@ -503,6 +504,8 @@ export interface RelayOptions {
    * silently lost -- see issue #34.
    */
   resume?: RelayMessage[] | undefined
+  /** Where the front end is recording this run, so a pause can name the log to resume from. */
+  runLog?: string | undefined
   /**
    * Who is answering escalations. Default `'human'`.
    *
@@ -698,7 +701,7 @@ export interface RelayOptions {
    * this seam the whole of #101 -- the measurement, its timestamp, and the re-measurement that
    * makes the timestamp move -- is unreachable from any test that does not spawn a real CLI.
    * The console already carries the identical seam for its `/continue` guard
-   * (`src/repl/session.ts:387`), and the two are deliberately the same shape.
+   * (`src/repl/session.ts:388`), and the two are deliberately the same shape.
    */
   liveness?: ((pid: number) => Promise<ChildLiveness>) | undefined
   /**
@@ -719,7 +722,7 @@ export interface RelayOptions {
    * every pause and latch test as a SEQUENCE -- "raised on this reading, refreshed to that one,
    * then gone" -- and a second reader drawing from the same script would shift every entry in
    * it by however many turn boundaries preceded the pause, silently. One seam per consumer is
-   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:387`),
+   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:388`),
    * and a test that scripts the pause's readings should not have to know how many turns ended
    * before it.
    */
@@ -2007,8 +2010,8 @@ export class Relay {
    *
    * The window starts at `#startedAt`, which is set after the briefings rather than at
    * construction, so a suspension from before it is not inside the interval being measured and
-   * subtracting it would drive the elapsed reading negative. Nothing pauses that early today;
-   * this is what keeps that from being a fact the subtraction silently depends on.
+   * subtracting it would drive the elapsed reading negative. A refused
+   * model pauses at a briefing (#563), but that run can only end there, so none reaches the window.
    */
   #suspendedAtStart = 0
   /**
@@ -3133,11 +3136,13 @@ export class Relay {
       // the operator must be told the running state explicitly; other outcomes are terminal
       // verdicts and use the neutral `formatVerdict()` wording instead.
       const outcome = e.verdict.outcome
+      const refused = this.#refusalFor(p, e.verdict)
       // WHETHER THE RUN WILL RESUME decides the wording, because the old wording becomes a lie
       // the moment it does (#227). "The run is still paused until you decide" was true when
       // nothing acted on a supersession; saying it while releasing the loop in the next
       // statement would be the report-states-what-is-not-so failure this project keeps finding.
-      const willResume = outcome === 'completed' && pending.handle.pause !== undefined
+      const willResume =
+        outcome === 'completed' && pending.handle.pause !== undefined && !pending.handle.pause.modelRefusal
       const note =
         outcome === 'completed'
           ? willResume
@@ -3149,8 +3154,17 @@ export class Relay {
           : outcome === 'timed_out'
             ? `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
               `with another timed_out; the turn is still running, so the same decision faces you`
-            : `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
-              `with ${formatVerdict(e.verdict)}; the run is still paused, and the decision is still yours`
+            : refused
+              ? `the ${pending.outcome} verdict this pause was raised on was withdrawn, and there is ` +
+                `no longer a choice to make here. ${this.#describeRefusal(refused)}`
+              : `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
+                `with ${formatVerdict(e.verdict)}; the run is still paused, and the decision is still yours`
+      // A deadline can raise the pause and the transcript explain it afterwards (#563). Amended
+      // before `#supersede`, which publishes the pause.
+      if (refused && pending.handle.pause) {
+        pending.handle.pause.modelRefusal = refused
+        pending.handle.pause.options = ['abort']
+      }
       const amended = this.#supersede(pending, note, e.verdict)
       this.#verdictPause = undefined
       // RESUMED, and only for `completed` (#227). `amended` is false when the operator has
@@ -3176,6 +3190,16 @@ export class Relay {
         })
       }
     }
+  }
+
+  #refusalFor(p: RelayParticipant, verdict: Verdict): PauseModelRefusal | undefined {
+    return verdict.modelRefusal && { ...verdict.modelRefusal, participant: p.id, model: p.launch.model }
+  }
+
+  #describeRefusal(r: PauseModelRefusal): string {
+    const { lead, reviewer, implementers, runLog, cwd } = this.#opts
+    const shown = runLog?.startsWith(`${cwd}/`) ? runLog.slice(cwd.length + 1) : runLog
+    return describeModelRefusal(r, { lead: lead.id, reviewer: reviewer?.id, listed: implementers }, shown)
   }
 
   /**
@@ -5382,7 +5406,7 @@ export class Relay {
        * then resumed. `outcome` is the verdict outcome, which is half the signature; the other
        * half is the liveness reading, and that is measured below rather than passed in.
        */
-      latch?: IncompleteLatch
+      latch?: IncompleteLatch | undefined
     },
   ): Promise<RunOutcome | undefined> {
     const reason: PauseReason = p.subject.reason
@@ -5590,6 +5614,22 @@ export class Relay {
     if (endedSince) return endedSince
     const endingSince = endingByAbort()
     if (endingSince) return endingSince
+    // Read here, after the last await, off the turn the pause rests on (#563): one place for every
+    // seat, and it sees a refusal that replaced a deadline verdict during the reading above.
+    const rests = p.verdictOf && this.#participants.get(p.verdictOf.participant)
+    const end = rests?.events.find((e): e is TurnEndEvent => e.type === 'turn_end' && e.seq === p.verdictOf!.endSeq)
+    const standing = rests && end && (supersessionOf(rests.events, end)?.replacement ?? end).verdict
+    const modelRefusal = rests && standing && this.#refusalFor(rests, standing)
+    if (modelRefusal) {
+      const why = standing!.provenance.map((v) => `${v.source}: ${v.detail}`)
+      p = {
+        ...p,
+        detail: this.#describeRefusal(modelRefusal),
+        evidence: [...p.evidence, ...why.filter((line) => !p.evidence.includes(line))],
+        // An answer remembered from an earlier ending must never swallow this one.
+        latch: undefined,
+      }
+    }
     if (handle && p.latch) {
       if (measured && this.#incompleteAnswered(p.latch, measured.reading)) {
         this.#suppressedIncomplete(p.latch, measured, p.detail)
@@ -5612,8 +5652,10 @@ export class Relay {
     if (!handle) {
       return this.#end(
         'escalated',
-        `${p.detail} Nobody is attending this run, so it ends here — use relay.start(goal) ` +
-          `to pause at this point and decide instead.`,
+        modelRefusal
+          ? `${p.detail}\n\nNobody is attending this run, so it ends here.`
+          : `${p.detail} Nobody is attending this run, so it ends here — use relay.start(goal) ` +
+            `to pause at this point and decide instead.`,
         true,
       )
     }
@@ -5643,8 +5685,8 @@ export class Relay {
     // takes it away again -- offering a rotation that has already been shown to be unable to
     // pass is the inert choice this list exists to keep out, and it costs a turn to discover.
     const rotatable = implIds.has(rotationSeat) && this.#rotationUnobservable === undefined
-    const options: PauseOption[] = ['continue', 'constrain', 'abort']
-    if (armed && rotatable && aboutImplementer) options.splice(1, 0, 'rotate')
+    const options: PauseOption[] = modelRefusal ? ['abort'] : ['continue', 'constrain', 'abort']
+    if (!modelRefusal && armed && rotatable && aboutImplementer) options.splice(1, 0, 'rotate')
     // The seat the handle's `rotate` will act on, set alongside the option that offers it. The
     // handle is built once per run and a pause is per condition, so the target cannot travel on
     // the closure that made the handle.
@@ -5656,7 +5698,7 @@ export class Relay {
     //
     // The evidence carrying the liveness reading is the same one the operator reads, so the
     // option and the reason cannot disagree; `reportsChildOnCpu` says which readings count (#83).
-    if (evidence.some(reportsChildOnCpu)) options.splice(1, 0, 'wait')
+    if (!modelRefusal && evidence.some(reportsChildOnCpu)) options.splice(1, 0, 'wait')
 
     const deciding = handle.pauseAt({
       reason,
@@ -5668,6 +5710,7 @@ export class Relay {
       ...(p.verdictOf === undefined ? {} : { verdictOf: p.verdictOf }),
       ...(p.candidate === undefined ? {} : { candidate: p.candidate }),
       ...(p.checkpoint === undefined ? {} : { checkpoint: p.checkpoint }),
+      ...(modelRefusal ? { modelRefusal } : {}),
       ...(p.superseded === undefined ? {} : { superseded: p.superseded }),
       ...(measured === undefined || p.liveness === undefined
         ? {}
@@ -5774,7 +5817,7 @@ export class Relay {
    * writing down because it points at a different mechanism: the loop is suspended at `await
    * deciding` above for the whole pause, so `#halt` cannot run again, and a watchdog `revision`
    * or replacement `turn_end` arriving meanwhile goes to `#trackSupersession`, which amends THE
-   * SAME `RunPause` in place (`src/relay/run.ts:1186`). There was one pause, read twice. The
+   * SAME `RunPause` in place (`src/relay/run.ts:1205`). There was one pause, read twice. The
    * evidence was not re-derived because nothing had re-derived it since it was captured -- which
    * is the same defect, reached by a shorter path than the report proposed.
    *
@@ -5890,13 +5933,13 @@ export class Relay {
       //
       // Only `wait`. Every other option turns on configuration and authority, which a CPU
       // sample says nothing about.
-      const shouldWait = pause.evidence.some(reportsChildOnCpu)
+      const shouldWait = !pause.modelRefusal && pause.evidence.some(reportsChildOnCpu)
       const offered = pause.options.indexOf('wait')
       if (shouldWait && offered === -1) pause.options.splice(1, 0, 'wait')
       else if (!shouldWait && offered !== -1) pause.options.splice(offered, 1)
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2914`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2930`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -7722,6 +7765,25 @@ export class Relay {
     return breached(this.#opts.ceilings, { ...this.#ceilingState(), ...projection })
   }
 
+  /**
+   * A seat's opening turn. Returns an outcome only when the provider refused the seat's model (#563).
+   *
+   * Any other bad ending is still let through, as it always was: the acknowledgement carries
+   * nothing, and the seat may well answer its first instruction. A refused model will not.
+   */
+  async #brief(handle: RunHandle | undefined, p: RelayParticipant, prompt: string): Promise<RunOutcome | undefined> {
+    const { end, emittedBefore } = await this.#exchange(p, prompt)
+    const verdict = (supersessionOf(p.events, end)?.replacement ?? end).verdict
+    if (!verdict.modelRefusal) return undefined
+    return this.#halt(handle, {
+      subject: { reason: 'turn_incomplete', participant: p.id },
+      detail: `${p.id} turn ended ${formatVerdict(verdict)}`,
+      evidence: verdict.provenance.map((v) => `${v.source}: ${v.detail}`),
+      liveness: { participant: p, emittedBefore },
+      verdictOf: { participant: p.id, endSeq: end.seq },
+    })
+  }
+
   async #runLoop(goal: string, handle: RunHandle | undefined): Promise<RunOutcome> {
     const lead = this.participants.find((p) => p.rank === 'advisor')!
     const seats = this.#implementers()
@@ -7748,20 +7810,24 @@ export class Relay {
       // The role block is empty on every seat whose role nobody defined, which is every seat
       // on a default run -- so the briefing those seats receive is unchanged (#89).
       const asRole = roleBriefingForSeat(seat.role, this.#roleDescription(seat.role))
-      await this.#exchange(
+      const halted = await this.#brief(
+        handle,
         seat,
         `${IMPLEMENTER_BRIEFING}\n\n${SUBAGENT_BRIEFING}\n\n${asRole === '' ? '' : `${asRole}\n\n`}${GOAL_ROUTING_NOTICE}\n\n${prior}Acknowledge briefly; do not start work yet.`,
       )
+      if (halted) return halted
     }
     // The reviewer's own opening turn, sent `REVIEWER_BRIEFING` instead of
     // `IMPLEMENTER_BRIEFING` -- it is rank `implementer` but not one of `seats` above, which
     // excludes it by role precisely so this loop does not tell it it writes code (#72). That
     // exclusion is now the only role test `#implementers()` makes; see its docblock (#89).
     if (reviewerSeat) {
-      await this.#exchange(
+      const halted = await this.#brief(
+        handle,
         reviewerSeat,
         `${REVIEWER_BRIEFING}\n\n${SUBAGENT_BRIEFING}\n\n${GOAL_ROUTING_NOTICE}\n\n${prior}Acknowledge briefly; do not start work yet.`,
       )
+      if (halted) return halted
     }
     const maxAdvisorTurns = boundOf(this.#opts)
     /**
