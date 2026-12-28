@@ -532,7 +532,10 @@ for (const [name, Adapter] of ADAPTERS) {
     // stand-in corrupts the first prompt only, so the same bytes typed again arrive whole --
     // and the run repairs itself instead of handing the operator a mangled seat.
     const sent = 'read the issue first; the byte counts in it are the point'
-    const { error, key, starts, turns, notices, actions } = await attempt(Adapter, sent, 'front:9', { loseTurns: 1, stopAfterMs: 300 })
+    // Raw, as both real CLIs are (#560): the Claude retry now READS the composer off the screen,
+    // and a canonical-mode tty echoes the ESC into it as `^[` and turns Ctrl+C into SIGINT --
+    // a screen no real CLI produces, which the reader rightly refuses to call empty.
+    const { error, key, starts, turns, notices, actions } = await attempt(Adapter, sent, 'front:9', { loseTurns: 1, stopAfterMs: 300, raw: true })
 
     assert.equal(error, undefined, `a corruption that clears on a re-send must recover: ${error?.message ?? ''}`)
     assert.equal(starts.length, 2, 'the malformed turn, then the re-sent one -- and nothing else')
@@ -587,7 +590,8 @@ for (const [name, Adapter] of ADAPTERS) {
     // transport, and a third attempt would produce a third malformed turn and teach nobody
     // anything. `attempt` leaves ORCH_FAKE_LOSE_TURNS unset, so every prompt is mangled.
     const sent = 'run the suite and then tag the release'
-    const { error, key, starts, actions } = await attempt(Adapter, sent, 'tail:11', { stopAfterMs: 300 })
+    // Raw for the reason the test above gives (#560).
+    const { error, key, starts, actions } = await attempt(Adapter, sent, 'tail:11', { stopAfterMs: 300, raw: true })
 
     assert.equal(key, undefined, 'a send that never got through must not resolve')
     assert.ok(error, 'and must reject')
@@ -693,6 +697,8 @@ for (const [name, Adapter] of ADAPTERS) {
     process.env['ORCH_FAKE_LOSE_TURNS'] = '1'
     // A child that reports the end of its turns, because a retry only happens after one does.
     process.env['ORCH_FAKE_STOP_MS'] = '300'
+    // Raw, as both real CLIs are: see the corrupted-FIRST-attempt test (#560).
+    process.env['ORCH_FAKE_RAW'] = '1'
     const opts = {
       cwd: RUN,
       role: 'implementer' as const,
@@ -733,6 +739,7 @@ for (const [name, Adapter] of ADAPTERS) {
       delete process.env['ORCH_FAKE_LOSE']
       delete process.env['ORCH_FAKE_LOSE_TURNS']
       delete process.env['ORCH_FAKE_STOP_MS']
+      delete process.env['ORCH_FAKE_RAW']
       await session.close()
     }
   })

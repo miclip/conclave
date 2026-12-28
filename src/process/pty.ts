@@ -100,10 +100,15 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
   #exit: ExitInfo | undefined
   #requestedReason: ExitReason | undefined
   #markers = new Set<string>()
+  // The grid the child is drawing on, which is what turns `output` into a screen (#560).
+  #cols: number
+  #rows: number
 
-  private constructor(pty: any) {
+  private constructor(pty: any, cols: number, rows: number) {
     super()
     this.#pty = pty
+    this.#cols = cols
+    this.#rows = rows
     pty.onData((chunk: string) => {
       this.#buffer += chunk
       for (const [name, seq] of Object.entries(TUI_MARKERS)) {
@@ -127,14 +132,16 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
 
   static async spawn(opts: PtyOptions): Promise<PtyProcess> {
     const { default: pty } = await import('node-pty')
+    const cols = opts.cols ?? 120
+    const rows = opts.rows ?? 40
     const child = pty.spawn(opts.file, opts.args, {
       name: 'xterm-256color',
-      cols: opts.cols ?? 120,
-      rows: opts.rows ?? 40,
+      cols,
+      rows,
       cwd: opts.cwd,
       env: opts.env,
     })
-    return new PtyProcess(child)
+    return new PtyProcess(child, cols, rows)
   }
 
   get pid(): number {
@@ -151,6 +158,11 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
 
   get output(): string {
     return this.#buffer
+  }
+
+  /** The terminal size the child was given, and last resized to. */
+  get size(): { cols: number; rows: number } {
+    return { cols: this.#cols, rows: this.#rows }
   }
 
   get markers(): string[] {
@@ -180,7 +192,10 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
   }
 
   resize(cols: number, rows: number): void {
-    if (this.#alive) this.#pty.resize(cols, rows)
+    if (!this.#alive) return
+    this.#pty.resize(cols, rows)
+    this.#cols = cols
+    this.#rows = rows
   }
 
   /** Resolves when `predicate` sees the accumulated output, or on timeout/exit. */
