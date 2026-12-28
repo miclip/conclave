@@ -49,7 +49,7 @@ import type { InputAction } from '../process/input.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
-import { describePromptMismatch, RETRY_EXHAUSTED } from './promptFidelity.ts'
+import { describePromptMismatch, RETRY_EXHAUSTED, unwrapPaste } from './promptFidelity.ts'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 
 /**
@@ -313,6 +313,31 @@ test('a send the child bracketed as a paste arrived intact, and raises no fault'
   // Anchored at both ends: an opener with no close is not a wrapper, and is compared as sent.
   // Otherwise a truncated send that happened to begin with the tag would be silently unwrapped.
   assert.notEqual(describePromptMismatch(sent, `<pasted_content id="x">\n${sent}`), undefined)
+})
+
+test('unwrapPaste is the one unwrapping both witnesses share, and it unwraps only a whole wrapper (#554)', () => {
+  // #554: the hook comparison learned to unwrap a paste (#341) and the transcript witness in
+  // `Claude.#promptOccurrences` never did, so a pasted send never counted as landed there. The
+  // fix is one exported helper both read. These cases pin what that helper must and must not do.
+  const sent = 'You are the IMPLEMENTER on a two-agent coding session.'
+
+  // The live shape: leading blank lines, an id on BOTH tags, a trailing newline.
+  assert.equal(unwrapPaste(`\n\n<pasted_content id="e11e">\n${sent}\n</pasted_content id="e11e">\n`), sent)
+  // A bare close is still a close.
+  assert.equal(unwrapPaste(`<pasted_content id="x">\n${sent}\n</pasted_content>`), sent)
+  // The body is returned byte-for-byte, interior newlines and all.
+  const multi = 'line one\n\n  line two\nline three'
+  assert.equal(unwrapPaste(`<pasted_content id="m">\n${multi}\n</pasted_content id="m">\n`), multi)
+
+  // Text that is not a whole wrapper comes back UNCHANGED -- not trimmed, not partially stripped.
+  assert.equal(unwrapPaste(sent), sent, 'an unwrapped send is returned as-is')
+  assert.equal(unwrapPaste(`  ${sent}\n`), `  ${sent}\n`, 'and its whitespace is not normalised')
+  const openOnly = `<pasted_content id="x">\n${sent}`
+  assert.equal(unwrapPaste(openOnly), openOnly, 'an opener with no close is not a wrapper')
+  const closeOnly = `${sent}\n</pasted_content id="x">`
+  assert.equal(unwrapPaste(closeOnly), closeOnly, 'nor is a close with no opener')
+  const quoted = `look at this: <pasted_content id="x">\n${sent}\n</pasted_content id="x">`
+  assert.equal(unwrapPaste(quoted), quoted, 'a message that QUOTES a wrapper is that message, not its inside')
 })
 
 test('describePromptMismatch names the shape and counts UTF-8 bytes', () => {
