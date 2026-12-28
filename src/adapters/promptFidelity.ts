@@ -64,8 +64,14 @@ const HARNESS_TAGS = ['<task-notification>', '<system-reminder>']
  * That is not well-formed XML and there is no reason to expect it to stay this shape, so it is
  * matched loosely at both ends and the id is never compared -- it is minted per paste and
  * differs every run.
+ *
+ * THE CAPTURE IS LAZY so the `\r?` before the close can take a CRLF delimiter's `\r` (#556): a
+ * greedy capture swallowed it, and a CRLF-wrapped send unwrapped with a stray trailing `\r`.
+ * One case stays ambiguous and is resolved as framing: a body ending in `\r` before an LF
+ * delimiter reads the same as a body framed by CRLF, so that `\r` is consumed. Before a CRLF
+ * delimiter it is the body's own and is kept.
  */
-const PASTE_WRAPPER = /^\s*<pasted_content\b[^>]*>\r?\n([\s\S]*)\r?\n<\/pasted_content\b[^>]*>\s*$/
+const PASTE_WRAPPER = /^\s*<pasted_content\b[^>]*>\r?\n([\s\S]*?)\r?\n<\/pasted_content\b[^>]*>\s*$/
 
 /**
  * Is this text the harness talking to the child, rather than the echo of a send?

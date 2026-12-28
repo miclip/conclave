@@ -329,6 +329,23 @@ test('unwrapPaste is the one unwrapping both witnesses share, and it unwraps onl
   const multi = 'line one\n\n  line two\nline three'
   assert.equal(unwrapPaste(`<pasted_content id="m">\n${multi}\n</pasted_content id="m">\n`), multi)
 
+  // #556: CRLF delimiters are delimiters on BOTH tags. The capture must not swallow the `\r`
+  // that belongs to the closing delimiter.
+  assert.equal(unwrapPaste(`<pasted_content id="c">\r\n${sent}\r\n</pasted_content id="c">\r\n`), sent,
+    'a CRLF-wrapped paste unwraps without a trailing \\r')
+  // ...while what is the body's own stays the body's: blank lines, a trailing newline, a trailing \r.
+  const blanks = '\n\nline one\n\n\nline two\n\n'
+  assert.equal(unwrapPaste(`<pasted_content id="b">\n${blanks}\n</pasted_content id="b">\n`), blanks,
+    'blank lines at the body edges are body')
+  assert.equal(unwrapPaste(`<pasted_content id="n">\n${sent}\n\n</pasted_content id="n">\n`), `${sent}\n`,
+    'a body ending in a newline keeps it')
+  assert.equal(unwrapPaste(`<pasted_content id="r">\r\nBODY\r\r\n</pasted_content id="r">\r\n`), 'BODY\r',
+    'a body ending in \\r before a CRLF delimiter keeps its own \\r')
+  // The ambiguity, pinned: before an LF delimiter that \r cannot be told from CRLF framing, and it
+  // is read as framing.
+  assert.equal(unwrapPaste(`<pasted_content id="a">\nBODY\r\n</pasted_content id="a">\n`), 'BODY',
+    'a body-ending \\r before an LF delimiter is consumed as CRLF framing')
+
   // Text that is not a whole wrapper comes back UNCHANGED -- not trimmed, not partially stripped.
   assert.equal(unwrapPaste(sent), sent, 'an unwrapped send is returned as-is')
   assert.equal(unwrapPaste(`  ${sent}\n`), `  ${sent}\n`, 'and its whitespace is not normalised')
