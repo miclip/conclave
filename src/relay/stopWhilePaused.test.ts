@@ -51,7 +51,7 @@ import { tempDir } from '../testkit/tempDir.ts'
 import { runReport } from './report.ts'
 import { Relay, type RelayOptions } from './relay.ts'
 import { resolutionFor } from './resolution.ts'
-import { RunHandle, type RunControl, type RunPause } from './run.ts'
+import { RunHandle, type PauseRequest, type RunControl } from './run.ts'
 
 /** A turn that came back with nothing to steer on, which is what a `turn_incomplete` halt is for. */
 const TIMED_OUT: Verdict = {
@@ -681,7 +681,7 @@ function inertControl(): RunControl {
   }
 }
 
-function pauseShape(): Omit<RunPause, 'at'> {
+function pauseShape(): PauseRequest {
   return {
     reason: 'turn_incomplete',
     resolution: resolutionFor({ reason: 'turn_incomplete', participant: 'implementer' }, { rotationArmed: false }),

@@ -13,6 +13,7 @@ import type { Confidence, Provenance } from '../contract/outcome.ts'
 import type { RunCeilings } from '../relay/guardrails.ts'
 import { RelayEventStream } from '../relay/observe.ts'
 import { rotationFor, type RotationConfig } from '../relay/relay.ts'
+import { invocationsOf } from '../relay/run.ts'
 import { resolutionFor } from '../relay/resolution.ts'
 import {
   listSessions,
@@ -367,6 +368,7 @@ test('an outcome survives a later state change; a pause does not', async (t) => 
     detail: 'asked to stop',
     evidence: ['the operator typed /pause'],
     options: ['continue' as const],
+    optionInvocations: invocationsOf(['continue'], false),
     atSeq: 3,
     at: Date.now(),
   }
@@ -1228,6 +1230,7 @@ test('a status write that failed once does not stop the writer for good, and the
     detail: 'the child stopped mid-turn',
     evidence: ['pid 52661 is alive but not computing (cpu 0.0%)'],
     options: ['continue' as const, 'abort' as const],
+    optionInvocations: invocationsOf(['continue', 'abort'], false),
     atSeq: 4,
     at: Date.now(),
   }

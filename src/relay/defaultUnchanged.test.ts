@@ -362,10 +362,10 @@ const DECLARED: Record<string, string> = {
     'Authority routing (#56, D2) sends implementer_unanswered to the advisor before the operator, ' +
     'so a default run interrupts the human less than today. Real change at N=1, an improvement, ' +
     'declared rather than discovered. The pause reason exists at src/relay/run.ts:53 and the halt ' +
-    'that raises it is at src/relay/relay.ts:9651.',
+    'that raises it is at src/relay/relay.ts:9653.',
   'status.pause.resolution':
     'Classifying unresolved conditions on both axes (#56, D2) added `resolution` to every RunPause ' +
-    '(src/relay/run.ts:431), so `conclave status --json` on a paused default run now carries ' +
+    '(src/relay/run.ts:480), so `conclave status --json` on a paused default run now carries ' +
     'pause.resolution = {reason, authority, scope} and pause.resolution.scope = {kind}. Additive and ' +
     'recorded rather than acted on: authority and scope are computed at the halt site from the reason ' +
     'and the run configuration (src/relay/resolution.ts:199), and a request whose authority is ' +
@@ -373,7 +373,7 @@ const DECLARED: Record<string, string> = {
     'resolve one and dropping the pause first would lose the decision point rather than automate it. ' +
     '`reason` is deliberately duplicated between pause.reason and pause.resolution.reason: the loose ' +
     'field is what every existing reader is written against and the nested one is the whole ' +
-    'classification (src/relay/run.ts:417). Nothing an existing consumer read changed value.',
+    'classification (src/relay/run.ts:466). Nothing an existing consumer read changed value.',
   'per-seat artifact attribution':
     'Artifact attribution (#62) is now scoped to the ROOT a participant works in, and records ' +
     'which seat each attributed path came from. `RestrictedOrigin` gains one key, ' +
@@ -644,7 +644,7 @@ const DECLARED: Record<string, string> = {
     'participant and nobody else, and a conclave or workstream scope samples NOBODY. It used to ' +
     'read pause.verdictOf.participant and fall back to scanning participants by rank for ' +
     'implementers — and verdictOf is set at exactly two halt sites, both turn_incomplete ' +
-    '(src/relay/relay.ts:8936, src/relay/relay.ts:9788), so every other pause reached that rank ' +
+    '(src/relay/relay.ts:8938, src/relay/relay.ts:9790), so every other pause reached that rank ' +
     'scan. WHAT CHANGES AT N=1: on the three pauses whose scope names no participant — ' +
     'operator_requested (/pause), advisor_escalated, authority_conflict — the lone implementer ' +
     'child used to be sampled, so a child that measured busy REFUSED the resume and wrote ' +
@@ -653,17 +653,17 @@ const DECLARED: Record<string, string> = {
     'safety guard rather than presented as a pure N>1 fix. The reason it is the right narrowing: ' +
     'the guard exists because continuing SENDS into a child that cannot accept input mid-turn, ' +
     'and on those three pauses the child it measured is not the child being sent to — resuming ' +
-    'advisor_escalated sends to the ADVISOR (src/relay/relay.ts:9364), resuming ' +
+    'advisor_escalated sends to the ADVISOR (src/relay/relay.ts:9366), resuming ' +
     'authority_conflict queues a constraint that is delivered by the dispatcher on the next ' +
     'dispatch to a free seat, and operator_requested is consumed at an advisor-turn boundary ' +
     'which, in this default N=1 run, has no implementer turn outstanding, so its evidence line ' +
     'says no turn is in flight (at N>1 it counts the sibling turns still outstanding, #377). ' +
     'WHAT IS GIVEN UP, named rather than ' +
     'discovered: the advisor_escalated halt raised when a seat’s turn completed and its report ' +
-    'could not be read (src/relay/relay.ts:9702) is conclave-scoped by design, yet the useful ' +
+    'could not be read (src/relay/relay.ts:9704) is conclave-scoped by design, yet the useful ' +
     'question there is whether THAT seat is still writing; at N=1 the rank scan sampled it by ' +
     'coincidence of it being the only implementer, and now nothing does. The pause still carries ' +
-    'that seat’s liveness evidence from the halt site (src/relay/relay.ts:9713), which is what ' +
+    'that seat’s liveness evidence from the halt site (src/relay/relay.ts:9715), which is what ' +
     'the operator actually reads; restoring a refusal there is a change to that halt’s scope, ' +
     'not to the guard. AT N>1 the old behaviour was unsafe in the other direction: a pause about ' +
     'one seat could be refused because a DIFFERENT seat was mid-turn, and the operator was told ' +
@@ -714,7 +714,7 @@ const DECLARED: Record<string, string> = {
     'The sentence is repaired rather than left standing, on this entry’s own rule. Everything ' +
     'else above is still true: the three readings, the wording, the event count as an input, and ' +
     'the pause menu’s `wait` option, which still asks reportsChildOnCpu. No assertion in this ' +
-    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1958). ' +
+    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1962). ' +
     'Covered in src/outcomes/liveness.test.ts on the reported numbers, and end to end through ' +
     'the console’s refusal path in src/repl/session.test.ts.',
   'a paused run keeps measuring the child, and its evidence says when it was measured (#101)':
@@ -765,7 +765,7 @@ const DECLARED: Record<string, string> = {
     'and concluded evidence is not re-derived BETWEEN pauses. It cannot be. The loop is ' +
     'suspended inside #halt for the whole pause, so #halt cannot run again, and a watchdog ' +
     'revision or replacement turn_end arriving meanwhile amends THE SAME RunPause in place ' +
-    '(src/relay/run.ts:1205). There was one pause, read twice — the same defect by a shorter ' +
+    '(src/relay/run.ts:1279). There was one pause, read twice — the same defect by a shorter ' +
     'path than the report proposed. ' +
     'Covered in src/relay/pauseLiveness.test.ts, which watches the recorded evidence change ' +
     'after the injected reading changes, and in src/outcomes/liveness.test.ts on the prose.',
@@ -2076,9 +2076,23 @@ const DECLARED: Record<string, string> = {
     'FAILS if the record says the run was torn down by its control channel instead -- so the ' +
     'repair could not silently turn those tests into tests of #191. No assertion in this file ' +
     'was relaxed.',
+  'status.pause.optionInvocations, how each offered option is taken (#467)':
+    'THE REASON, in one sentence: `pause.options` offered `constrain` to every machine reader and ' +
+    'no `/constrain` command exists, a thing the console knew and the JSON did not say. EVERY ' +
+    'PAUSED DOCUMENT GAINS ONE KEY, `pause.optionInvocations`, an object with exactly one entry ' +
+    'per entry of `options`: `{kind: "command", command: "/continue"}` for the four that are ' +
+    'commands, `{kind: "message", prefixed: false, resumes: true}` for `constrain`, which is ' +
+    'taken by typing and answers the pause. `rotate` also carries `argument: {name: "reason", ' +
+    'required: true}` at every pause where the console would otherwise stop and ask for one, ' +
+    'and not at a rotation candidate, where a reason is discarded (#75). The pause in the event stream gains it too, being ' +
+    'the same object. ADDITIVE: `options` keeps its values, its order and its meaning, so a ' +
+    'reader that ignores the new key reads what it always read. It is recomputed wherever ' +
+    '`wait` is added to or withdrawn from a live pause, so the two cannot disagree. The console ' +
+    'menu is unchanged. That each entry really works when typed is proved against the ' +
+    'dispatcher in src/repl/checkpoint.test.ts.',
 }
 
-test('DECLARED contains exactly the routing, pause-resolution, attribution, ceiling-flag, seat-flag, seat-status, launch-record, flag-reader, integration-check, per-seat-rotation, reviewer, resume-guard, mixed-liveness, timestamped-liveness, model-validation, executable-preflight, compaction-survival, rotation-reporting, send-precondition, process-tree-liveness, ceiling-reporting, record-heartbeat, rotation-intent, console-dry-run, flag-reconciliation, paused-time, advisor-targeting, silence-timeout, launch-bounds, origin-reconciliation, capability-briefing, candidate-class, run-progress, blocked-rollup, check-timeout, goal-file, checkpoint, control-channel-ending, unmeasured-liveness, install-notice and piped-console-lifetime entries', () => {
+test('DECLARED contains exactly the routing, pause-resolution, attribution, ceiling-flag, seat-flag, seat-status, launch-record, flag-reader, integration-check, per-seat-rotation, reviewer, resume-guard, mixed-liveness, timestamped-liveness, model-validation, executable-preflight, compaction-survival, rotation-reporting, send-precondition, process-tree-liveness, ceiling-reporting, record-heartbeat, rotation-intent, console-dry-run, flag-reconciliation, paused-time, advisor-targeting, silence-timeout, launch-bounds, origin-reconciliation, capability-briefing, candidate-class, run-progress, blocked-rollup, check-timeout, goal-file, checkpoint, control-channel-ending, unmeasured-liveness, install-notice, piped-console-lifetime and option-invocation entries', () => {
   assert.deepEqual(Object.keys(DECLARED), [
     'deny-only project configuration for capabilities and commands',
     'implementer_unanswered -> advisor',
@@ -2124,6 +2138,7 @@ test('DECLARED contains exactly the routing, pause-resolution, attribution, ceil
     'a child no `ps` could read is `unmeasured`, not `gone`, and the record says which (#323)',
     'the launch says when the shared install moved under it, and which build a fresh machine is on (#356)',
     'a piped console outlives its run and ends at EOF (#472)',
+    'status.pause.optionInvocations, how each offered option is taken (#467)',
   ])
 })
 
@@ -2373,7 +2388,7 @@ async function defaultRunDocuments(t: TestContext): Promise<{ report: unknown; s
  * blind to that subtree is claiming more than it checks.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1958
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1962
  * with the same object -- a `RunPause` the run handle raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2581,7 +2596,7 @@ async function provokeReviewBlocked(repo: string): Promise<{ relay: Relay; run: 
  * Drive a real relay into one condition and return the pause it raised.
  *
  * The provocations are the ones `resolution.test.ts`'s own `provoke` already uses, deliberately:
- * the same triggers reaching the same single halt site (src/relay/relay.ts:5428), where the
+ * the same triggers reaching the same single halt site (src/relay/relay.ts:5429), where the
  * classification is computed by production `resolutionFor` from the subject the caller passed.
  * Nothing here writes a `RunPause`.
  *
@@ -2684,7 +2699,7 @@ async function provoke(
  * The status document of a run paused for one given reason.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1958
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1962
  * with the same object -- a `RunPause` the relay raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2704,7 +2719,7 @@ async function pausedStatusDocument(t: TestContext, reason: PauseReason): Promis
     goal: 'a default goal',
     front: 'session',
     startedAt: Date.now(),
-    // Passed because the console always passes one (src/repl/session.ts:1477), so the status
+    // Passed because the console always passes one (src/repl/session.ts:1481), so the status
     // documents this file pins differ only in what a pause actually changes.
     logPath: join(repo, '.conclave', 'runs', 'session-test.ndjson'),
     build: 'test',
@@ -2937,7 +2952,7 @@ test('default run works in the run cwd and creates no worktree', async (t) => {
 
   // A default run with no subagents must not create any git worktree. The relay only samples
   // the worktree list for its subagent-use report: src/relay/subagents.ts:113 defines
-  // worktreePaths, and src/relay/relay.ts:4050-4051, :4774 and :7916 read it.
+  // worktreePaths, and src/relay/relay.ts:4051-4052, :4775 and :7918 read it.
   // Prove it by exercising the run in a real temporary repository.
   const repo = tempDir(t, 'conclave-default')
   execFileSync('git', ['init', '--quiet'], { cwd: repo })
@@ -3295,6 +3310,12 @@ const PAUSED_COMMON = {
   // different keys (`participant`, `tool`) and is pinned in `blockedStatus.test.ts`, where it
   // can be reached without provoking a halt.
   blocked: 'authority, kind, reason, since',
+  // One entry per option offered (#467). `constrain` is the one that is not a command, so its
+  // keys differ from the others', and that difference is what a driver reads.
+  'pause.optionInvocations': 'abort, constrain, continue',
+  'pause.optionInvocations.abort': 'command, kind',
+  'pause.optionInvocations.constrain': 'kind, prefixed, resumes',
+  'pause.optionInvocations.continue': 'command, kind',
   // `state` is `paused` on every document in this corpus, which is the arm that keeps a driver
   // bounding `idle` from firing on a run that is correctly waiting for a person. The `idle` and
   // `in_turn` arms are pinned in `runProgress.test.ts`.
@@ -3353,7 +3374,12 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
     // says which class of degradation raised the pause, as data beside the prose in `detail`
     // (#247). See DECLARED['a rotation candidate says which class raised it'].
     'pause.candidate': 'assessedAs',
-    pause: 'at, atSeq, candidate, detail, evidence, options, reason, resolution',
+    // `rotate` is offered here and nowhere else in this corpus, for the reason given below about
+    // `checks`: this is the only armed run. No `argument` on it: accepting a candidate takes no
+    // reason (#75). A pause that needs one carries it, in src/repl/checkpoint.test.ts.
+    'pause.optionInvocations': 'abort, constrain, continue, rotate',
+    'pause.optionInvocations.rotate': 'command, kind',
+    pause: 'at, atSeq, candidate, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind, participantId',
     // The only document in this corpus whose run is ARMED, and therefore the only one whose
@@ -3366,23 +3392,23 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
     'participants[].rotation.checkTimeout': 'configuredMs, effectiveMs',
   },
   advisor_escalated: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind',
   },
   implementer_unanswered: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind, participantId',
   },
   turn_incomplete: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution, verdictOf',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution, verdictOf',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind, participantId',
     'pause.verdictOf': 'endSeq, participant',
   },
   authority_conflict: {
-    pause: 'at, atSeq, conflict, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, conflict, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.conflict': 'instruction, matched, origin, verb',
     // `attributions` is one declared addition; see DECLARED['per-seat artifact attribution'].
     // It is present and EMPTY here, which is why it contributes no element path: this
@@ -3402,7 +3428,7 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
     'pause.resolution.scope': 'kind, workstreamId',
   },
   operator_requested: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind',
   },
@@ -3410,7 +3436,7 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
   // merge conflict between seats needs two seats. The document shape is pinned for the same
   // reason as the other six — this is what a consumer parses when it happens.
   merge_blocked: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind, participantId',
     // The one document in this corpus that HAS seats to tell apart, and therefore the only one
@@ -3469,7 +3495,7 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
   // nothing was assessed; no `conflict`, because there are not two sides. A build that started
   // emitting any of them here would be attaching evidence to a pause that rests on none.
   operator_checkpoint: {
-    pause: 'at, atSeq, checkpoint, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, checkpoint, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind',
     // The ONLY document in this corpus carrying a `checkpoint` block, and the only one that
@@ -3501,7 +3527,7 @@ const PAUSED_SUBTREE: Record<PauseReason, Record<string, string>> = {
   // Needs a reviewer seat, provoked in its own branch (#72) -- same reason `merge_blocked`
   // above is not a default run either.
   review_blocked: {
-    pause: 'at, atSeq, detail, evidence, options, reason, resolution',
+    pause: 'at, atSeq, detail, evidence, optionInvocations, options, reason, resolution',
     'pause.resolution': 'authority, reason, scope',
     'pause.resolution.scope': 'kind, participantId',
     // THREE key sets, and the third is the reviewer -- the only document in this corpus that
