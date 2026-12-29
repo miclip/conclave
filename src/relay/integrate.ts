@@ -54,11 +54,12 @@
  *   node --test src/relay/integrate.test.ts
  */
 
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { constants } from 'node:os'
 import { stripVTControlCharacters } from 'node:util'
 import type { Verdict } from '../contract/outcome.ts'
-import { endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { runInGroup } from '../process/groupRunner.ts'
 import {
   checkCommand,
   checkRelevance,
@@ -219,6 +220,8 @@ export function describeCheck(c: IntegrationCheckResult): string {
       return `${command} was stopped after ${c.durationMs} ms for printing more than ${e.limitBytes} bytes`
     case 'not_launched':
       return `${command} could not be launched after ${c.durationMs} ms: ${e.message}`
+    case 'not_contained':
+      return `${describeCheck({ ...c, ending: e.ended })}, but ${describeUncontained(e)}`
   }
 }
 
@@ -237,7 +240,7 @@ export function lastOutputLine(c: IntegrationCheckResult): string {
 /**
  * Run the configured checks against the integration checkout.
  *
- * Its own runner rather than `runCheck` from `src/rotation/record.ts`, and the difference is
+ * Its own function rather than `runCheck` from `src/rotation/record.ts`, and the difference is
  * the whole point: rotation compares a check against a RECORDING of itself, so a digest of the
  * output is all it needs and all it keeps. Here nothing is being compared -- the question is
  * whether the tree works -- so what a reader needs is the failure text, and a digest of it
@@ -251,15 +254,9 @@ export function runIntegrationChecks(
   return checks.map((spec) => {
     const command = checkCommand(spec)
     const started = performance.now()
-    const r = spawnSync(command, {
-      cwd: root,
-      shell: true,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: MAX_CHECK_BUFFER,
-    })
+    const r = runInGroup({ command, cwd: root, timeoutMs, maxBuffer: MAX_CHECK_BUFFER })
     const durationMs = Math.round(performance.now() - started)
-    const output = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()
+    const output = `${r.stdout}${r.stderr}`.trim()
     return {
       command,
       relevance: checkRelevance(spec),
