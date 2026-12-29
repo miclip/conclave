@@ -1963,6 +1963,9 @@ interface VerdictPause {
   withdrawn: boolean
 }
 
+/** What `#tellLead` puts ahead of a notice in a prompt, and the log's account of one leaves off. */
+const MECHANICAL_PREFIX = '[ORCHESTRATOR — mechanical, not a participant speaking]\n\n'
+
 /**
  * The `RunHandle.hold` reason a seat's permission prompt holds the run under (#315). Per seat,
  * because two seats can be at prompts at once and the hold must last until the LAST is answered.
@@ -2247,7 +2250,8 @@ export class Relay {
   // Tagged, because a checkpoint briefing is the one notice that can go stale before it is sent:
   // `armCheckpoint` withdraws a replaced checkpoint's undelivered briefing, and the opening prompt
   // carries the live checkpoint's briefing directly, so it drops the queued copy (#497).
-  #leadNotices: { text: string; checkpoint?: true }[] = []
+  // `lostAtDone` marks one whose loss the accepted DONE's outcome detail already states (#522).
+  #leadNotices: { text: string; checkpoint?: true; lostAtDone?: true }[] = []
   /** True while `#loop` owns the participants. `ask` refuses rather than racing it. */
   #looping = false
   /**
@@ -3473,9 +3477,51 @@ export class Relay {
    */
   #finishStream(): void {
     if (!this.#firstEnd || this.#stream.closed) return
+    this.#recordUndelivered(this.#firstEnd.reason)
     this.#firstEnd = this.#redAware(this.#firstEnd)
     this.#stream.emit({ type: 'run_end', reason: this.#firstEnd.reason, detail: this.#firstEnd.detail })
     this.#stream.close()
+  }
+
+  /**
+   * Say in the log what is still queued for someone as the run ends, however it ends (#457).
+   *
+   * Called where `run_end` is emitted and not where `#end` first settles the outcome. On a
+   * draining ending those are different moments: a sibling seat's report is still handed to the
+   * advisor in between, and that prompt carries whatever is queued for it. Recorded at the first,
+   * the note would call a message undelivered that then arrives, and would miss one typed during
+   * the drain.
+   */
+  #recordUndelivered(reason: RunReason): void {
+    const note = (text: string): void => {
+      this.#record({ from: 'orchestrator', fromRank: 'human', to: [], kind: 'note', text })
+    }
+    for (const n of this.#leadNotices) {
+      const text = n.text.replace(MECHANICAL_PREFIX, '')
+      if (n.lostAtDone) {
+        note(`orchestrator notice never delivered to the advisor: the run ended on its DONE with no advisor turn left to carry it: ${text}`)
+      } else {
+        // Still queued, as it always was: another run on this relay opens with it.
+        note(`orchestrator notice not delivered to the advisor: the run ended (${reason}) before any prompt could carry it: ${text}`)
+      }
+    }
+    this.#leadNotices = this.#leadNotices.filter((n) => !n.lostAtDone)
+
+    const holding = this.participants.filter((p) =>
+      (this.#pendingSeqs.get(p.id) ?? []).some((seq) => !this.#undeliveredNoted.has(seq)),
+    )
+    if (holding.length === 0) return
+    for (const p of holding) for (const seq of this.#pendingSeqs.get(p.id) ?? []) this.#undeliveredNoted.add(seq)
+    // The reason given has to be true of every seat named. Only a seat nobody gave work can be said
+    // to have had none, and a run cut short usually holds messages for ones that did.
+    const idle = holding.every((p) => p.rank === 'implementer' && !this.#instructed.has(p.id) && !this.#namedByHuman.has(p.id))
+    note(
+      `human message not delivered to ${holding.map((p) => p.id).join(', ')}: ` +
+        (idle
+          ? `never been given an instruction in this run, so there was no work for the message to apply to. It was held for ` +
+            `the next instruction rather than sent as a turn of its own, and the run ended before one came`
+          : `the run ended (${reason}) before any exchange could carry it`),
+    )
   }
 
   /**
@@ -5060,6 +5106,13 @@ export class Relay {
    * the human it has context, and a later broadcast means something to it.
    */
   #namedByHuman = new Set<string>()
+  /** Seats sent an instruction in THIS run. Cleared where a run begins. */
+  #instructed = new Set<string>()
+  /**
+   * Queued messages, by `seq`, this run has already recorded as undelivered. The budget ending
+   * cites each one itself (#537), and `#recordUndelivered` must not say it again. Per run.
+   */
+  #undeliveredNoted = new Set<number>()
 
   /** What is queued for delivery at the next exchange, per participant. */
   pending(): { id: string; texts: string[] }[] {
@@ -6844,6 +6897,8 @@ export class Relay {
     // abort's flag belongs to the run it ended, so it is cleared here, where the next run begins.
     this.#runStopRequested = false
     this.#runStopDetail = ''
+    this.#instructed.clear()
+    this.#undeliveredNoted.clear()
     if (!this.#stopped) {
       this.#ended = false
       this.#stream.reopen()
@@ -7686,7 +7741,7 @@ export class Relay {
   }
 
   #tellLead(text: string, opts: { checkpoint?: true } = {}): void {
-    this.#leadNotices.push({ text: `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${text}`, ...opts })
+    this.#leadNotices.push({ text: `${MECHANICAL_PREFIX}${text}`, ...opts })
   }
 
   /**
@@ -8076,6 +8131,7 @@ export class Relay {
         this.#record({ from: 'orchestrator', fromRank: 'human', to: [seat.id], kind: 'note', text: notice })
       }
       this.#record({ from: lead.id, fromRank: 'advisor', to: [seat.id], kind: 'instruction', text: task.instruction })
+      this.#instructed.add(seat.id)
 
       const aside = this.#drain(seat.id)
       this.#sending(task)
@@ -8318,8 +8374,9 @@ export class Relay {
      *
      * Human messages still queued are recorded here, where the run is certain to end, in the
      * #451/#457 shape (`human message not delivered to …`) and cited by `msg N`, because until
-     * this line a later exchange could still have carried them. Only the budget ending does
-     * this; the other endings are #457.
+     * this line a later exchange could still have carried them. Every other ending is recorded by
+     * `#recordUndelivered`, which skips what is noted here -- and this skips what a `stop()` during
+     * the drain has already had noted there.
      */
     const budgetEnding = (detail: string | undefined): string => {
       const held = new Map<number, string[]>()
@@ -8328,6 +8385,9 @@ export class Relay {
       const undelivered: string[] = []
       for (const [seq, ids] of [...held].sort(([a], [b]) => a - b)) {
         const clause = `human message not delivered to ${ids.join(', ')} (msg ${seq})`
+        undelivered.push(clause)
+        if (this.#undeliveredNoted.has(seq)) continue
+        this.#undeliveredNoted.add(seq)
         this.#record({
           from: 'orchestrator',
           fromRank: 'human',
@@ -8335,7 +8395,6 @@ export class Relay {
           kind: 'note',
           text: `${clause}: the run ended on the advisor turn budget before any exchange could carry it`,
         })
-        undelivered.push(clause)
       }
       return [detail, ...unread.map((r) => `the advisor did not read ${r}`), ...undelivered].filter(Boolean).join('; ')
     }
@@ -9218,8 +9277,12 @@ export class Relay {
           // one seat has nobody else to have done the work, so its path is left exactly as it was.
           const onlyBriefed = (p: RelayParticipant): boolean =>
             seats.length > 1 && seats.includes(p) && !lastInstructionBySeat.has(p.id) && !this.#namedByHuman.has(p.id)
-          const holding = this.participants.filter((p) => (this.#pending.get(p.id) ?? []).length > 0)
-          const outstanding = holding.filter((p) => !onlyBriefed(p))
+          //
+          // And only over what this branch can DRAIN: the seats below, and the advisor. A reviewer is
+          // neither, being reached only by a review dispatch, so its copy held every DONE until the
+          // budget ran out and was delivered by none of them (#455). It stays queued for the next
+          // review, and `#recordUndelivered` says so if there is none.
+          const outstanding = [lead, ...seats].filter((p) => (this.#pending.get(p.id) ?? []).length > 0 && !onlyBriefed(p))
           if (outstanding.length > 0) {
             this.#record({
               from: 'orchestrator',
@@ -9306,32 +9369,10 @@ export class Relay {
               )
               continue
             }
-            const lost = this.#leadNotices.map((n) => n.text.replace(/^\[ORCHESTRATOR — mechanical, not a participant speaking\]\n\n/, ''))
-            this.#leadNotices = []
-            for (const text of lost) {
-              this.#record({
-                from: 'orchestrator',
-                fromRank: 'human',
-                to: [],
-                kind: 'note',
-                text: `orchestrator notice never delivered to the advisor: the run ended on its DONE with no advisor turn left to carry it: ${text}`,
-              })
-            }
+            // Marked, not recorded: `#recordUndelivered` writes the notes, as it does on every ending.
+            const lost = this.#leadNotices.map((n) => n.text.replace(MECHANICAL_PREFIX, ''))
+            this.#leadNotices = this.#leadNotices.map((n) => ({ ...n, lostAtDone: true }))
             instruction = [instruction, ...lost.map((text) => `orchestrator notice not delivered to the advisor: ${text}`)].join('; ')
-          }
-          // Recorded here, where the run is certain to end, and not at the DONE that first skipped
-          // these seats: until now an instruction could still have delivered the message.
-          if (holding.length > 0) {
-            this.#record({
-              from: 'orchestrator',
-              fromRank: 'human',
-              to: [],
-              kind: 'note',
-              text:
-                `human message not delivered to ${holding.map((p) => p.id).join(', ')}: never been given an ` +
-                `instruction in this run, so there was no work for the message to apply to. It was held for ` +
-                `the next instruction rather than sent as a turn of its own, and the run ended before one came`,
-            })
           }
           this.#record({ from: lead.id, fromRank: 'advisor', to: [], kind: 'note', text: `advisor reports the work complete: ${instruction}` })
           // Asked of every seat, in join order. The guarantee is "the implementer's last word",
