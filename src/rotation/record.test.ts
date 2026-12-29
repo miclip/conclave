@@ -246,3 +246,67 @@ test('a current record keeps its ending through JSON', () => {
   const back = JSON.parse(JSON.stringify(trapped!.check)) as CheckResult
   assertOneBlock(back, PASS, `at handoff, ${trapped!.says}; now, exited 0`)
 })
+
+const FAIL = ended({ kind: 'exited', code: 3 }, 3)
+const TIMEOUT = ended({ kind: 'timed_out', limitMs: 500 }, null)
+
+/** Every way a check can diverge. `gated` is false for the one that never blocks. */
+const DIVERGENCES: { name: string; was: CheckResult; now: CheckResult[]; kind: string; gated: boolean; says: string }[] = [
+  { name: 'a changed exit', was: PASS, now: [FAIL], kind: 'check_exit_changed', gated: true, says: '`npm test` exited 0 at handoff, 3 now' },
+  {
+    name: 'a non-exit',
+    was: TIMEOUT,
+    now: [TIMEOUT],
+    kind: 'check_exit_changed',
+    gated: true,
+    says: '`npm test` did not run to completion both times: at handoff, timed out at its 500 ms limit; now, timed out at its 500 ms limit',
+  },
+  { name: 'a missing check', was: PASS, now: [], kind: 'check_missing', gated: true, says: '`npm test` was recorded but not re-run' },
+  {
+    name: 'changed output',
+    was: PASS,
+    now: [{ ...PASS, outputDigest: 'other' }],
+    kind: 'check_output_changed',
+    gated: false,
+    says: '`npm test` still exits 0 but its output differs; the digest is normalized, not exact',
+  },
+]
+
+for (const d of DIVERGENCES) {
+  for (const relevance of ['required', 'informational', 'unrelated'] as const) {
+    test(`${d.name} on a check recorded as ${relevance} is graded and labelled by that`, () => {
+      // The observed side declares the opposite, so reading relevance from it gets this wrong.
+      const opposite = relevance === 'required' ? ('unrelated' as const) : ('required' as const)
+      const observed = { ...holding(PASS), checks: d.now.map((c) => ({ ...c, relevance: opposite })) }
+      assert.deepEqual(compare(holding({ ...d.was, relevance }), observed), [
+        {
+          severity: d.gated && relevance === 'required' ? 'blocking' : 'advisory',
+          kind: d.kind,
+          detail: relevance === 'required' ? d.says : `${d.says} [${relevance}]`,
+        },
+      ])
+    })
+  }
+
+  test(`${d.name} on a record written before relevance existed is graded as required`, () => {
+    const { relevance: _, ...old } = d.was
+    const was = JSON.parse(JSON.stringify(old)) as CheckResult
+    assert.equal('relevance' in was, false)
+    assert.deepEqual(compare(holding(was), { ...holding(PASS), checks: d.now }), [
+      { severity: d.gated ? 'blocking' : 'advisory', kind: d.kind, detail: d.says },
+    ])
+  })
+}
+
+test('a command declared both required and unrelated still gates, in either order', () => {
+  // `--checks X --checks-unrelated X` is accepted, and checks are matched by command alone.
+  const both = [PASS, { ...PASS, relevance: 'unrelated' as const }]
+  for (const checks of [both, [...both].reverse()]) {
+    const ds = compare({ ...holding(PASS), checks }, holding(FAIL))
+    assert.deepEqual(ds.map((d) => [d.severity, d.detail]), [['blocking', '`npm test` exited 0 at handoff, 3 now']])
+  }
+})
+
+test('a check only the observed side ran is not a divergence', () => {
+  assert.deepEqual(compare({ ...holding(PASS), checks: [] }, holding(FAIL)), [])
+})

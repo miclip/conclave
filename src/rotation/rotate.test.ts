@@ -19,7 +19,7 @@ import type { RelayMessage } from '../relay/message.ts'
 import { fakeExchange, FakeRotationSession } from './fakeSession.ts'
 import { UNKNOWN_GENERATION } from './handoff.ts'
 import { rotate, type RotationDeps } from './rotate.ts'
-import { checkCommand, checkRelevance } from './record.ts'
+import { checkCommand, checkRelevance, type CheckRelevance } from './record.ts'
 
 function repo(t: TestContext): string {
   const dir = tempDir(t, 'conclave-rotate')
@@ -949,6 +949,105 @@ test('the same disagreement on a required check still rolls back', async (t) => 
   assert.equal(r.reason, 'replacement_could_not_reproduce')
   assert.match(r.detail, /exit 3/)
   assert.equal(old.state, 'running', 'the original is back in service')
+})
+
+/**
+ * Rotate with one passing required check and `command`, whose result `afterCapture` may change.
+ *
+ * The replacement reports check 2 exactly as `claims` says, so a rollback is about the check.
+ */
+async function rotateWith(
+  t: TestContext,
+  command: string,
+  relevance: CheckRelevance,
+  over: { claims?: string; afterCapture?: () => Promise<void>; checkTimeoutMs?: number } = {},
+) {
+  const old = new FakeRotationSession('old', 'claude')
+  const fresh = new FakeRotationSession('fresh', 'claude', [`CHECK 1: exit 0\n${over.claims ?? ''}\n\nRan both.`])
+  const notes: string[] = []
+  const r = await rotate({
+    old,
+    advisor: new FakeRotationSession('advisor', 'codex', [HANDOFF]),
+    reason: 'context exhausted',
+    deps: deps(repo(t), fresh, {
+      checks: ['exit 0', { command, relevance }],
+      note: (n) => notes.push(n),
+      ...(over.checkTimeoutMs === undefined ? {} : { checkTimeoutMs: over.checkTimeoutMs }),
+      ...(over.afterCapture ? { hooks: { afterCapture: over.afterCapture } } : {}),
+    }),
+  })
+  return { r, old, fresh, notes }
+}
+
+/** Exits 1 at handoff and 3 at acceptance. The marker is outside the repo, so only the check moves. */
+function changingCheck(t: TestContext): { command: string; afterCapture: () => Promise<void> } {
+  const marker = join(tempDir(t, 'conclave-marker'), 'moved')
+  return {
+    command: `test -e '${marker}' && exit 3; exit 1`,
+    afterCapture: async () => writeFileSync(marker, ''),
+  }
+}
+
+for (const relevance of ['informational', 'unrelated'] as const) {
+  test(`an exit that changes on an ${relevance} check is reported and the rotation proceeds (#574)`, async (t) => {
+    const { command, afterCapture } = changingCheck(t)
+    const { r, old, fresh, notes } = await rotateWith(t, command, relevance, { claims: 'CHECK 2: exit 3', afterCapture })
+
+    assert.equal(r.status, 'rotated')
+    if (r.status !== 'rotated') return
+    const detail = `\`${command}\` exited 1 at handoff, 3 now [${relevance}]`
+    assert.deepEqual(r.acceptance.divergences, [{ severity: 'advisory', kind: 'check_exit_changed', detail }])
+    assert.ok(notes.includes(`advisory: ${detail}`), notes.join('\n'))
+    assert.equal(old.state, 'terminated')
+    assert.equal(fresh.state, 'running')
+  })
+}
+
+test('the same changed exit on a required check rolls back (#574)', async (t) => {
+  const { command, afterCapture } = changingCheck(t)
+  const { r, old, fresh } = await rotateWith(t, command, 'required', { claims: 'CHECK 2: exit 3', afterCapture })
+
+  assert.equal(r.status, 'rolled_back')
+  if (r.status !== 'rolled_back') return
+  assert.equal(r.reason, 'repository_diverged')
+  assert.equal(r.detail, `\`${command}\` exited 1 at handoff, 3 now`)
+  assert.equal(old.state, 'running')
+  assert.equal(fresh.closedAs, 'abandoned')
+})
+
+const TWICE = 'did not run to completion both times: at handoff, timed out at its 500 ms limit; now, timed out at its 500 ms limit'
+
+test('an informational check that times out at both ends is reported and the rotation proceeds (#574)', async (t) => {
+  const { r, notes } = await rotateWith(t, 'exec sleep 60', 'informational', { checkTimeoutMs: 500 })
+
+  assert.equal(r.status, 'rotated')
+  if (r.status !== 'rotated') return
+  const detail = `\`exec sleep 60\` ${TWICE} [informational]`
+  assert.deepEqual(r.acceptance.divergences, [{ severity: 'advisory', kind: 'check_exit_changed', detail }])
+  assert.ok(notes.includes(`advisory: ${detail}`), notes.join('\n'))
+})
+
+test('a required check that times out at both ends rolls back (#574)', async (t) => {
+  const { r } = await rotateWith(t, 'exec sleep 60', 'required', { checkTimeoutMs: 500 })
+
+  assert.equal(r.status, 'rolled_back')
+  if (r.status !== 'rolled_back') return
+  assert.equal(r.reason, 'repository_diverged')
+  assert.equal(r.detail, `\`exec sleep 60\` ${TWICE}`)
+})
+
+test('only a failure with the same exit code is carried forward "as it did at handoff" (#574)', async (t) => {
+  const moved = changingCheck(t)
+  const runs = {
+    changed: await rotateWith(t, moved.command, 'informational', { afterCapture: moved.afterCapture }),
+    timedOut: await rotateWith(t, 'exec sleep 60', 'informational', { checkTimeoutMs: 500 }),
+    same: await rotateWith(t, 'exit 3', 'informational'),
+  }
+  const carried = Object.entries(runs).map(([name, { r }]) => {
+    assert.equal(r.status, 'rotated', name)
+    return [name, r.status === 'rotated' ? r.acceptance.carriedFailures.map((c) => c.exitCode) : undefined]
+  })
+  assert.deepEqual(carried, [['changed', []], ['timedOut', []], ['same', [3]]])
 })
 
 test('a bare string check stays required, so an existing configuration is not weakened', () => {
