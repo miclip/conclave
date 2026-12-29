@@ -33,6 +33,7 @@ import type { ForceRecord, RunOutcome } from './run.ts'
 import type { RotationRecord } from './rotationIntent.ts'
 import { reportedTargeting, type ReportedTargeting } from './targeting.ts'
 import type { Relay, RunDeadlines, UnexpectedWrite } from './relay.ts'
+import { resolveCheckTimeout, type RunCheckTimeout } from './checkTimeout.ts'
 
 /**
  * Bumped when a consumer would break. Present from the first version, because adding it
@@ -126,6 +127,17 @@ export interface RunReport {
    * run-wide number for an answer would sit waiting for a timeout that cannot arrive.
    */
   deadlines: RunDeadlines
+  /**
+   * How long one check command was allowed to run (#465).
+   *
+   * Beside `deadlines` rather than inside it: those are the clocks each PARTICIPANT's turns were
+   * judged against, and this bounds the run's checks, which belong to no seat. A check killed at
+   * this limit ends a run as `integration_failed` just as a real failure does.
+   *
+   * Written on every run, with or without checks. Optional only for a READER: reports written
+   * before the field existed carry the same `schema` and do not have it.
+   */
+  checkTimeout?: RunCheckTimeout | undefined
   startedAt: number
   endedAt: number
   durationMs: number
@@ -306,6 +318,13 @@ export interface ReportInput {
   startedAt: number
   endedAt?: number
   build: string
+  /**
+   * What `--check-timeout` asked for; absent when nobody asked.
+   *
+   * Handed in rather than read off the relay, which is given the limit only together with checks
+   * to bound. On a run with none, its own state says "unset" about a flag that was typed.
+   */
+  checkTimeoutMs?: number | undefined
 }
 
 /**
@@ -376,6 +395,7 @@ export async function runReport(relay: Relay, input: ReportInput): Promise<RunRe
     // job -- it holds both halves -- and the rule at the top of this file is that nothing
     // here is re-derived. A second copy of that precedence would be a second answer.
     deadlines: relay.deadlines,
+    checkTimeout: resolveCheckTimeout(input.checkTimeoutMs),
     startedAt: input.startedAt,
     endedAt,
     durationMs: endedAt - input.startedAt,
