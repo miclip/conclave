@@ -714,7 +714,7 @@ const DECLARED: Record<string, string> = {
     'The sentence is repaired rather than left standing, on this entry’s own rule. Everything ' +
     'else above is still true: the three readings, the wording, the event count as an input, and ' +
     'the pause menu’s `wait` option, which still asks reportsChildOnCpu. No assertion in this ' +
-    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1962). ' +
+    'file was relaxed; one citation moved with the code it pins (src/repl/session.ts:1963). ' +
     'Covered in src/outcomes/liveness.test.ts on the reported numbers, and end to end through ' +
     'the console’s refusal path in src/repl/session.test.ts.',
   'a paused run keeps measuring the child, and its evidence says when it was measured (#101)':
@@ -758,7 +758,7 @@ const DECLARED: Record<string, string> = {
     'not idle, because continuing SENDS and a reading up to 30s old is not a reading of now. It ' +
     'does not read pause.liveness, and that is stated at both ends. ' +
     'TWO RELAY OPTIONS ARE ADDED FOR TESTS ONLY — liveness (the same seam the console already ' +
-    'has at src/repl/session.ts:388) and livenessRefreshMs/livenessRefreshLimit. No CLI flag ' +
+    'has at src/repl/session.ts:389) and livenessRefreshMs/livenessRefreshLimit. No CLI flag ' +
     'exposes them; a default run reads the constants. ' +
     'ONE CLAIM IN THE ISSUE IS FALSIFIED and recorded here because it points at the mechanism: ' +
     'the reporter saw a byte-identical evidence line on what looked like two consecutive pauses ' +
@@ -1972,7 +1972,7 @@ const DECLARED: Record<string, string> = {
     'before `ended` is written` (src/repl/session.test.ts) drives it in a child process, where ' +
     'nothing but the hold keeps the loop alive. ' +
     '`sessions --json` NEEDED NO CHANGE, and #266 asking for one is the stale half of it: the ' +
-    'listing spreads the whole status document (bin/conclave.ts:1501), so an outcome written by ' +
+    'listing spreads the whole status document (bin/conclave.ts:1502), so an outcome written by ' +
     'either front-end has always appeared there. The reason was missing because no run had one ' +
     'to record, not because the listing was narrower than `status`. Same for the issue\'s second ' +
     'detail: `abandoned` is on both paths, and it is ADDED rather than spread on this one ' +
@@ -1982,7 +1982,8 @@ const DECLARED: Record<string, string> = {
     'control channel to lose; the console returns 0 on this path as it always has. An ending ' +
     'that reads "torn down, not finished" arguably belongs on that list by the same argument ' +
     '`peer_busy` joined it, but that is a behaviour change for an unattended caller and not a ' +
-    'record-shape one, and it was left for a decision rather than taken as a side effect. The ' +
+    'record-shape one, and it was left for a decision rather than taken as a side effect. DECIDED ' +
+    'IN #461: both endings now exit 1, from the table both commands share. The ' +
     "yellow mid-run diagnosis is unchanged, and the console's #191 race is untouched: the same " +
     'ending, now legible afterwards. Covered in src/repl/session.test.ts (both reasons, in both ' +
     'records, with the presentation assertions kept separate from the forensic ones) and ' +
@@ -2068,8 +2069,12 @@ const DECLARED: Record<string, string> = {
     'existing value of `state` that the interactive console already produced, and the ended and ' +
     'paused key sets above are asserted unchanged. What changed is WHEN the piped console ' +
     'writes values it already wrote. NOT CHANGED: EOF while a run is going is still #191\'s ' +
-    '`control_channel_closed` / `control_channel_closed_on_answer`; the exit code is still 0 ' +
-    "for every ending (that mapping is #461's) and is now read off the LAST run; a default " +
+    '`control_channel_closed` / `control_channel_closed_on_answer`; the exit code was left ' +
+    'at 0 for every ending. CHANGED BY #461: a `session` now exits 1 when the LAST run it started ' +
+    'ended `transport_failed`, `peer_busy`, `invariant_violated`, `ceiling`, ' +
+    '`integration_failed`, `control_channel_closed` or `control_channel_closed_on_answer`, by the table `relay` uses (src/relay/exitCode.ts) and whoever is ' +
+    'operating it; every other ending, and a session that never started a run, still exits 0. ' +
+    'Proved in src/repl/sessionExitCode.test.ts. ALSO NOT CHANGED: a default ' +
     '`relay` run reads no stdin and is untouched; an interactive console is untouched. ' +
     'Every test that drives the console from a stream now ends its input through ' +
     '`endAfterRunEnded` (src/testkit/afterRun.ts), which waits for the run\'s own summary and ' +
@@ -2344,7 +2349,7 @@ async function seatsFromSessionCli(t: TestContext): Promise<{ creates: CreateRec
  * The two machine-readable documents a default run actually emits.
  *
  * Both come out of one `relay --json` run in a temporary repository, through the production
- * call sites: the report is what `bin/conclave.ts:2751` prints, and the status record is what
+ * call sites: the report is what `bin/conclave.ts:2752` prints, and the status record is what
  * `recordSession` wrote during that same run, read back by `main(['status', '--json'])` --
  * and this fixture's only session has ended, so the no-id fallback selects it from
  * `process.cwd()`. The record has to have been written where an operator would look for it.
@@ -2388,7 +2393,7 @@ async function defaultRunDocuments(t: TestContext): Promise<{ report: unknown; s
  * blind to that subtree is claiming more than it checks.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1962
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1963
  * with the same object -- a `RunPause` the run handle raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2699,7 +2704,7 @@ async function provoke(
  * The status document of a run paused for one given reason.
  *
  * Built through the real recorder: `recordSession` is what both front-ends call, and
- * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1962
+ * `set('paused', { pause })` is the same call the console makes at src/repl/session.ts:1963
  * with the same object -- a `RunPause` the relay raised, not one written here. Read back
  * through `main(['status', '--json'])`, so the serialisation and the reconciliation against
  * the pid are the production ones.
@@ -2719,7 +2724,7 @@ async function pausedStatusDocument(t: TestContext, reason: PauseReason): Promis
     goal: 'a default goal',
     front: 'session',
     startedAt: Date.now(),
-    // Passed because the console always passes one (src/repl/session.ts:1481), so the status
+    // Passed because the console always passes one (src/repl/session.ts:1482), so the status
     // documents this file pins differ only in what a pause actually changes.
     logPath: join(repo, '.conclave', 'runs', 'session-test.ndjson'),
     build: 'test',
@@ -2900,7 +2905,7 @@ test('default run works in the run cwd and creates no worktree', async (t) => {
     assert.equal(c.cwd, fromCli.cwd, `the session CLI must create ${c.id} in the run cwd`)
   }
 
-  // The relay CLI passes process.cwd() as the run cwd: bin/conclave.ts:2643-2645.
+  // The relay CLI passes process.cwd() as the run cwd: bin/conclave.ts:2644-2646.
   // The relay hands that same cwd to each participant adapter: src/relay/relay.ts:2837-2843.
   // The cwd getter simply returns the option: src/relay/relay.ts:2525-2527.
   assert.match(relay, /cwd:\s*process\.cwd\(\)/, 'relay block must start in process.cwd')
