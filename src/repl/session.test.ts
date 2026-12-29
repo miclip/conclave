@@ -935,8 +935,7 @@ test('#6 /allow at the console reaches the participant', async (t) => {
   await untilText('the permission request', out.text, /needs a permission decision/)
   input.write('/allow\n')
   await untilText('the decision to be taken', () => JSON.stringify(impl.permissionDecisions), /allow/)
-  input.end()
-  assert.equal(await running, 0)
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
 
   assert.deepEqual(impl.permissionDecisions, ['allow'], 'the seat was told, once')
 })
@@ -1019,8 +1018,7 @@ test('#347 a block opening on a piped console says so, because there is no hint 
   input.write('/exit\n')
   input.write('MSG\n')
   await untilText('the block to close', out.text, /queued|→/)
-  input.end()
-  assert.equal(await running, 0)
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
 })
 
 test('#173 a command handed only a heredoc opener is refused, and the body is not leaked', async (t) => {
@@ -1051,8 +1049,7 @@ test('#173 a command handed only a heredoc opener is refused, and the body is no
   input.write('The second line of the paste.\n')
   input.write('CLAUDEEOF\n')
   await untilText('the discard count', out.text, /were discarded, not sent/)
-  input.end()
-  assert.equal(await running, 0)
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
 
   const text = out.text()
   assert.match(text, /\/log does not open a block/, 'the refusal names the command')
@@ -1168,8 +1165,7 @@ test('#173 the refusal is exact: a real argument that merely mentions a tag stil
   // Trailing text with a tag INSIDE it, not as the whole of it.
   input.write('>implementer the seat is stuck <<HERE and I need help\n')
   await untilText('it to be taken as a message', out.text, /→ implementer|queued|stuck/)
-  input.end()
-  assert.equal(await running, 0)
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
 
   assert.doesNotMatch(out.text(), /does not open a block/, 'a real argument is not refused')
 })
@@ -1953,9 +1949,10 @@ test('a verdict withdrawn while the operator reads the pause is surfaced in the 
   await untilText('the run to resume itself', out.text, /resumed from turn_incomplete/)
 
   // Closing stdin rather than answering: there is nothing left to answer, and a `/continue`
-  // into a run that is no longer paused is a command with no pause to apply to.
+  // into a run that is no longer paused is a command with no pause to apply to. The run is torn
+  // down unfinished by it, which is a 1 (#461).
   input.end()
-  assert.equal(await running, 0)
+  assert.equal(await running, 1)
 })
 
 test('the console prints the targeting reading, and on truncated-only evidence it is INCONCLUSIVE', async (t) => {
@@ -2320,10 +2317,12 @@ process.exit(await runSession({ cwd: ${JSON.stringify(dir)}, goal: 'Keep the wor
 `,
   )
   // spawnSync rather than execFileSync, which returns stdout alone and surfaces stderr
-  // only when the command FAILS -- and this one succeeds. The whole defect is a successful
-  // run that printed something alarming.
+  // only when the command FAILS. The whole defect is what an otherwise ordinary run printed.
   const r = spawnSync(process.execPath, [driver], { cwd: dir, encoding: 'utf8', timeout: 60_000 })
-  assert.equal(r.status, 0, `a session outside a repository still runs:\n${r.stderr}`)
+  // 1 because the empty stdin is at EOF before the run can finish (#461); the ending is named so
+  // that a session REFUSED here, which also exits 1, is not mistaken for one that ran.
+  assert.equal(r.status, 1, `a session outside a repository still runs:\n${r.stderr}`)
+  assert.match(r.stdout, /stdin reached EOF while the run was still going/)
   assert.doesNotMatch(r.stderr, /not a git repository/i)
   assert.doesNotMatch(r.stdout, /not a git repository/i)
 })
@@ -5893,9 +5892,8 @@ test('any live seat is addressable by its own id, and a name no seat has is refu
     out.text,
   )
   // Closed HERE rather than left to `t.after`, so nothing about finishing this test depends on
-  // a hook running: the body closes stdin and waits for the exit code it asserts on.
-  input.end()
-  assert.equal(await running, 0)
+  // a hook running: the body closes stdin once the run is over and waits for the exit code.
+  assert.equal(await endAfterRunEnded(running, input, { text: out.text, dir }), 0)
 
   const text = out.text()
   // The refusal NAMES the seats that exist, which is the whole difference between a refusal
@@ -6814,7 +6812,7 @@ test('#252 a real fifo: held while the holder lives, closed the moment it dies',
     )
 
     const code = await running
-    assert.equal(code, 0, 'the run ends as it always did')
+    assert.equal(code, 1, 'a run torn down by its control channel is not a success (#461)')
     // The pre-existing ending, unchanged: the same warning #191 pins, printed for the same
     // reason. Nothing here waits for the record -- the reporting is a write on the same tick as
     // the listener that already existed.
