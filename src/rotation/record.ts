@@ -23,6 +23,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
 
 /**
  * How much a check's reproduction says about the transferred artifact.
@@ -65,8 +66,13 @@ export interface CheckResult {
   command: string
   /** As declared when the check was configured. Carried so acceptance need not re-derive it. */
   relevance: CheckRelevance
-  /** `null` when the command could not be launched at all. */
+  /**
+   * The raw status, kept for compatibility. `null` for several different endings, and 0 for a
+   * check that handled the timeout's SIGTERM and exited cleanly; `ending` tells them apart.
+   */
   exitCode: number | null
+  /** Always set by `runCheck`. Absent only on records written before it existed. */
+  ending?: CheckEnding
   /** Digest of normalized output. A weak signal on purpose — see `normalize`. */
   outputDigest: string
   /** Kept for the record, never compared: it is expected to differ every run. */
@@ -165,7 +171,7 @@ export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): Chec
     shell: true,
     encoding: 'utf8',
     timeout: timeoutMs,
-    maxBuffer: 32 * 1024 * 1024,
+    maxBuffer: MAX_CHECK_BUFFER,
   })
   return {
     command,
@@ -173,6 +179,7 @@ export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): Chec
     // A signalled or un-launchable command has no exit code, and recording 0 or 1 for it
     // would make an unrunnable check compare equal to a passing or failing one.
     exitCode: r.status,
+    ending: endingOf(r, timeoutMs),
     outputDigest: digest(normalize(`${r.stdout ?? ''}${r.stderr ?? ''}`)),
     durationMs: Date.now() - started,
   }
@@ -199,11 +206,44 @@ export function capture(opts: CaptureOptions): RepoRecord {
 }
 
 /**
+ * The ending to compare, or `undefined` when the record cannot say what it was.
+ *
+ * A record written before `ending` existed has only `exitCode`. A number is taken as a completed
+ * exit, which is how it was always read, and that is sometimes wrong: a check that handled the
+ * timeout's SIGTERM and exited 0 was recorded as 0, and nothing left in the record says it timed
+ * out. That evidence cannot be recovered here. `null` was several endings, so it is none of them.
+ */
+function recordedEnding(c: CheckResult): CheckEnding | undefined {
+  if (c.ending) return c.ending
+  return c.exitCode === null ? undefined : { kind: 'exited', code: c.exitCode }
+}
+
+function describeEnding(e: CheckEnding | undefined): string {
+  switch (e?.kind) {
+    case undefined:
+      return 'ending unknown'
+    case 'exited':
+      return `exited ${e.code}`
+    case 'timed_out':
+      return `timed out at its ${e.limitMs} ms limit`
+    case 'signalled':
+      return `was killed by ${e.signal}`
+    case 'output_overflow':
+      return `was stopped for printing more than ${e.limitBytes} bytes`
+    case 'not_launched':
+      return `could not be launched (${e.message})`
+  }
+}
+
+/**
  * What changed between the record and now.
  *
  * Empty means the observed state reproduces the recorded one. Anything `blocking` means
  * it does not, and a transfer accepted over it would be exactly the silent failure §7a's
  * step 6 exists to prevent.
+ *
+ * A check reproduces only if it ran to completion both times. Two timeouts are not a match: each
+ * says the check never answered, so there is no result for the second run to have reproduced.
  */
 export function compare(recorded: RepoRecord, observed: RepoRecord): Divergence[] {
   const out: Divergence[] = []
@@ -247,17 +287,25 @@ export function compare(recorded: RepoRecord, observed: RepoRecord): Divergence[
   for (const c of observed.checks) {
     const was = checksBefore.get(c.command)
     if (!was) continue
-    if (was.exitCode !== c.exitCode) {
+    const then = recordedEnding(was)
+    const now = recordedEnding(c)
+    if (then?.kind !== 'exited' || now?.kind !== 'exited') {
       out.push({
         severity: 'blocking',
         kind: 'check_exit_changed',
-        detail: `\`${c.command}\` exited ${was.exitCode} at handoff, ${c.exitCode} now`,
+        detail: `\`${c.command}\` did not run to completion both times: at handoff, ${describeEnding(then)}; now, ${describeEnding(now)}`,
+      })
+    } else if (then.code !== now.code) {
+      out.push({
+        severity: 'blocking',
+        kind: 'check_exit_changed',
+        detail: `\`${c.command}\` exited ${then.code} at handoff, ${now.code} now`,
       })
     } else if (was.outputDigest !== c.outputDigest) {
       out.push({
         severity: 'advisory',
         kind: 'check_output_changed',
-        detail: `\`${c.command}\` still exits ${c.exitCode} but its output differs; the digest is normalized, not exact`,
+        detail: `\`${c.command}\` still exits ${now.code} but its output differs; the digest is normalized, not exact`,
       })
     }
   }
