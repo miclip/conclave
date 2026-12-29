@@ -20,6 +20,7 @@ import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { FLAG_SURFACE, main } from '../../bin/conclave.ts'
 import { parseCheckTimeout } from '../config/cliFlags.ts'
+import type { RunReport } from './report.ts'
 import { formatSession, formatSessionJson } from '../workspace/sessionView.ts'
 import { readSession } from '../workspace/sessionRecord.ts'
 import { AgentRegistry } from '../registry/registry.ts'
@@ -87,6 +88,8 @@ interface Ran {
   repo: string
   code: number
   text: string
+  /** stdout alone: under `--json`, the document and nothing else. */
+  out: string
   created: string[]
   /** The `timeout` of every spawn of exactly `check`, in order. */
   timeouts: unknown[]
@@ -103,6 +106,7 @@ async function run(
   const repo = tempRepo(t)
   const created: string[] = []
   const said: string[] = []
+  const out: string[] = []
   const timeouts: unknown[] = []
   const input = new PassThrough()
   const before = process.cwd()
@@ -113,7 +117,11 @@ async function run(
     return (spawnSync as (...a: unknown[]) => unknown)(...args)
   }) as typeof spawnSync
   syncBuiltinESMExports()
-  console.log = console.error = (...a: unknown[]) => void said.push(a.map(String).join(' '))
+  console.error = (...a: unknown[]) => void said.push(a.map(String).join(' '))
+  console.log = (...a: unknown[]) => {
+    out.push(a.map(String).join(' '))
+    said.push(out.at(-1)!)
+  }
   try {
     process.chdir(repo)
     const running = main(
@@ -132,7 +140,7 @@ async function run(
       endAfterRunEnded(running, input, { text: () => said.join('\n'), dir: repo }),
       rotating?.drive(input, () => said.join('\n')),
     ])
-    return { repo, code, text: said.join('\n'), created, timeouts }
+    return { repo, code, text: said.join('\n'), out: out.join('\n'), created, timeouts }
   } finally {
     process.chdir(before)
     console.log = log
@@ -231,6 +239,39 @@ for (const front of FRONTS) {
     }
   })
 }
+
+for (const [flags, expected] of [
+  [[], { configuredMs: null, effectiveMs: 600_000 }],
+  [['--check-timeout', '1200.5'], { configuredMs: 1_200_500, effectiveMs: 1_200_500 }],
+] as const) {
+  for (const check of ['exit 0', '']) {
+    const name = `${flags.join(' ') || 'no limit typed'}, ${check ? 'with checks' : 'without checks'}`
+    test(`relay --json reports the check limit its dry run promised: ${name}`, { timeout: 60_000 }, async (t) => {
+      const plan = await run(t, 'relay', check, [...flags, '--json', '--dry-run'])
+      const real = await run(t, 'relay', check, [...flags, '--json'])
+      assert.equal(plan.code, 0, plan.text)
+      assert.equal(real.code, 0, real.text)
+      const report = JSON.parse(real.out) as RunReport
+      assert.deepEqual(report.checkTimeout, JSON.parse(plan.out).checkTimeout)
+      // Named as well as compared, so the two cannot agree by both losing the field.
+      assert.deepEqual(report.checkTimeout, expected)
+      // And the limit reported is the one the checks ran under, when there were any.
+      assert.deepEqual([...new Set(real.timeouts)], check ? [expected.effectiveMs] : [])
+    })
+  }
+}
+
+test('a report written before checkTimeout existed is still a RunReport of the same schema', { timeout: 60_000 }, async (t) => {
+  const r = await run(t, 'relay', 'exit 0', ['--json'])
+  const { checkTimeout, ...rest } = JSON.parse(r.out) as RunReport
+  assert.ok(checkTimeout, 'a current report carries the field, so removing it makes an older one')
+  // The assignment is half the test, and `npm run typecheck` is what runs it: it stops compiling
+  // if the field becomes required, which would tell a reader that every report on disk has it.
+  const older: RunReport = rest
+  assert.equal(older.checkTimeout, undefined)
+  // Literal, not REPORT_SCHEMA: older reports say 1, and an additive field must not change that.
+  assert.equal(older.schema, 1)
+})
 
 for (const [flags, ms] of [
   [[], 600_000],

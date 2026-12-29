@@ -97,7 +97,7 @@ export const CITED: Record<string, string> = {
   // same file, and are pinned against the merged tree rather than against either side of it.
   'bin/conclave.ts:1501': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
   'bin/conclave.ts:2643-2645': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
-  'bin/conclave.ts:2751': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build })',
+  'bin/conclave.ts:2751': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms })',
   // One flag for every implementer seat, which is the RUN-WIDE half of the launch args. The
   // per-seat half is no longer missing (#77): it rides inside each `--implementers` entry and
   // is appended after this, so a seat's own spelling wins. This citation still pins what it
@@ -240,7 +240,7 @@ export const CITED: Record<string, string> = {
   'src/adapters/claude.ts:1750-1754': 'this.#view = new TranscriptSessionView({',
   'src/relay/relay.ts:2846':
     'const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }',
-  'src/relay/report.ts:311-321': 'const snap = await p.session.snapshot()',
+  'src/relay/report.ts:330-340': 'const snap = await p.session.snapshot()',
   // The two console lines the #171 sequence test says it is not going around: the operator's
   // reply at a pause, and `>advisor <text>`. The claim they support is that the test drives the
   // same call the front end makes, so a pin on the call itself is the whole point.
