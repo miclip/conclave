@@ -5,12 +5,13 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 import {
   IDLE_CPU_PERCENT,
   PS_TIMEOUT_MS,
@@ -268,6 +269,34 @@ test('the pause menu offers `wait` on every reading that saw CPU, mixed included
 })
 
 /**
+ * The bound on one precondition poll. `waitFor` cannot fire while a synchronous read holds the
+ * event loop, so a hung `pgrep` or `ps` has to be cut off from inside. SIGKILL for the reason
+ * `PS_TIMEOUT_MS` gives. A read cut off here is "not yet", and `waitFor` decides when that is never.
+ */
+const POLL_READ = { encoding: 'utf8', timeout: 1_000, killSignal: 'SIGKILL' } as const
+
+/** Whether a poll was killed at its own timeout, as opposed to failing some other way. */
+const timedOut = (r: { error?: Error | undefined }): boolean =>
+  (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT'
+
+/** The direct children of `pid`, by `pgrep` -- deliberately not by the walk under test. */
+function childPidsOf(pid: number): number[] {
+  const r = spawnSync('pgrep', ['-P', String(pid)], POLL_READ)
+  if (r.status === 1 || timedOut(r)) return []
+  assert.equal(r.status, 0, `pgrep -P ${pid} failed: ${r.error ?? r.stderr}`)
+  return r.stdout.split('\n').filter(Boolean).map(Number)
+}
+
+/** One pid's own %cpu, or NaN if `ps` did not give one. */
+function ownCpu(pid: number): number {
+  const r = spawnSync('ps', ['-o', '%cpu=', '-p', String(pid)], {
+    ...POLL_READ,
+    env: { ...process.env, LC_ALL: 'C' },
+  })
+  return r.status === 0 ? Number.parseFloat(r.stdout) : NaN
+}
+
+/**
  * A quiet parent in front of a spinning descendant, with real processes.
  *
  * The whole of #111 in one shape: `sh` waiting on a background `sh` that is burning a core is
@@ -289,8 +318,19 @@ test('a quiet parent with a working descendant is reported as working, not as id
   })
   const pid = parent.pid!
   try {
-    // Aged before measuring, for the reason the first test in this file explains at length.
-    await new Promise((r) => setTimeout(r, 1_500))
+    // The two preconditions, waited for rather than slept towards (#460). Neither goes through
+    // the production walk: if the spinner exists and the walk does not find it, that has to
+    // fail below as a finding rather than here as a timeout.
+    await waitFor(() => childPidsOf(pid).length > 0, {
+      within: 10_000,
+      describe: `the spinner's pid to appear under parent pid ${pid}`,
+    })
+    // The parent's startup cost is measured against a very short elapsed time, as the first
+    // test in this file explains. It does nothing but wait from here, so once quiet it stays so.
+    await waitFor(() => ownCpu(pid) < IDLE_CPU_PERCENT, {
+      within: 10_000,
+      describe: `the waiting parent pid ${pid} to read below ${IDLE_CPU_PERCENT}% cpu`,
+    })
     const l = await sampleLiveness(pid, { samples: 3, everyMs: 250 })
     assert.equal(l.presence, 'present')
     assert.ok(
@@ -302,12 +342,10 @@ test('a quiet parent with a working descendant is reported as working, not as id
       l.workingDescendants >= 1,
       `the spinner must count as working; saw ${l.workingDescendants} of ${l.descendants}`,
     )
-    assert.ok(
-      l.samples.every((c) => c >= 3),
-      `the tree aggregate must carry the spinner; saw ${l.samples}`,
-    )
+    // NOT asserted: that every sample is high, or that the reading is exactly `working`. A
+    // spinner the scheduler has barely run reads 0 in the first snapshot, and `mixed` is then
+    // the correct reading of it. That shape is pinned with fixed numbers in the next test.
     assert.equal(l.idle, false, 'a seat with a busy grandchild is not an idle seat')
-    assert.equal(readingOf(l), 'working')
     // And the operator's line leads with the fact they were running `pgrep` to get.
     const line = describeLiveness(l, 3)
     assert.match(line, /child pid \d+ quiet, \d+ descendants? working \(cpu /)
@@ -321,6 +359,34 @@ test('a quiet parent with a working descendant is reported as working, not as id
       parent.kill('SIGKILL')
     }
   }
+})
+
+test('the gap from #460 is mixed, not idle, and still offers `wait`', () => {
+  // The numbers verbatim from the CI failure, fixed here so that no scheduler has to produce them.
+  const GAP = [0, 82.3, 86.1]
+
+  // As it was reported: a quiet parent, with the spinner missing from or at zero in the first
+  // snapshot. The HEAD is the descendant phrase, so this half says nothing about `bursts`.
+  const shelledOut = reading(GAP, {
+    selfSamples: [0, 0, 0],
+    busiestDescendant: GAP,
+    descendants: 1,
+    workingDescendants: 1,
+  })
+  assert.equal(readingOf(shelledOut), 'mixed')
+  assert.equal(shelledOut.idle, false)
+  const led = describeLiveness(shelledOut, 3)
+  assert.match(led, /quiet, 1 descendant working \(cpu /)
+  assert.match(led, /1 below 3% and 2 at or above/)
+  assert.equal(reportsChildOnCpu(led), true, 'a gap in the descendant must not take `wait` away')
+
+  // The same gap on the pid itself, which is the shape that IS worded as bursts.
+  const own = reading(GAP)
+  assert.equal(readingOf(own), 'mixed')
+  assert.equal(own.idle, false)
+  const bursts = describeLiveness(own, 3)
+  assert.match(bursts, /is working in bursts \(cpu /)
+  assert.equal(reportsChildOnCpu(bursts), true, 'a gap in the pid must not take `wait` away')
 })
 
 test('the walk reaches a grandchild, and a table that appears to loop does not loop it', () => {
