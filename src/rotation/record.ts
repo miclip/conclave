@@ -12,8 +12,8 @@
  * authority table is the reason for the split — the arbiter owns checkable facts, and
  * neither participant is asked to vouch for these.
  *
- * Divergences are graded rather than boolean. An exit code that changed means the
- * repository no longer does what was recorded and the transfer must not proceed. Output
+ * Divergences are graded rather than boolean. A `required` check whose exit code changed means
+ * the repository no longer does what was recorded and the transfer must not proceed. Output
  * that differs while the exit code holds usually means a timing line moved, and treating
  * that as failure would make rotation refuse to work for no reason — so it is reported,
  * caveated, and left to the caller.
@@ -218,6 +218,24 @@ function recordedEnding(c: CheckResult): CheckEnding | undefined {
   return c.exitCode === null ? undefined : { kind: 'exited', code: c.exitCode }
 }
 
+/**
+ * What each recorded command is allowed to decide, as declared at handoff.
+ *
+ * One command can be configured under two relevances. The strictest declaration wins, because a
+ * second, looser mention must not ungate a check that was also asked for as a gate. A record
+ * without the field predates it, when every check was `required`.
+ */
+function recordedRelevance(checks: CheckResult[]): Map<string, CheckRelevance> {
+  const strictness: CheckRelevance[] = ['unrelated', 'informational', 'required']
+  const out = new Map<string, CheckRelevance>()
+  for (const c of checks) {
+    const declared = (c.relevance as CheckRelevance | undefined) ?? 'required'
+    const held = out.get(c.command)
+    if (held === undefined || strictness.indexOf(declared) > strictness.indexOf(held)) out.set(c.command, declared)
+  }
+  return out
+}
+
 function describeEnding(e: CheckEnding | undefined): string {
   switch (e?.kind) {
     case undefined:
@@ -244,6 +262,10 @@ function describeEnding(e: CheckEnding | undefined): string {
  *
  * A check reproduces only if it ran to completion both times. Two timeouts are not a match: each
  * says the check never answered, so there is no result for the second run to have reproduced.
+ *
+ * Whether that blocks is the RECORDED relevance's to say, not the observed one's: the handoff is
+ * what the transfer is held to. Only `required` blocks; the others are reported, and labelled so
+ * a reader can see why they did not.
  */
 export function compare(recorded: RepoRecord, observed: RepoRecord): Divergence[] {
   const out: Divergence[] = []
@@ -284,6 +306,11 @@ export function compare(recorded: RepoRecord, observed: RepoRecord): Divergence[
   }
 
   const checksBefore = new Map(recorded.checks.map((c) => [c.command, c]))
+  const relevance = recordedRelevance(recorded.checks)
+  const severityOf = (command: string): DivergenceSeverity =>
+    relevance.get(command) === 'required' ? 'blocking' : 'advisory'
+  const label = (command: string): string =>
+    relevance.get(command) === 'required' ? '' : ` [${relevance.get(command)}]`
   for (const c of observed.checks) {
     const was = checksBefore.get(c.command)
     if (!was) continue
@@ -291,27 +318,31 @@ export function compare(recorded: RepoRecord, observed: RepoRecord): Divergence[
     const now = recordedEnding(c)
     if (then?.kind !== 'exited' || now?.kind !== 'exited') {
       out.push({
-        severity: 'blocking',
+        severity: severityOf(c.command),
         kind: 'check_exit_changed',
-        detail: `\`${c.command}\` did not run to completion both times: at handoff, ${describeEnding(then)}; now, ${describeEnding(now)}`,
+        detail: `\`${c.command}\` did not run to completion both times: at handoff, ${describeEnding(then)}; now, ${describeEnding(now)}${label(c.command)}`,
       })
     } else if (then.code !== now.code) {
       out.push({
-        severity: 'blocking',
+        severity: severityOf(c.command),
         kind: 'check_exit_changed',
-        detail: `\`${c.command}\` exited ${then.code} at handoff, ${now.code} now`,
+        detail: `\`${c.command}\` exited ${then.code} at handoff, ${now.code} now${label(c.command)}`,
       })
     } else if (was.outputDigest !== c.outputDigest) {
       out.push({
         severity: 'advisory',
         kind: 'check_output_changed',
-        detail: `\`${c.command}\` still exits ${now.code} but its output differs; the digest is normalized, not exact`,
+        detail: `\`${c.command}\` still exits ${now.code} but its output differs; the digest is normalized, not exact${label(c.command)}`,
       })
     }
   }
   for (const command of checksBefore.keys()) {
     if (!observed.checks.some((c) => c.command === command)) {
-      out.push({ severity: 'blocking', kind: 'check_missing', detail: `\`${command}\` was recorded but not re-run` })
+      out.push({
+        severity: severityOf(command),
+        kind: 'check_missing',
+        detail: `\`${command}\` was recorded but not re-run${label(command)}`,
+      })
     }
   }
 

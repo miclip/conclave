@@ -148,7 +148,7 @@ export interface Acceptance {
    */
   advisoryMismatches: string[]
   /**
-   * Checks that were failing when the handoff was recorded and are failing still.
+   * Checks that failed when the handoff was recorded and fail with the same exit code now.
    *
    * NOT a divergence, and deliberately not blocking: a check that exits the same way
    * before and after is exactly what a reproduced state looks like. Rotation verifies
@@ -629,9 +629,13 @@ export async function rotate(opts: {
       }
     }
 
-    const carriedFailures = observed.checks.filter(
-      (c) => c.exitCode !== 0 && handoff.record.checks.find((r) => r.command === c.command)?.exitCode !== 0,
-    )
+    // The SAME completed failure on both sides. An advisory check can now reach the commit having
+    // timed out twice or exited 1 then 3; neither "exits N, as it did at handoff", which is what
+    // every reader of this list says, and both are already in `divergences`.
+    const carriedFailures = observed.checks.filter((c) => {
+      const was = handoff.record.checks.find((r) => r.command === c.command)?.ending
+      return c.ending?.kind === 'exited' && c.ending.code !== 0 && was?.kind === 'exited' && was.code === c.ending.code
+    })
     const acceptance: Acceptance = {
       observed,
       divergences,
