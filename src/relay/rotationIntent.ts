@@ -115,7 +115,7 @@ export interface RotationRecord {
  * relay can call `rotateSeat` with no run in flight, and that is the plainest possible case of
  * an operator arriving with their own reason.
  */
-export function rotationIntentFor(pause: RunPause | undefined, seatId: string): RotationIntent {
+export function rotationIntentFor(pause: Pick<RunPause, 'reason' | 'resolution'> | undefined, seatId: string): RotationIntent {
   if (pause?.reason !== 'rotation_candidate') return 'operator_requested'
   const scope = pause.resolution.scope
   return scope.kind === 'participant' && scope.participantId === seatId
@@ -135,6 +135,6 @@ export function rotationIntentFor(pause: RunPause | undefined, seatId: string): 
  * A predicate rather than a check inside the rotation, so a front end can ask BEFORE it starts a
  * transaction it would have to abandon. The console prompts on it; the handle throws on it.
  */
-export function requiresStatedReason(pause: RunPause | undefined, seatId: string): boolean {
+export function requiresStatedReason(pause: Pick<RunPause, 'reason' | 'resolution'> | undefined, seatId: string): boolean {
   return rotationIntentFor(pause, seatId) !== 'candidate_accepted'
 }

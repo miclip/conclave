@@ -157,6 +157,55 @@ export type PauseReason =
 export type PauseOption = 'continue' | 'wait' | 'rotate' | 'constrain' | 'abort'
 
 /**
+ * What an operator types to take an option.
+ *
+ * `options` names what may be done and not how, and one of its names is not a command: a run is
+ * constrained by typing at it. The console knew that and `status --json` did not say it (#467),
+ * so a driver reading the list literally went looking for a `/constrain`.
+ *
+ *   - `command`: a slash command, spelled as it is typed. `argument` is text that has to follow
+ *     it for the command to act; without one, the command works bare. Optional arguments
+ *     (`/wait` minutes, a message after `/continue`) are not listed. Only `/rotate` ever has
+ *     one, and not at every pause: a rotation the operator chose must say why, and accepting a
+ *     rotation candidate must not, because the record then carries the proxy's words (#75).
+ *   - `message`: any text with no `/command` or `>seat` prefix. `resumes` is there because a
+ *     message at a pause ANSWERS it: the text is delivered and the run continues, under the same
+ *     mid-turn guard as `/continue`.
+ */
+export type OptionInvocation =
+  | { kind: 'command'; command: `/${string}`; argument?: { name: 'reason'; required: true } }
+  | { kind: 'message'; prefixed: false; resumes: true }
+
+const OPTION_INVOCATION: Record<PauseOption, OptionInvocation> = {
+  continue: { kind: 'command', command: '/continue' },
+  wait: { kind: 'command', command: '/wait' },
+  rotate: { kind: 'command', command: '/rotate' },
+  constrain: { kind: 'message', prefixed: false, resumes: true },
+  abort: { kind: 'command', command: '/abort' },
+}
+
+/**
+ * The invocation of each option offered, and of no other. Copies, so a record owns its own.
+ *
+ * `rotateNeedsReason` is the handle's `rotationNeedsReason()`, which is also what makes the
+ * console ask for one, so what is advertised and what is enforced are the same answer.
+ */
+export function invocationsOf(
+  options: readonly PauseOption[],
+  rotateNeedsReason: boolean,
+): RunPause['optionInvocations'] {
+  return Object.fromEntries(
+    options.map((o) => [
+      o,
+      {
+        ...OPTION_INVOCATION[o],
+        ...(o === 'rotate' && rotateNeedsReason ? { argument: { name: 'reason', required: true } } : {}),
+      },
+    ]),
+  )
+}
+
+/**
  * The claim a pause was raised on, withdrawn by the system after the fact.
  *
  * A pause is an ASSERTION the orchestrator makes to a human, and the evidence model is
@@ -436,6 +485,13 @@ export interface RunPause {
    */
   evidence: string[]
   options: PauseOption[]
+  /**
+   * How each entry of `options` is taken, keyed by it. See `OptionInvocation`.
+   *
+   * Derived from `options` by `invocationsOf`, never written by hand: `pauseAt` sets it, and
+   * whatever changes `options` on a live pause calls `RunHandle.refreshInvocations`.
+   */
+  optionInvocations: Partial<Record<PauseOption, OptionInvocation>>
   /** Present only on `authority_conflict`: both sides, so the human can adjudicate. */
   conflict?: AuthorityConflict | undefined
   /**
@@ -501,6 +557,9 @@ export interface RunPause {
   atSeq: number
   at: number
 }
+
+/** A pause as its raiser states it. `pauseAt` supplies the rest. */
+export type PauseRequest = Omit<RunPause, 'at' | 'optionInvocations'>
 
 export interface RunOutcome {
   reason: RunReason
@@ -957,8 +1016,19 @@ export class RunHandle {
    * a seat to say the borrowed words were about.
    */
   rotationNeedsReason(): boolean {
+    return this.#needsReason(this.#pause)
+  }
+
+  #needsReason(pause: Pick<RunPause, 'reason' | 'resolution'> | undefined): boolean {
     const target = this.#control.rotationTarget()
-    return target === undefined || requiresStatedReason(this.#pause, target)
+    return target === undefined || requiresStatedReason(pause, target)
+  }
+
+  /** Bring `optionInvocations` back into step after `options` changed on the pause in place. */
+  refreshInvocations(): void {
+    if (this.#pause) {
+      this.#pause.optionInvocations = invocationsOf(this.#pause.options, this.rotationNeedsReason())
+    }
   }
 
   /**
@@ -1112,7 +1182,7 @@ export class RunHandle {
    * Widening `Decision` with a third variant would have done the same job and cost more: every
    * front end that switches on a decision would have to handle a case that is not one.
    */
-  pauseAt(pause: Omit<RunPause, 'at'>): Promise<Decision | undefined> {
+  pauseAt(pause: PauseRequest): Promise<Decision | undefined> {
     // ENDED IS TERMINAL, and this is the line that makes it so.
     //
     // The loop is not stopped by `settle()`, only unblocked by it. `relay.stop()` can settle a
@@ -1130,7 +1200,11 @@ export class RunHandle {
     // with an absent decision. Nothing is installed and nothing is notified, so a handle that has
     // ended cannot be observed as anything else afterwards.
     if (this.#state === 'ended') return Promise.resolve(undefined)
-    const full = { ...pause, at: Date.now() }
+    const full: RunPause = {
+      ...pause,
+      optionInvocations: invocationsOf(pause.options, this.#needsReason(pause)),
+      at: Date.now(),
+    }
     // The suspension starts HERE, at the same instant the state flips, and on the ledger's own
     // clock rather than on `full.at` -- the pause is a document with a wall-clock timestamp on
     // it, and the two only have to agree in production. Nothing between this line and the

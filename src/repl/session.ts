@@ -718,7 +718,11 @@ function renderPause(p: RunPause, width: number): string {
   if (p.superseded) lines.push('', `  ${yellow('~')} ${p.superseded.note}`)
   // `constrain` is not a command — you constrain by typing. Offering it as one sent people
   // looking for a slash command that does not exist. Typed anyway, `/constrain` says so.
-  const commands = p.options.filter((o) => o !== 'constrain').map((o) => `/${o}`)
+  // Read off the pause rather than spelled here, so this menu and the JSON cannot disagree (#467).
+  const commands = p.options.flatMap((o) => {
+    const how = p.optionInvocations[o]
+    return how?.kind === 'command' ? [how.command] : []
+  })
   // None of the message forms below exists at this pause, so none is described (#563).
   if (p.modelRefusal) {
     lines.push('', `  ${dim(commands.join('   '))}   ${dim('— the only way out of this pause; messages are refused, not queued')}`, '')
@@ -782,7 +786,7 @@ function renderPause(p: RunPause, width: number): string {
  *
  * This used to read `pause.verdictOf.participant` instead, and that field is narrower than it
  * looks: it is set at exactly two halt sites, both `turn_incomplete`
-  * (`src/relay/relay.ts:8930` and `src/relay/relay.ts:9784`). So FOUR of the five seat-scoped
+  * (`src/relay/relay.ts:8932` and `src/relay/relay.ts:9786`). So FOUR of the five seat-scoped
  * reasons -- `rotation_candidate`, `implementer_unanswered`, `merge_blocked`, `review_blocked`
  * -- named a seat in their scope and were sampled by rank anyway, because the field the guard
  * read was empty. The scope is the field that is always populated, which is the other half of
@@ -796,16 +800,16 @@ function renderPause(p: RunPause, width: number): string {
  * pause never mentioned. The rank fallback's own comment argued it was right "only because
  * there is one of them", which is an argument for deriving the seat from the pause instead of
  * from a rank. Worse than useless on one of them: resuming an `advisor_escalated` pause sends
-  * to the ADVISOR (`src/relay/relay.ts:9364`), so the fallback measured children that were not
+  * to the ADVISOR (`src/relay/relay.ts:9366`), so the fallback measured children that were not
  * about to be sent to at all.
  *
  * What that gives up, stated rather than discovered: the `advisor_escalated` halt raised when a
-  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9702`) is
+  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9704`) is
  * conclave-scoped by design -- "the reason names who is being asked to take it, and the scope
  * follows the reason" -- yet the thing an operator wants to know there is whether THAT seat's
  * child is still writing. Under the rank fallback that seat was sampled at N=1 by coincidence
  * of being the only implementer. It is not sampled now. The pause still carries its own
-  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9713`), which is what the operator
+  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9715`), which is what the operator
  * reads;
  * what is gone is a refusal derived from a rank scan. Narrowing that halt's scope, if the
  * refusal is wanted back, is a change to the halt site rather than to this guard.
@@ -2899,7 +2903,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2952`, `src/repl/session.ts:2989`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2956`, `src/repl/session.ts:2993`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the

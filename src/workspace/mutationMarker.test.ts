@@ -465,6 +465,106 @@ test('#390 `mutations begin` over an orphaned backup exits 1, names both files, 
 })
 
 /**
+ * Every line conclave itself wrote to stderr, whole. Node 24.0.2, the oldest version CI runs,
+ * puts an ExperimentalWarning about type stripping there first, and that is not ours to pin.
+ */
+function diagnostics(stderr: string): string[] {
+  return stderr.split('\n').filter((line) => line.startsWith('conclave: '))
+}
+
+/**
+ * Two files, `f.ts` begun and then mutated, `g.ts` never begun, and a snapshot of every byte a
+ * verb could touch: both files and the whole bookkeeping directory, by name and content.
+ */
+function begunRepo(t: TestContext) {
+  const { dir, run } = cliRepo(t)
+  writeFileSync(join(dir, 'g.ts'), 'other\n')
+  assert.equal(run('begin', 'f.ts').status, 0)
+  writeFileSync(join(dir, 'f.ts'), 'MUTANT\n')
+  const snapshot = () => ({
+    files: ['f.ts', 'g.ts'].map((f) => readFileSync(join(dir, f), 'utf8')),
+    markers: readdirSync(mutationsDir(dir))
+      .sort()
+      .map((f) => [f, readFileSync(join(mutationsDir(dir), f), 'utf8')]),
+  })
+  return { dir, run, snapshot }
+}
+
+for (const [order, args] of [
+  ['path first', ['f.ts', '--note', 'g.ts']],
+  ['note first', ['--note', 'g.ts', 'f.ts']],
+] as const) {
+  test(`#516 \`mutations begin\` records the path and the note, ${order}`, (t) => {
+    // The note names a real file, so a parser that took it for the path would succeed quietly.
+    const { dir, run } = cliRepo(t)
+    writeFileSync(join(dir, 'g.ts'), 'other\n')
+    const r = run('begin', ...args)
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(
+      outstanding(dir).mutations.map((m) => [m.marker.path, m.marker.note]),
+      [['f.ts', 'g.ts']],
+    )
+  })
+}
+
+for (const action of ['begin', 'end', 'restore']) {
+  test(`#516 \`mutations ${action}\` with a note and no path refuses, even when the note names a file`, (t) => {
+    const { run, snapshot } = begunRepo(t)
+    const before = snapshot()
+    // `f.ts` has a marker and `g.ts` does not, so whichever file this verb would act on if it
+    // took the note for the path is one of them.
+    for (const args of [[], ['--note', 'x'], ['--note', 'f.ts'], ['--note', 'g.ts']]) {
+      const r = run(action, ...args)
+      assert.equal(r.status, 1, args.join(' '))
+      assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action} needs a path`], args.join(' '))
+      assert.equal(r.stdout, '')
+      assert.deepEqual(snapshot(), before, `${args.join(' ')} touched nothing`)
+    }
+  })
+
+  test(`#516 \`mutations ${action}\` does not take a flag-shaped argument for the path`, (t) => {
+    // Both are real files, so taking either for the path would act on it: `-x` is begun and
+    // mutated, for `end` and `restore`, and `-y` has no marker, for `begin`.
+    const { dir, run, snapshot } = begunRepo(t)
+    writeFileSync(join(dir, '-x'), 'dash\n')
+    writeFileSync(join(dir, '-y'), 'dash\n')
+    assert.equal(run('begin', './-x').status, 0, 'a dashed name is still reachable as ./-x')
+    assert.ok(outstanding(dir).mutations.some((m) => m.marker.path === '-x'))
+    writeFileSync(join(dir, '-x'), 'MUTANT\n')
+    const dashed = () => ['-x', '-y'].map((f) => readFileSync(join(dir, f), 'utf8'))
+    const before = [snapshot(), dashed()]
+    for (const args of [['-x'], ['-y'], ['--note', 'why', '-x'], ['-y', '--note', 'why']]) {
+      const r = run(action, ...args)
+      assert.equal(r.status, 1, args.join(' '))
+      assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action} needs a path`], args.join(' '))
+      assert.equal(r.stdout, '')
+      assert.deepEqual([snapshot(), dashed()], before, `${args.join(' ')} touched nothing`)
+    }
+  })
+
+  test(`#516 \`mutations ${action}\` refuses a --note with no value before touching anything`, (t) => {
+    const { run, snapshot } = begunRepo(t)
+    const before = snapshot()
+    // `g.ts` is what `begin` could record and `f.ts` is what `end` and `restore` could act on.
+    for (const path of ['f.ts', 'g.ts']) {
+      for (const args of [[path, '--note'], ['--note', '--force', path], ['--note', '-x', path]]) {
+        const r = run(action, ...args)
+        assert.equal(r.status, 1, args.join(' '))
+        assert.deepEqual(diagnostics(r.stderr), [`conclave: mutations ${action}: --note needs a value`], args.join(' '))
+        assert.equal(r.stdout, '')
+        assert.deepEqual(snapshot(), before, `${args.join(' ')} touched nothing`)
+      }
+    }
+  })
+}
+
+test('#516 the help shows that begin, end and restore each take a path', () => {
+  const cli = join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts')
+  const r = spawnSync(process.execPath, [cli, 'help'], { encoding: 'utf8', timeout: 60_000 })
+  assert.match(r.stdout, /^ {2}mutations +\[begin <path> \[--note "\.\.\."\] \| end <path> \| restore <path>\]$/m)
+})
+
+/**
  * A same-path marker that does not parse, with its `.orig` and a mutated target beside it.
  * Returns everything a verb could touch, as bytes, so a test can prove it touched none of it.
  */

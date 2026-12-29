@@ -1451,7 +1451,7 @@ function runHandle(): RunHandle {
 
 const verdictOf = (participant: string, endSeq: number) => ({ participant, endSeq })
 
-function pauseShape(participant: string, endSeq: number): Omit<import('./run.ts').RunPause, 'at'> {
+function pauseShape(participant: string, endSeq: number): import('./run.ts').PauseRequest {
   return {
     reason: 'turn_incomplete',
     // Computed, exactly as the relay computes it. A literal here would be a second opinion
@@ -1706,7 +1706,7 @@ function spyingHandle(target: string | undefined): { run: RunHandle; reasons: st
 }
 
 /** The pause the degradation proxy raises, about `participant`. */
-function candidatePause(participant: string): Omit<import('./run.ts').RunPause, 'at'> {
+function candidatePause(participant: string): import('./run.ts').PauseRequest {
   return {
     reason: 'rotation_candidate',
     resolution: resolutionFor({ reason: 'rotation_candidate', participant }, { rotationArmed: true }),
@@ -1905,4 +1905,23 @@ test('#227 the log says the run resumed itself, and that nobody decided it', asy
   assert.ok(resumed > withdrawn, `and the resume follows that:\n${notes.join('\n')}`)
   assert.match(notes[resumed]!, /Nobody decided this/, 'said plainly, so it is not read as a human choice')
   await run.abort()
+})
+
+test('refreshing the invocations after `wait` moves keeps the reason /rotate asks for (#467)', async () => {
+  const { run } = spyingHandle('implementer')
+  const decision = run.pauseAt({ ...pauseShape('implementer', 1), options: ['continue', 'rotate', 'abort'] })
+  const rotate = { kind: 'command', command: '/rotate', argument: { name: 'reason', required: true } }
+  assert.deepEqual(run.pause!.optionInvocations.rotate, rotate)
+
+  run.pause!.options.splice(1, 0, 'wait')
+  run.refreshInvocations()
+  assert.deepEqual(run.pause!.optionInvocations, {
+    continue: { kind: 'command', command: '/continue' },
+    wait: { kind: 'command', command: '/wait' },
+    rotate,
+    abort: { kind: 'command', command: '/abort' },
+  })
+
+  await run.continue()
+  await decision
 })

@@ -147,6 +147,12 @@ async function paused(run: RunHandle): Promise<RunPause> {
   return (s as { pause: RunPause }).pause
 }
 
+/** Abort is the only option, and the only one a reader of the JSON is told how to take (#467). */
+function assertAbortOnly(pause: RunPause): void {
+  assert.deepEqual(pause.options, ['abort'])
+  assert.deepEqual(pause.optionInvocations, { abort: { kind: 'command', command: '/abort' } })
+}
+
 const FIRST = { advisor: 0, implementer: 1 }
 
 for (const seat of ['advisor', 'implementer'] as const) {
@@ -155,7 +161,7 @@ for (const seat of ['advisor', 'implementer'] as const) {
     const pause = await paused(relay.start('Do the work.'))
 
     assert.equal(pause.reason, 'turn_incomplete')
-    assert.deepEqual(pause.options, ['abort'])
+    assertAbortOnly(pause)
     assert.deepEqual(pause.modelRefusal, { ...CODES, participant: seat, model: `old-${seat}` })
     assert.match(pause.detail, new RegExp(`refused ${seat}'s turn because its model \`old-${seat}\` is not available`))
     assert.ok(
@@ -229,8 +235,21 @@ for (const seat of ['advisor', 'implementer'] as const) {
     // Past another refresh: the child still reads as working, which is what puts `wait` back.
     const seen = pause.liveness!.refreshes
     while (pause.liveness!.refreshes < seen + 2) await new Promise((r) => setTimeout(r, 5))
-    assert.deepEqual(pause.options, ['abort'])
+    assertAbortOnly(pause)
     await assert.rejects(run.continue(), /nothing was sent or queued/)
+  })
+
+  test(`${seat}: a refusal that replaces a deadline pause leaves only abort described, before any refresh (#467)`, async (t) => {
+    // The liveness refresh also brings the invocations into step, so it would hide a replacement
+    // that did not. At its default interval it does not run inside this test.
+    const { relay, failing } = await start(t, seat, { [FIRST[seat]]: TIMED_OUT })
+    const pause = await paused(relay.start('Do the work.'))
+    assert.ok(pause.optionInvocations.continue && pause.optionInvocations.wait, 'the premise: there was more to withdraw')
+
+    failing.lateSignal(REFUSED)
+    while (!pause.superseded?.verdict) await new Promise((r) => setTimeout(r, 5))
+    assert.equal(pause.liveness!.refreshes, 0, 'the premise: nothing has refreshed since')
+    assertAbortOnly(pause)
   })
 }
 
@@ -248,7 +267,7 @@ for (const [seat, briefed] of [
     const { relay, sessions } = await start(t, seat, { 0: REFUSED }, { reviewer: REVIEWER })
     const run = relay.start('Do the work.')
     const pause = await paused(run)
-    assert.deepEqual(pause.options, ['abort'])
+    assertAbortOnly(pause)
     assert.equal(pause.modelRefusal?.participant, seat)
     assert.match(pause.detail, new RegExp(`--${seat}-args "-m <model>"$`))
     await assert.rejects(run.continue(), /nothing was sent or queued/)
@@ -297,7 +316,7 @@ test('a refusal that replaces a deadline while the pause is being assembled is t
   failing = s.failing
   const pause = await paused(s.relay.start('Do the work.'))
   assert.ok(signalled, 'precondition: the refusal arrived during the reading')
-  assert.deepEqual(pause.options, ['abort'])
+  assertAbortOnly(pause)
   assert.ok(pause.evidence.some((e) => e.includes('model_not_found')), 'with the evidence for it')
 })
 
