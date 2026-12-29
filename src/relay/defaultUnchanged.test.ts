@@ -1837,7 +1837,8 @@ const DECLARED: Record<string, string> = {
     'THE LIMIT IS ALSO REPORTED, set or not, because nothing said there was one: a `check:` line ' +
     'in both launch banners and both dry-run plans, `checkTimeout = {configuredMs, effectiveMs}` ' +
     'in the JSON plan, and the same object in `participants[].rotation`, null when no rotation ' +
-    'is configured. Additive in every case.',
+    'is configured. The run report carries it too, at its root beside `deadlines` and on every ' +
+    'run including one with no checks (#465). Additive in every case.',
   '--goal-file on both front-ends':
     'The optional flag surface grows by one on each command: --goal-file <path>, which reads ' +
     'the goal out of a file instead of out of the argv. Valued and optional on both, with no ' +
@@ -3167,7 +3168,10 @@ test('the default relay --json report emits exactly these keys at every depth', 
       // look for. `activeMs` is the ceiling's own reading, and it is a THIRD figure rather than
       // `durationMs - pausedMs`: that subtraction charges the run for the launch, which happens
       // before the ceiling window opens, and assumes both are on the wall clock.
-      '': 'activeMs, build, cwd, deadlines, durationMs, endedAt, flags, forces, goal, messages, operator, outcome, participants, pausedMs, restricted, rotation, schema, startedAt, subagents, supersededFlags',
+      // `checkTimeout` is the declared addition; see DECLARED['--check-timeout on both
+      // front-ends']. Present here although this run has no checks.
+      '': 'activeMs, build, checkTimeout, cwd, deadlines, durationMs, endedAt, flags, forces, goal, messages, operator, outcome, participants, pausedMs, restricted, rotation, schema, startedAt, subagents, supersededFlags',
+      checkTimeout: 'configuredMs, effectiveMs',
       // `configuredSilenceMs` is the declared addition; see
       // DECLARED['--silence-timeout on both front-ends']. `null` on this run -- nothing asked --
       // and present anyway, by this file's rule that a key which vanishes when it has nothing

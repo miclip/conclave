@@ -529,7 +529,7 @@ it appears again, keep the assertion text and the file it came from before anyth
 
    - `#considerRotation` (`src/relay/relay.ts:6182`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6406-6410, :6452-6456, :6478, :6539-6549, :6554-6557`): runs only after a completed implementer turn (`src/relay/relay.ts:9901`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:811-817`); Claude's view is created at boot (`src/adapters/claude.ts:1750-1754`). Cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2850`) and `assess()` would see no delta.
 
-   - `runReport` (`src/relay/report.ts:311-321`): reachable — a never-prompted Codex participant is snapshotted pre-view and the report records 0. But a session that never received a turn has no context and nothing to compact, so a verified read would also return 0; the report is descriptive, nothing acts on it, and it already carries the documented permanent-0 limitation from `KimiPrintAdapter`/`OpenCodeRunAdapter` (`src/adapters/kimi.ts:763`; the OpenCode run-per-turn adapter carried the same limitation and was replaced in #217).
+   - `runReport` (`src/relay/report.ts:330-340`): reachable — a never-prompted Codex participant is snapshotted pre-view and the report records 0. But a session that never received a turn has no context and nothing to compact, so a verified read would also return 0; the report is descriptive, nothing acts on it, and it already carries the documented permanent-0 limitation from `KimiPrintAdapter`/`OpenCodeRunAdapter` (`src/adapters/kimi.ts:763`; the OpenCode run-per-turn adapter carried the same limitation and was replaced in #217).
 
    - `rotate` (`src/rotation/rotate.ts:412`): reachable — both adapters initialize `#state = 'running'` (`src/adapters/claude.ts:2466`, `src/adapters/codex.ts:1404`), so rotating an idle never-prompted Codex seat records `handoff.compactionGeneration: 0` from a pre-view snapshot. On main that field is written once and read nowhere in production (`src/rotation/handoff.ts:80` is the definition; only tests read it). Dead data unless an external embedder reads it — and again the value equals what a verified read of a never-prompted session would produce.
 
@@ -601,3 +601,68 @@ off rendered output (#109): refused-then-forced into a held turn ends `peer_busy
 entries differ in the load-bearing fields. Every new assertion was mutation-checked — the
 recording disabled, the assertion observed to fail, the tree restored byte-for-byte — and the
 full `npm test` gate (typecheck first) ran 1349 pass, 0 fail.
+
+---
+
+## A check is run in a process group, and does not pass while the group is alive (#463)
+
+**Done [2026-12-28] on `fix-463`.** Both check runners used `spawnSync` with a `timeout`, which
+signals the shell and nothing the shell started. A check stopped at its limit left its children
+running, and able to write, in a checkout the run had moved on from. `runInGroup`
+(`src/process/groupRunner.ts`) starts the check as the leader of its own group, and on a timeout,
+an overflow, or survivors of a normal exit sends the group SIGTERM, then after 2 s SIGKILL, then
+waits up to 5 s for it to be gone.
+
+### Why the facade is still synchronous
+
+`capture`, review and `integrateSeat` all read a check's result where they call it, and
+`CheckLane`'s protection of the merge boundary rests on nothing interleaving inside that call.
+Signalling a group on a timer needs an event loop. So the loop is in a helper process and the
+caller waits for that with `spawnSync`: the async change stops at the helper instead of reaching
+every caller, for roughly 50 ms a check. A check still freezes the orchestrator while it runs, as
+it did before.
+
+### Operator decision: a group holding only zombies is gone
+
+A zombie has already exited. It runs nothing, writes nothing and holds no file open, and what
+#463 is about is a process still writing. So the test is the state of each remaining member, not
+ESRCH: a zombie is still a member, which macOS answers with EPERM and which a PID 1 that does not
+reap would leave there indefinitely.
+
+### Operator decision: cleanup that cannot be verified is not a pass
+
+If a non-zombie member outlives SIGKILL and the wait, or the process table cannot be read, the
+check ends `not_contained`, carrying the group, the surviving pids or the reason, and the
+command's own ending. It outranks an exit of 0. A required check that ends so is red at the merge
+boundary and blocking at a rotation; the other relevances report it, as they do any non-exit.
+
+### Mutation evidence
+
+Each applied to `src/process/groupRunnerHelper.ts` under `conclave mutations begin`/`end`, seen in
+the file before the run, and restored to sha256 `a23ed27ce2d1666a…`. Run against
+`src/process/groupRunner.test.ts`, 14 tests:
+
+| mutation | sha256 while mutated | fails |
+|---|---|---|
+| `process.kill(-pgid, signal)` → `process.kill(pgid, signal)`, the leader alone | `dc5f73aae82b81a8…` | 8: the #463 command under `runCheck` and under `runIntegrationChecks`; a group that ignores SIGTERM; a background grandchild; overflow; survivors of a normal exit; a background job holding the output; an interrupt sent to the helper |
+| the SIGKILL sent to the group, removed | `2369762216256a35…` | `a group that ignores SIGTERM is killed`, alone |
+
+All nine failures are on the same assertion, that no non-zombie process the check started outlives
+it. The first mutation fails eight because all eight need the group to be signalled.
+
+To reproduce: `conclave mutations begin src/process/groupRunnerHelper.ts`, make the edit, run
+`node --test src/process/groupRunner.test.ts`, undo it, `conclave mutations end` the same path.
+
+### Whole suite, and where it ran
+
+`npm test` on macOS arm64, node 24.13.1, before commit: exit 0, 2960 tests, 2923 pass, 0 fail, 37
+skipped, 703 s. **Not run on Linux.** The zombie rule exists partly for Linux's answer to signal
+0, and the test for it has only been seen to pass on macOS; CI's ubuntu job is its first run there.
+
+### What this does not establish
+
+- **A process that leaves the group is neither ended nor detected**: `setsid`, a daemon, a job
+  under `set -m`. Such a check can still pass with that process running.
+- **A helper killed with SIGKILL orphans the group.** The check is red, `signalled`, but nothing
+  ends what it started.
+- **A check has no controlling terminal**, so one that opens `/dev/tty` fails where it did not.

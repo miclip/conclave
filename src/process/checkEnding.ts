@@ -4,7 +4,7 @@
  */
 
 /**
- * How a check ended, which is not always an exit status.
+ * How a check's command ended, which is not always an exit status.
  *
  * A union rather than `exitCode: number | null`, because `null` was four different facts and
  * each sends the reader somewhere else (#448): a suite that outlived its limit was reported as
@@ -12,10 +12,12 @@
  * dispatched for a defect that did not exist.
  *
  * It also closes the opposite hole. A command that handles SIGTERM and exits 0 comes back from
- * `spawnSync` with status 0 AND `ETIMEDOUT`, so a gate reading the status alone passed a check
+ * `runInGroup` with status 0 AND `ETIMEDOUT`, so a gate reading the status alone passed a check
  * that never finished.
+ *
+ * This is the command's own ending, whatever it left behind; `CheckEnding` below adds that.
  */
-export type CheckEnding =
+export type CommandEnding =
   | { kind: 'exited'; code: number }
   | { kind: 'timed_out'; limitMs: number }
   | { kind: 'signalled'; signal: string }
@@ -24,14 +26,41 @@ export type CheckEnding =
   /** The SHELL could not be started. A missing command is an exit of 127; see `shellStatus` in `src/relay/integrate.ts`. */
   | { kind: 'not_launched'; message: string }
 
-/** How much a check may print before `spawnSync` stops it. */
+/** A process group that was still live, or could not be shown not to be, after SIGKILL and a wait. */
+export interface Uncontained {
+  pgid: number
+  /** Members last seen in any state but zombie. Empty when `verifyError` is why nothing is known. */
+  survivors: number[]
+  /** Why the process table could not be read, when it could not. */
+  verifyError?: string
+}
+
+/**
+ * `not_contained` outranks every other ending, an exit of 0 included: something the check started
+ * may still be writing in the checkout, so nothing the check said about that checkout holds (#463).
+ * What the command itself did is kept in `ended` rather than lost.
+ */
+export type CheckEnding = CommandEnding | ({ kind: 'not_contained'; ended: CommandEnding } & Uncontained)
+
+/** Why a check was not contained, as a clause and on one line. */
+export function describeUncontained(u: Uncontained): string {
+  return u.verifyError === undefined
+    ? `left process group ${u.pgid} running after SIGKILL (surviving pids: ${u.survivors.join(', ')})`
+    : `could not confirm that process group ${u.pgid} ended (${u.verifyError})`
+}
+
+/** How much a check may print, on both streams together, before it is stopped. */
 export const MAX_CHECK_BUFFER = 32 * 1024 * 1024
 
+interface Ended {
+  status: number | null
+  signal: string | null
+  error?: Error
+  uncontained?: Uncontained
+}
+
 /** `error` is read before `status` and `signal`: both are also set on a timeout we caused. */
-export function endingOf(
-  r: { status: number | null; signal: string | null; error?: Error | undefined },
-  limitMs: number,
-): CheckEnding {
+function commandEnding(r: Ended, limitMs: number): CommandEnding {
   if (r.error) {
     const code = (r.error as NodeJS.ErrnoException).code
     if (code === 'ETIMEDOUT') return { kind: 'timed_out', limitMs }
@@ -41,4 +70,9 @@ export function endingOf(
   if (r.signal) return { kind: 'signalled', signal: r.signal }
   if (r.status === null) return { kind: 'not_launched', message: 'no status, signal or error was reported' }
   return { kind: 'exited', code: r.status }
+}
+
+export function endingOf(r: Ended, limitMs: number): CheckEnding {
+  const ended = commandEnding(r, limitMs)
+  return r.uncontained ? { kind: 'not_contained', ended, ...r.uncontained } : ended
 }

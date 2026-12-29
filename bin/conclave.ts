@@ -2749,7 +2749,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       if (asJson) {
         // stdout, alone, parseable in full. The prose lines below still go to stderr, so a
         // human watching a --json run is not left staring at nothing.
-        console.log(JSON.stringify(await runReport(relay, { goal, outcome, startedAt: runStartedAt, build }), null, 2))
+        console.log(JSON.stringify(await runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms }), null, 2))
       }
       say(`\n=== relay ended: ${outcome.reason}${outcome.detail ? ` — ${outcome.detail}` : ''}`)
       code = exitCodeFor(outcome.reason)

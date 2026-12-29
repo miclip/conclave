@@ -216,6 +216,16 @@ const NOT_EXITS = [
   { name: 'a signal', check: ended({ kind: 'signalled', signal: 'SIGKILL' }, null), says: 'was killed by SIGKILL' },
   { name: 'a launch failure', check: ended({ kind: 'not_launched', message: 'ENOENT' }, null), says: 'could not be launched (ENOENT)' },
   { name: 'an output overflow', check: ended({ kind: 'output_overflow', limitBytes: 9 }, null), says: 'was stopped for printing more than 9 bytes' },
+  {
+    name: 'a pass that was not contained',
+    check: ended({ kind: 'not_contained', ended: { kind: 'exited', code: 0 }, pgid: 7, survivors: [8, 9] }, 0),
+    says: 'exited 0 but left process group 7 running after SIGKILL (surviving pids: 8, 9)',
+  },
+  {
+    name: 'a pass whose containment could not be verified',
+    check: ended({ kind: 'not_contained', ended: { kind: 'exited', code: 0 }, pgid: 7, survivors: [], verifyError: 'no ps' }, 0),
+    says: 'exited 0 but could not confirm that process group 7 ended (no ps)',
+  },
   { name: 'a legacy null', check: legacy(ended({ kind: 'timed_out', limitMs: 500 }, null)), says: 'ending unknown' },
 ]
 
@@ -249,6 +259,7 @@ test('a current record keeps its ending through JSON', () => {
 
 const FAIL = ended({ kind: 'exited', code: 3 }, 3)
 const TIMEOUT = ended({ kind: 'timed_out', limitMs: 500 }, null)
+const UNCONTAINED = ended({ kind: 'not_contained', ended: { kind: 'exited', code: 0 }, pgid: 7, survivors: [8] }, 0)
 
 /** Every way a check can diverge. `gated` is false for the one that never blocks. */
 const DIVERGENCES: { name: string; was: CheckResult; now: CheckResult[]; kind: string; gated: boolean; says: string }[] = [
@@ -260,6 +271,14 @@ const DIVERGENCES: { name: string; was: CheckResult; now: CheckResult[]; kind: s
     kind: 'check_exit_changed',
     gated: true,
     says: '`npm test` did not run to completion both times: at handoff, timed out at its 500 ms limit; now, timed out at its 500 ms limit',
+  },
+  {
+    name: 'a pass that was not contained',
+    was: PASS,
+    now: [UNCONTAINED],
+    kind: 'check_exit_changed',
+    gated: true,
+    says: '`npm test` did not run to completion both times: at handoff, exited 0; now, exited 0 but left process group 7 running after SIGKILL (surviving pids: 8)',
   },
   { name: 'a missing check', was: PASS, now: [], kind: 'check_missing', gated: true, says: '`npm test` was recorded but not re-run' },
   {
