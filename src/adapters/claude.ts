@@ -2663,9 +2663,10 @@ export class ClaudePtyHookAdapter implements AgentSession {
 
     const refuse = (why: string): Error => new Error(promptRetryNotAttempted(bad.mismatch, why))
     const until = Date.now() + this.#recoveryMs
-    // Where the screen stood before the ESC. Anything the child draws past this offset is a frame
-    // it drew after being cancelled -- the only kind allowed to say what the composer holds now
-    // (#560). Drained first so nothing queued earlier is drawn in after the mark.
+    // Where the screen stood when conclave WROTE the ESC, which is not when the child handled it:
+    // a frame drawn before that can still land past this offset (#571). So this mark only rules
+    // out what was already on screen (#560). It never authorises a re-send; see
+    // `#emptyComposerForRetry`. Drained first so nothing queued earlier is drawn in after it.
     await this.#input.drain()
     const escMark = this.#pty?.output.length ?? 0
 
@@ -2748,30 +2749,51 @@ export class ClaudePtyHookAdapter implements AgentSession {
    *     Cancelling a turn does not clear the composer.
    *
    * Every one of those is a claim about another program. None of them is what makes this safe.
-   * Two things are, and both are required:
+   * What does is a sequence, SEEN on the screen: the restored text, then one Ctrl+C, then empty.
    *
-   *   - FRESH evidence. A frame drawn before the ESC shows the composer the submit emptied --
-   *     the stale picture that would let the retry type on top of a restore still to come. Only
-   *     a composer box the child drew after `escMark` is read, and after the Ctrl+C only one
-   *     drawn after that keystroke.
-   *   - SETTLED evidence. The screen must have been quiet for `COMPOSER_SETTLE_MS` first, so the
-   *     frame read is the last one of a burst and not half of one.
+   * ## Why that sequence proves it, and an empty frame alone does not (#571)
    *
-   * Then `readComposer` must PROVE empty. If any of that cannot be had inside its bound, the
-   * retry is refused rather than typed, and the refusal says which part was missing.
+   * No offset in the output says when the child handled a key, only when conclave wrote it, and
+   * nothing the child emits acknowledges the ESC on the screen. The ORDER of its input stands in
+   * for that:
    *
-   * ## A known, accepted refusal: the turn that stopped before the ESC
+   *   - Claude Code handles keystrokes in the order they arrive.
+   *   - An ESC on a running turn restores the prompt, and from then on the composer holds text
+   *     until something clears it.
+   *   - So a settled frame with TEXT, then a Ctrl+C, then a settled EMPTY frame drawn past the
+   *     Ctrl+C's own mark proves the Ctrl+C was handled -- and the ESC, sent before it, too.
+   *   - A frame drawn after the restore and still in flight when the Ctrl+C is written shows the
+   *     text, so it cannot read empty.
    *
-   * If the malformed turn sent its own `Stop` before conclave's ESC reached the child, the ESC
-   * lands on an idle composer. On 2.1.358 that redraws only the footer ("esc again to clear"),
-   * never the composer box (`esc1` in the recording), so no fresh frame arrives and the retry is
-   * REFUSED here -- even though nothing was interrupted and so nothing can have been restored.
-   * Kept deliberately. Exempting it would trust a frame drawn before the ESC on the strength of
-   * a claim about another program (that an idle Esc never restores), and a stale frame is the
-   * exact evidence this method exists to refuse. The cost is a lost retry an operator can redo by
-   * hand; the alternative's cost is a doubled prompt. The fake CLI redraws on every ESC, so the
-   * `promptFidelity.test.ts` retries that stop at 300 ms pass there and would be refused on a
-   * real seat.
+   * ASSUMED: that the text seen first is the RESTORED prompt. The screen cannot say so. The same
+   * text was in the composer before the submit's Enter, and if that frame arrived late enough to
+   * be the first one read, the submit's empty frame could still be behind it, land past the
+   * Ctrl+C's mark and read empty with neither key handled. It takes output later than the
+   * cancellation's own wait, with a quiet spell between the two frames, and it is not detected
+   * here. What is lost then is the proof that the composer cleared, not the order of the input:
+   * the ESC, the Ctrl+C and the re-send are still handled in that order, so the prompt doubles
+   * only if the Ctrl+C also failed to clear.
+   *
+   * An empty FIRST frame proves nothing. It may be the one the submit drew, landing past
+   * `escMark` because the child had not read the ESC yet: that is #571, where it authorised a
+   * retry that doubled the prompt. So it is refused, and only a frame past the Ctrl+C's mark --
+   * never `escMark` -- may read empty and authorise the re-send.
+   *
+   * Every frame read must also be SETTLED: the screen quiet for `COMPOSER_SETTLE_MS` first, so it
+   * is the last one of a burst and not half of one. If any of this cannot be had inside its
+   * bound, the retry is refused rather than typed, and the refusal says which part was missing.
+   *
+   * ## The cost: a composer that is empty on the first read is always refused
+   *
+   * Even when nothing was restored and typing would have been safe. Two cases:
+   *
+   *   - The malformed turn sent its own `Stop` before the ESC reached the child. The ESC lands on
+   *     an idle composer, which 2.1.358 answers by redrawing only the footer (`esc1` in the
+   *     recording), so there is no fresh frame at all. This was refused before #571 too.
+   *   - A child that does not restore the prompt on an ESC.
+   *
+   * Kept deliberately. A lost retry is one an operator can redo by hand; the alternative's cost
+   * is a doubled prompt nobody sees.
    */
   async #emptyComposerForRetry(bad: CorruptedPromptError, escMark: number): Promise<void> {
     const held = (why: string): Error => new Error(promptRetryComposerUnconfirmed(bad.mismatch, why))
@@ -2784,7 +2806,12 @@ export class ClaudePtyHookAdapter implements AgentSession {
     if ('missing' in first) throw held(`${first.missing} after the ESC`)
     const before = first.reading
     if (before.state === 'unknown') throw held(`the composer could not be read from the screen: ${before.why}`)
-    if (before.state === 'empty') return
+    if (before.state === 'empty') {
+      throw held(
+        'the first composer frame after the ESC was empty rather than holding the cancelled prompt, and that ' +
+          'frame may have been drawn before the child handled the ESC (#571)',
+      )
+    }
 
     const mark = pty.output.length
     await this.#input.raw(
