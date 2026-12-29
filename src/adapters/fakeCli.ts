@@ -73,8 +73,45 @@ function onComposerSubmit(handler) {
   //
   // asEmpty draws the frame of an empty composer whatever the composer holds: the transient
   // frames of a screen in flux. See ORCH_FAKE_FLICKER_MS.
+  //
+  // ORCH_FAKE_LATE_SUBMIT_FRAME=<path>: the submit-time frame reaches the terminal LATE (#571).
+  // The frame the first submission draws -- the empty composer it left -- is held as the exact
+  // bytes, and written when the next bare ESC ARRIVES, before anything here handles it. So it is
+  // a frame from before the ESC was handled that lands after the ESC was written, on every run
+  // rather than on a loaded one. Nothing is drawn after it, so no frame ever shows the restore.
+  // The bytes are also written to <path> at the release, so a test can tell that it happened.
+  let heldFrame = null
+  let frameReleased = false
+  function releaseHeldFrame(data) {
+    if (heldFrame === null || frameReleased || !/\\x1b(?!\\[)/.test(data)) return
+    frameReleased = true
+    process.stdout.write(heldFrame)
+    require('node:fs').writeFileSync(process.env.ORCH_FAKE_LATE_SUBMIT_FRAME, heldFrame)
+  }
+  //
+  // ORCH_FAKE_STALE_BOX: a composer holding text is drawn BELOW an empty box, and the next draw
+  // only erases the lower one and moves the cursor up, leaving the older empty box as the
+  // composer on screen. With ORCH_FAKE_CTRL_C_INERT the screen then reads empty after the Ctrl+C
+  // on a frame drawn before it, while the composer still holds the restored prompt (#571).
+  let boxBelow = false
   function draw(asEmpty) {
     if (process.env.ORCH_FAKE_NO_SCREEN) return
+    if (process.env.ORCH_FAKE_STALE_BOX && composer !== '') {
+      process.stdout.write(
+        boxBelow
+          ? '\\x1b[5;1H\\x1b[J\\x1b[2;3H'
+          : frame(true) + '\\x1b[6;1H' + frame(false).replace('\\x1b[2J\\x1b[H', '')
+      )
+      boxBelow = true
+      return
+    }
+    if (process.env.ORCH_FAKE_LATE_SUBMIT_FRAME) {
+      if (heldFrame === null) heldFrame = frame(asEmpty)
+      return
+    }
+    process.stdout.write(frame(asEmpty))
+  }
+  function frame(asEmpty) {
     const shown = asEmpty ? '' : composer
     const rule = '\\u2500'.repeat(60)
     const body = shown === ''
@@ -87,7 +124,7 @@ function onComposerSubmit(handler) {
     const row = 2 + upTo.length - 1
     const col = 3 + upTo[upTo.length - 1].length
     const footer = Date.now() < exitArmedUntil ? '  ctrl+c again to exit' : '  a footer'
-    process.stdout.write(
+    return (
       '\\x1b[?25l\\x1b[2J\\x1b[H' + rule + '\\r\\n\\u276f ' + body + '\\r\\n' + rule + '\\r\\n' + footer +
       // ORCH_FAKE_CURSOR_ASTRAY: the frame is whole, but the cursor is left below it rather
       // than at the edit point -- a screen whose composer cannot be PROVEN empty (#560).
@@ -230,6 +267,7 @@ function onComposerSubmit(handler) {
   }
   process.stdin.on('data', function (d) {
     clearTimeout(flush)
+    releaseHeldFrame(d.toString())
     pending += d.toString()
     consume(false)
   })
@@ -256,6 +294,8 @@ function onComposerSubmit(handler) {
  * and hands the cancelled prompt back in the composer (#560); ORCH_FAKE_CTRL_C_INERT and
  * ORCH_FAKE_NO_SCREEN are two ways the retry may fail to see it cleared, and
  * ORCH_FAKE_DRAW_DELAY_MS leaves a stale frame on screen after the ESC, and
+ * ORCH_FAKE_LATE_SUBMIT_FRAME delivers one after the ESC was written (#571), and
+ * ORCH_FAKE_STALE_BOX uncovers one after the Ctrl+C, and
  * ORCH_FAKE_FLICKER_MS a screen that never settles; ORCH_FAKE_CURSOR_ASTRAY draws a whole frame
  * whose composer still cannot be proven empty, and ORCH_FAKE_DRAW_FAINT one it cannot be read from. ORCH_FAKE_RAW puts it in raw mode,
  * as both real CLIs are, which is what a test needs before it can send it more than MAX_CANON

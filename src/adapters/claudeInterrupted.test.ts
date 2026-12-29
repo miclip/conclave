@@ -18,12 +18,13 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 import { CLAUDE_INTERRUPTION, parseClaude } from '../transcript/parse.ts'
 import { ABSENT_LITERAL_CANARY, installedBundle } from '../registry/installedBundle.ts'
-import { ClaudePtyHookAdapter } from './claude.ts'
+import { ClaudePtyHookAdapter, readComposer } from './claude.ts'
 import { installFakeClis } from './fakeCli.ts'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 
@@ -39,7 +40,9 @@ const { dir: RUN, transcript: TRANSCRIPT } = installFakeClis()
  * `recordsInterruption` is the only variable: with it, the stand-in writes the interruption to
  * its transcript exactly as Claude Code does, and dispatches no hook for it either way.
  */
-async function corruptedSend(child: 'records' | 'writes nothing' | 'transcript, no record'): Promise<Error | undefined> {
+async function corruptedSend(
+  child: 'records' | 'records, restores nothing' | 'writes nothing' | 'transcript, no record',
+): Promise<Error | undefined> {
   writeFileSync(TRANSCRIPT, '')
   process.env['ORCH_FAKE_LOSE'] = 'tail:9'
   // ONCE. A transport that glitched and then recovered is what the retry is for; a permanently
@@ -52,8 +55,12 @@ async function corruptedSend(child: 'records' | 'writes nothing' | 'transcript, 
   // transcript showing the turn still running, and one that records the interruption.
   if (child !== 'writes nothing') process.env['ORCH_FAKE_WRITE_TRANSCRIPT'] = '1'
   else delete process.env['ORCH_FAKE_WRITE_TRANSCRIPT']
-  if (child === 'records') process.env['ORCH_FAKE_INTERRUPT_TRANSCRIPT'] = '1'
+  if (child.startsWith('records')) process.env['ORCH_FAKE_INTERRUPT_TRANSCRIPT'] = '1'
   else delete process.env['ORCH_FAKE_INTERRUPT_TRANSCRIPT']
+  // The prompt back in the composer, as 2.1.358 puts it: since #571 the retry is only taken once
+  // that text has been seen and then cleared.
+  if (child === 'records') process.env['ORCH_FAKE_RESTORE_ON_ESC'] = '1'
+  else delete process.env['ORCH_FAKE_RESTORE_ON_ESC']
 
   const session = await ClaudePtyHookAdapter.start({
     cwd: RUN,
@@ -69,6 +76,7 @@ async function corruptedSend(child: 'records' | 'writes nothing' | 'transcript, 
     delete process.env['ORCH_FAKE_LOSE']
     delete process.env['ORCH_FAKE_LOSE_TURNS']
     delete process.env['ORCH_FAKE_INTERRUPT_TRANSCRIPT']
+    delete process.env['ORCH_FAKE_RESTORE_ON_ESC']
     delete process.env['ORCH_FAKE_WRITE_TRANSCRIPT']
     await session.close()
   }
@@ -207,6 +215,17 @@ test('#225 a corrupted prompt IS retried when the child recorded the interruptio
     undefined,
     `the retry should have been taken: ${error?.message ?? ''}`,
   )
+})
+
+test('#571 a child whose composer reads EMPTY after the ESC is refused, not retried', async () => {
+  // The cost of the contract, pinned so it stays a decision. This child stopped, said so, and
+  // restored nothing: typing would have been safe. But its one empty frame is the same picture as
+  // the submit's own frame arriving late, and nothing on the screen tells the two apart.
+  const error = await corruptedSend('records, restores nothing')
+  assert.ok(error, 'an empty first frame must not authorise the re-send')
+  assert.match(error.message, /first composer frame after the ESC was empty/)
+  const prompts = readFileSync(TRANSCRIPT, 'utf8').split('\n').filter((line) => line !== '')
+  assert.equal(prompts.length, 2, 'the cancelled attempt and the interruption, and nothing typed after them')
 })
 
 test('#225 and is still REFUSED when the child recorded nothing', async () => {
@@ -379,6 +398,38 @@ test('#560 and a child that never redraws after the ESC is refused, not trusted'
   assert.ok(error, 'a send whose retry was held must not resolve')
   assert.match(error, /had not redrawn its composer \d+ ms after the ESC/)
   assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#571 a pre-ESC frame that LANDS after the ESC was written does not authorise the re-send', async () => {
+  // The test above failed on a loaded runner because "after the ESC" was measured where conclave
+  // WROTE it. The composer the submit emptied was still on its way: it landed past that mark,
+  // settled, and read empty, while the child's composer held the restored prompt. Here that
+  // order is forced: the child holds the submit's own frame and lets it go when the ESC arrives,
+  // before handling it, and draws nothing after. No frame ever shows what the ESC left behind.
+  const released = join(RUN, 'late-submit-frame')
+  rmSync(released, { force: true })
+  const { error, records } = await restoredComposerSend({ ORCH_FAKE_LATE_SUBMIT_FRAME: released })
+  // The fixture first: a frame that was never released, or was not an empty composer, would
+  // leave a refusal below that says nothing about #571.
+  assert.equal(readComposer(readFileSync(released, 'utf8'), 120, 40).state, 'empty', 'the late frame reads as empty')
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /first composer frame after the ESC was empty/)
+  assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#571 after the Ctrl+C, an empty frame drawn BEFORE it does not authorise the re-send', async () => {
+  // The restored text was seen and one Ctrl+C sent, and the screen now reads empty. But the box
+  // it reads was drawn before the Ctrl+C -- past the ESC's mark, short of the Ctrl+C's -- and the
+  // composer still holds the prompt. Only a frame past the Ctrl+C's own mark says it cleared.
+  const { error, records, actions } = await restoredComposerSend({
+    ORCH_FAKE_STALE_BOX: '1',
+    ORCH_FAKE_CTRL_C_INERT: '1',
+  })
+  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.ok(error, 'a send whose retry was held must not resolve')
+  assert.match(error, /had not redrawn its composer \d+ ms after one Ctrl\+C/)
+  assert.equal(actions.filter((a) => a.kind === 'raw').length, 1, 'one Ctrl+C, and never a second')
 })
 
 test('#560 a quiet spell EARLIER does not settle a screen still changing at the deadline', async () => {

@@ -190,6 +190,14 @@ interface Child {
    */
   deaf?: boolean
   /**
+   * The ESC puts the cancelled prompt back in the composer, as Claude Code 2.1.358 does (#560).
+   *
+   * Required, on Claude, by every test that expects a RETRY: since #571 the message is re-typed
+   * only after that text has been seen and then cleared. Not set for Codex, whose retry does not
+   * read the composer and would type after the restored text.
+   */
+  restores?: boolean
+  /**
    * Put the stand-in in raw mode, as both real CLIs are.
    *
    * Needed by any test that sends more than MAX_CANON (1024 B on darwin): in canonical mode the
@@ -220,6 +228,8 @@ async function attempt(
   else delete process.env['ORCH_FAKE_STOP_MS']
   if (child.deaf) process.env['ORCH_FAKE_DEAF'] = '1'
   else delete process.env['ORCH_FAKE_DEAF']
+  if (child.restores) process.env['ORCH_FAKE_RESTORE_ON_ESC'] = '1'
+  else delete process.env['ORCH_FAKE_RESTORE_ON_ESC']
 
   // `cancelEvidenceBudgetMs` is Codex's only: its cancel() polls the transcript for the child's
   // own `turn_aborted` before it is finished, and this stand-in never writes a transcript, so
@@ -275,6 +285,7 @@ async function attempt(
     delete process.env['ORCH_FAKE_RAW']
     delete process.env['ORCH_FAKE_STOP_MS']
     delete process.env['ORCH_FAKE_DEAF']
+    delete process.env['ORCH_FAKE_RESTORE_ON_ESC']
     await session.close()
   }
 }
@@ -552,7 +563,7 @@ for (const [name, Adapter] of ADAPTERS) {
     // Raw, as both real CLIs are (#560): the Claude retry now READS the composer off the screen,
     // and a canonical-mode tty echoes the ESC into it as `^[` and turns Ctrl+C into SIGINT --
     // a screen no real CLI produces, which the reader rightly refuses to call empty.
-    const { error, key, starts, turns, notices, actions } = await attempt(Adapter, sent, 'front:9', { loseTurns: 1, stopAfterMs: 300, raw: true })
+    const { error, key, starts, turns, notices, actions } = await attempt(Adapter, sent, 'front:9', { loseTurns: 1, stopAfterMs: 300, raw: true, restores: name === 'claude' })
 
     assert.equal(error, undefined, `a corruption that clears on a re-send must recover: ${error?.message ?? ''}`)
     assert.equal(starts.length, 2, 'the malformed turn, then the re-sent one -- and nothing else')
@@ -608,7 +619,7 @@ for (const [name, Adapter] of ADAPTERS) {
     // anything. `attempt` leaves ORCH_FAKE_LOSE_TURNS unset, so every prompt is mangled.
     const sent = 'run the suite and then tag the release'
     // Raw for the reason the test above gives (#560).
-    const { error, key, starts, actions } = await attempt(Adapter, sent, 'tail:11', { stopAfterMs: 300, raw: true })
+    const { error, key, starts, actions } = await attempt(Adapter, sent, 'tail:11', { stopAfterMs: 300, raw: true, restores: name === 'claude' })
 
     assert.equal(key, undefined, 'a send that never got through must not resolve')
     assert.ok(error, 'and must reject')
@@ -716,6 +727,8 @@ for (const [name, Adapter] of ADAPTERS) {
     process.env['ORCH_FAKE_STOP_MS'] = '300'
     // Raw, as both real CLIs are: see the corrupted-FIRST-attempt test (#560).
     process.env['ORCH_FAKE_RAW'] = '1'
+    // And, on Claude, restoring: the retry has to see the prompt come back and clear it (#571).
+    if (name === 'claude') process.env['ORCH_FAKE_RESTORE_ON_ESC'] = '1'
     const opts = {
       cwd: RUN,
       role: 'implementer' as const,
@@ -757,6 +770,7 @@ for (const [name, Adapter] of ADAPTERS) {
       delete process.env['ORCH_FAKE_LOSE_TURNS']
       delete process.env['ORCH_FAKE_STOP_MS']
       delete process.env['ORCH_FAKE_RAW']
+      delete process.env['ORCH_FAKE_RESTORE_ON_ESC']
       await session.close()
     }
   })
