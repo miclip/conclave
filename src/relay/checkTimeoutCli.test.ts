@@ -202,8 +202,8 @@ for (const front of FRONTS) {
       '--check-timeout',
       '0.5',
     ])
-    // The ending rather than the exit code, which the console does not derive from it.
     assert.match(r.text, /ended: integration_failed/)
+    assert.equal(r.code, 1, r.text)
     // The limit typed is the limit the failure names. Unwrapped: the console breaks long lines.
     assert.match(r.text.replace(/\s+/g, ' '), /timed out: killed at its 500 ms time limit/)
     const ran = readFileSync(join(r.repo, 'check.log'), 'utf8')

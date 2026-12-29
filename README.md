@@ -505,7 +505,7 @@ console.
 
 Stdin has to stay open. A redirect from a file, or a pipe from one `echo`, delivers everything
 and then closes, and EOF while a run is still going tears that run down as
-`control_channel_closed`. Give it a fifo and hold the write end open:
+`control_channel_closed`, which exits non-zero. Give it a fifo and hold the write end open:
 
 ```sh
 mkfifo ctl; : > conclave-ctl-holder
@@ -530,6 +530,12 @@ echo '/exit' > ctl                                    # or this, the same as at 
 
 A script that waits for the process to exit, or for `state` to read `ended`, waits until it does
 one of those.
+
+`relay` and `session` exit 1 when the run ended `transport_failed`, `peer_busy`,
+`invariant_violated`, `ceiling`, `integration_failed`, `control_channel_closed` or
+`control_channel_closed_on_answer`, and 0 on any other ending, including `escalated` and
+`stopped`. A session's code is that of the last run it started, whichever `--operator` it had; one
+that never started a run exits 0.
 
 **Do not ask whether a run is alive with a process check.** `pgrep -f 'conclave session'` matches
 any shell, watcher or tool invocation whose own command line contains those words, and those

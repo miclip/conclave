@@ -52,6 +52,7 @@ import type { ParticipantSpec } from '../registry/types.ts'
 import { boundOf, implementerSpecsFor, Relay, reviewerSpecFor, type SeatRequest } from '../relay/relay.ts'
 import type { RelayMessage } from '../relay/message.ts'
 import type { ForceRecord, ReplacedCheckpoint, RunHandle, RunOutcome, RunPause } from '../relay/run.ts'
+import { exitCodeFor } from '../relay/exitCode.ts'
 import { ensureCodexHooksTrusted } from '../deployment/ensureTrust.ts'
 import { AGENT_KINDS, installConfig, type AgentKind } from '../config/install.ts'
 import { CONFIG_RELATIVE, denialsFrom, launchArgsFor, permissionModeFor, readProjectConfig } from '../config/project.ts'
@@ -2903,7 +2904,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       // FALSIFIER, stated because it is the strongest argument against this shape: the
       // console has no general "trailing text is a message" rule and does not gain one here.
       // `/rotate <text>` and `/abort <text>` consume their text as a REASON
-      // (`src/repl/session.ts:2956`, `src/repl/session.ts:2993`) and `/pause`, `/queue`, `/audit` ignore
+      // (`src/repl/session.ts:2957`, `src/repl/session.ts:2994`) and `/pause`, `/queue`, `/audit` ignore
       // whatever follows them. So an operator who learns this from `/continue` and carries
       // it to `/pause I'll be back` still loses the sentence. That inconsistency is not
       // repaired by making `/continue` a third behaviour; it is narrowed by it, and the
@@ -3329,9 +3330,10 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       runLog.close()
     }
   }
-  // Every ending is 0 here, whatever the outcome -- that mapping is #461's to change, not this
-  // code's. #472 only decided WHICH run's outcome a session ends on now that it can hold several:
-  // the last one, which is what the record carries forward into `ended`. Nothing reads it for
-  // the exit code today, so that answer changes no code.
-  return 0
+  // The LAST run this session started decides the code, by the same table `relay` uses, whoever was
+  // operating it (#461). Read back from the relay after `stop()` rather than kept from `supervise`:
+  // `relay.outcome` is the ending the last terminal `run_end` carried, and `stop()` has just given
+  // a run that was still going its own, so an earlier run's ending cannot stand in for it. A
+  // session that never started a run is `stopped` by that same call, which is 0.
+  return relay.outcome === undefined ? 0 : exitCodeFor(relay.outcome.reason)
 }

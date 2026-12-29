@@ -58,6 +58,7 @@ import {
   preflightRefusals,
   preflightWarnings,
 } from '../src/relay/guardrails.ts'
+import { exitCodeFor } from '../src/relay/exitCode.ts'
 import { absoluteSummary, resolveDeadlines, silenceSummary } from '../src/relay/deadlines.ts'
 import { ensureCodexHooksTrusted } from '../src/deployment/ensureTrust.ts'
 import type { ReadSession } from '../src/workspace/sessionRecord.ts'
@@ -2739,7 +2740,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
     say(`  session: ${recording.id} — conclave status ${recording.id}`)
     recording.set('running')
 
-    let failed = false
+    let code = 0
     // Before the run, not after the relay is built: a report whose duration excluded startup
     // would understate how long the operator actually waited.
     try {
@@ -2751,24 +2752,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
         console.log(JSON.stringify(await runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms }), null, 2))
       }
       say(`\n=== relay ended: ${outcome.reason}${outcome.detail ? ` — ${outcome.detail}` : ''}`)
-      // `integration_failed` joins the two endings that already exit non-zero: the run
-      // finished and left a tree that does not pass its own checks (#80). An unattended
-      // caller — CI, a wrapper script, an agent operator — decides on the exit code, and a
-      // zero there is the whole failure the issue is about, one layer out.
-      // `peer_busy` joins them for the same reason: the run stopped without finishing, and an
-      // unattended caller deciding on the exit code must not read "a child stayed busy" as
-      // success. It is the ending that used to arrive here as `transport_failed` (#117), and
-      // the exit code it produced then is the one it must keep producing now.
-      // `invariant_violated` joins them by the same argument, and with the least room for
-      // doubt: it used to arrive here AS `transport_failed` (#74), so the exit code it produced
-      // then is the one it must keep producing now. A run that stopped because Conclave
-      // contradicted itself is the last ending that should read as success to a wrapper script.
-      failed =
-        outcome.reason === 'transport_failed' ||
-        outcome.reason === 'peer_busy' ||
-        outcome.reason === 'invariant_violated' ||
-        outcome.reason === 'ceiling' ||
-        outcome.reason === 'integration_failed'
+      code = exitCodeFor(outcome.reason)
     } catch (err) {
       // Belt and braces. The relay converts transport failures into outcomes now, so this
       // should be unreachable -- but the operator's record must not depend on that being
@@ -2780,7 +2764,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       recording.set('ended', {
         outcome: { reason: 'transport_failed', detail: err instanceof Error ? err.message : String(err) },
       })
-      failed = true
+      code = exitCodeFor('transport_failed')
     } finally {
       // Printed on every run, including — especially — the ones where nothing happened or
       // something broke. A null is only evidence if the instrument is known to have been
@@ -2815,7 +2799,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       // and closing the recorder first would cut the terminal `run_end` off mid-flight.
       await recording.close()
     }
-    return failed ? 1 : 0
+    return code
   }
 
   if (command === 'session') {

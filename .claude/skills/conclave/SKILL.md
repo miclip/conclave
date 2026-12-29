@@ -231,7 +231,11 @@ A refusal names the condition and the remedy, and several are forceable. **Read 
 
 ## How it ended
 
-`relay` and `session` exit non-zero on `transport_failed`, `peer_busy`, `invariant_violated`, `ceiling` and `integration_failed`. Each says something different about where to look:
+`relay` and `session` exit non-zero on `transport_failed`, `peer_busy`, `invariant_violated`, `ceiling`, `integration_failed`, `control_channel_closed` and `control_channel_closed_on_answer`. Every other ending exits 0, including `escalated` and `stopped`, so a zero is not proof the goal was met: read the outcome. `--operator` makes no difference.
+
+A session's code comes from the last run it started, and exists only once you end the session. An earlier failure followed by a good run exits 0, `/exit` after a failed run still exits non-zero, closing stdin exits non-zero only if a run was still going, and a session that never started a run exits 0.
+
+Each ending says something different about where to look:
 
 - `done` — finished
 - `ceiling` — a limit you set was reached; the run stopped rather than failed
@@ -239,7 +243,7 @@ A refusal names the condition and the remedy, and several are forceable. **Read 
 - `peer_busy` — a child stayed mid-turn through the whole send window. About pacing, not transport
 - `transport_failed` — conclave lost the ability to observe a turn. This one is worth checking the CLI and the provider for
 - `invariant_violated` — conclave contradicted itself. Nothing about the child, network or provider is wrong; the detail names the broken rule
-- `escalated` — the agents wanted a human
+- `escalated` — the agents wanted a human. `relay` only: a session pauses there instead, and ends `stopped` if you `/abort`
 - `control_channel_closed` — stdin reached EOF while the run was still going, so it was torn down rather than finished. A redirect from a file, or a pipe from one `echo`, delivers everything and then closes; drive it through a fifo whose write end is held open instead
 - `control_channel_closed_on_answer` — the same, arriving on the message that answered a pause. The message was delivered and both seats acted on it, and the write that delivered it closed the channel behind it. This is the one that looks healthy: everything visible says the answer landed
 

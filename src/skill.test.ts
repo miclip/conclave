@@ -19,6 +19,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { tempDir } from './testkit/tempDir.ts'
+import { EXIT_CODES } from './relay/exitCode.ts'
 import { COMMANDS } from './repl/session.ts'
 
 const REPO = join(import.meta.dirname, '..')
@@ -117,13 +118,7 @@ test('#183 the non-zero set the skill states matches the one the CLI applies', (
   // The claim most likely to be acted on unattended, and the one that silently rots: a reason
   // added to the exit-code set without the skill noticing would leave an operator treating a
   // failed run as a success.
-  const src = readFileSync(join(REPO, 'bin', 'conclave.ts'), 'utf8')
-  // The multi-line assignment, not the `let failed = false` above it -- which is what a
-  // plain indexOf finds, and which contains no reasons at all.
-  const at = src.indexOf('failed =\n')
-  assert.ok(at > 0, 'the exit-code assignment must be findable')
-  const block = src.slice(at, at + 400)
-  const actual = new Set([...block.matchAll(/outcome\.reason === '([a-z_]+)'/g)].map((m) => m[1]!))
+  const actual = new Set(Object.entries(EXIT_CODES).filter(([, code]) => code !== 0).map(([reason]) => reason))
   // The SENTENCE, not a fixed window after it. A 200-character slice ran past the full stop
   // into the bullet list below and picked up `done` -- which would have failed for a reason
   // that had nothing to do with the claim being wrong.
@@ -132,7 +127,7 @@ test('#183 the non-zero set the skill states matches the one the CLI applies', (
   const sentence = SKILL.slice(from, SKILL.indexOf('.', from))
   const claimed = new Set([...sentence.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]!))
 
-  assert.ok(actual.size > 0, 'the exit-code set must have been found in the CLI')
+  assert.ok(actual.size > 0, 'the exit-code table must name some failures')
   assert.deepEqual(
     [...claimed].sort(),
     [...actual].sort(),
