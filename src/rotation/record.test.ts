@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
-import { blocking, capture, compare, runCheck } from './record.ts'
+import { blocking, capture, compare, runCheck, type CheckResult, type RepoRecord } from './record.ts'
 
 function repo(t: TestContext): string {
   const dir = tempDir(t, 'conclave-record')
@@ -100,7 +100,7 @@ test('a check whose exit code changed blocks; output alone is advisory', (t) => 
 
   // Same command string, different result. Simulated by rewriting the recorded exit code,
   // because the point under test is the comparison, not the shell.
-  const flipped = { ...before, checks: [{ ...before.checks[0]!, exitCode: 1 }] }
+  const flipped = { ...before, checks: [{ ...before.checks[0]!, exitCode: 1, ending: { kind: 'exited' as const, code: 1 } }] }
   const ds = compare(flipped, before)
   assert.equal(ds.find((d) => d.kind === 'check_exit_changed')?.severity, 'blocking')
 
@@ -131,4 +131,118 @@ test('a command that cannot run has no exit code, rather than a plausible one', 
   const dir = repo(t)
   const r = runCheck(dir, 'sleep 5', 150)
   assert.equal(r.exitCode, null)
+})
+
+/** `exitCode` is asserted beside `ending` because it is what makes the second field necessary. */
+const ENDINGS = [
+  { name: 'exit 0', command: 'exit 0', limitMs: 30_000, exitCode: 0, ending: { kind: 'exited', code: 0 } },
+  { name: 'nonzero exit', command: 'exit 3', limitMs: 30_000, exitCode: 3, ending: { kind: 'exited', code: 3 } },
+  { name: 'timeout', command: 'exec sleep 60', limitMs: 500, exitCode: null, ending: { kind: 'timed_out', limitMs: 500 } },
+  {
+    name: 'timeout whose command traps SIGTERM and exits 0',
+    command: "trap 'exit 0' TERM; while :; do sleep 0.05; done",
+    limitMs: 1_500,
+    exitCode: 0,
+    ending: { kind: 'timed_out', limitMs: 1_500 },
+  },
+  { name: 'signal', command: 'kill -KILL $$', limitMs: 30_000, exitCode: null, ending: { kind: 'signalled', signal: 'SIGKILL' } },
+  {
+    name: 'output overflow',
+    command: 'exec yes',
+    limitMs: 30_000,
+    exitCode: null,
+    ending: { kind: 'output_overflow', limitBytes: 32 * 1024 * 1024 },
+  },
+] as const
+
+for (const c of ENDINGS) {
+  test(`a check records how it ended: ${c.name}`, (t) => {
+    const r = runCheck(tempDir(t, 'conclave-record'), c.command, c.limitMs)
+    assert.deepEqual(r.ending, c.ending)
+    assert.equal(r.exitCode, c.exitCode)
+  })
+}
+
+test('a check records how it ended: a cwd that does not exist is a launch failure', (t) => {
+  const r = runCheck(join(tempDir(t, 'conclave-record'), 'gone'), 'exit 0', 30_000)
+  assert.equal(r.ending?.kind, 'not_launched')
+  assert.match(r.ending?.kind === 'not_launched' ? r.ending.message : '', /ENOENT/)
+  assert.equal(r.exitCode, null)
+})
+
+/** A record holding only this check, so any divergence is about the check. */
+function holding(check: CheckResult): RepoRecord {
+  return { root: '/r', head: 'h', branch: 'b', dirty: [], files: [], checks: [check], at: 0 }
+}
+
+const ended = (ending: NonNullable<CheckResult['ending']>, exitCode: number | null): CheckResult => ({
+  command: 'npm test',
+  relevance: 'required',
+  exitCode,
+  ending,
+  outputDigest: 'same',
+  durationMs: 1,
+})
+
+/** As it comes back from disk when written before `ending` existed. */
+function legacy(check: CheckResult): CheckResult {
+  const { ending: _, ...old } = check
+  const back = JSON.parse(JSON.stringify(old)) as CheckResult
+  assert.equal('ending' in back, false)
+  return back
+}
+
+function assertOneBlock(was: CheckResult, now: CheckResult, says: string): void {
+  const ds = compare(holding(was), holding(now))
+  assert.deepEqual(ds.map((d) => [d.severity, d.kind]), [['blocking', 'check_exit_changed']])
+  assert.ok(ds[0]!.detail.endsWith(says), ds[0]!.detail)
+}
+
+const PASS = ended({ kind: 'exited', code: 0 }, 0)
+
+test('two captures that both timed out do not reproduce each other', (t) => {
+  const dir = repo(t)
+  const take = () => capture({ root: dir, files: [], checks: ['exec sleep 60'], checkTimeoutMs: 500 })
+  const ds = compare(take(), take())
+  assert.deepEqual(ds.map((d) => [d.severity, d.kind]), [['blocking', 'check_exit_changed']])
+  assert.match(ds[0]!.detail, /at handoff, timed out at its 500 ms limit; now, timed out at its 500 ms limit$/)
+})
+
+// Each against itself, then against a pass in both directions. The trap case carries exitCode 0,
+// so comparing statuses calls it a match for the pass.
+const NOT_EXITS = [
+  { name: 'a timeout', check: ended({ kind: 'timed_out', limitMs: 500 }, null), says: 'timed out at its 500 ms limit' },
+  { name: 'a timeout that exited 0', check: ended({ kind: 'timed_out', limitMs: 500 }, 0), says: 'timed out at its 500 ms limit' },
+  { name: 'a signal', check: ended({ kind: 'signalled', signal: 'SIGKILL' }, null), says: 'was killed by SIGKILL' },
+  { name: 'a launch failure', check: ended({ kind: 'not_launched', message: 'ENOENT' }, null), says: 'could not be launched (ENOENT)' },
+  { name: 'an output overflow', check: ended({ kind: 'output_overflow', limitBytes: 9 }, null), says: 'was stopped for printing more than 9 bytes' },
+  { name: 'a legacy null', check: legacy(ended({ kind: 'timed_out', limitMs: 500 }, null)), says: 'ending unknown' },
+]
+
+for (const c of NOT_EXITS) {
+  test(`${c.name} on either side blocks once, and names both sides`, () => {
+    assertOneBlock(c.check, c.check, `at handoff, ${c.says}; now, ${c.says}`)
+    assertOneBlock(PASS, c.check, `at handoff, exited 0; now, ${c.says}`)
+    assertOneBlock(c.check, PASS, `at handoff, ${c.says}; now, exited 0`)
+  })
+}
+
+test('two different non-exits block, each named on its own side', () => {
+  const [timeout, , signal] = NOT_EXITS
+  assertOneBlock(timeout!.check, signal!.check, `at handoff, ${timeout!.says}; now, ${signal!.says}`)
+  assertOneBlock(signal!.check, timeout!.check, `at handoff, ${signal!.says}; now, ${timeout!.says}`)
+})
+
+test('a legacy numeric status still compares as the exit it was read as', () => {
+  const fail = ended({ kind: 'exited', code: 3 }, 3)
+  assert.deepEqual(compare(holding(legacy(PASS)), holding(PASS)), [])
+  assert.deepEqual(compare(holding(legacy(fail)), holding(fail)), [], 'a failure that reproduces is not a divergence')
+  assertOneBlock(legacy(PASS), fail, 'exited 0 at handoff, 3 now')
+  assertOneBlock(legacy(fail), PASS, 'exited 3 at handoff, 0 now')
+})
+
+test('a current record keeps its ending through JSON', () => {
+  const [, trapped] = NOT_EXITS
+  const back = JSON.parse(JSON.stringify(trapped!.check)) as CheckResult
+  assertOneBlock(back, PASS, `at handoff, ${trapped!.says}; now, exited 0`)
 })
