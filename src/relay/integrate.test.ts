@@ -313,8 +313,7 @@ test('a nonzero exit is red when required and only reported when informational',
  * Every way a check can fail to pass, each provoked for real (#448).
  *
  * All but the first used to arrive as `exitCode: null` or as a bare number, and the null ones
- * printed one sentence between them. `exec` in the sleeping check makes the sleep the process
- * the limit kills, so the test leaves nothing running behind it.
+ * printed one sentence between them.
  */
 const ENDINGS = [
   {

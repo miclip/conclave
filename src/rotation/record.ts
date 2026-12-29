@@ -23,7 +23,8 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { runInGroup } from '../process/groupRunner.ts'
 
 /**
  * How much a check's reproduction says about the transferred artifact.
@@ -166,13 +167,7 @@ export const DEFAULT_CHECK_TIMEOUT_MS = 600_000
 export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): CheckResult {
   const command = checkCommand(spec)
   const started = Date.now()
-  const r = spawnSync(command, {
-    cwd: root,
-    shell: true,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: MAX_CHECK_BUFFER,
-  })
+  const r = runInGroup({ command, cwd: root, timeoutMs, maxBuffer: MAX_CHECK_BUFFER })
   return {
     command,
     relevance: checkRelevance(spec),
@@ -180,7 +175,7 @@ export function runCheck(root: string, spec: CheckSpec, timeoutMs: number): Chec
     // would make an unrunnable check compare equal to a passing or failing one.
     exitCode: r.status,
     ending: endingOf(r, timeoutMs),
-    outputDigest: digest(normalize(`${r.stdout ?? ''}${r.stderr ?? ''}`)),
+    outputDigest: digest(normalize(`${r.stdout}${r.stderr}`)),
     durationMs: Date.now() - started,
   }
 }
@@ -250,6 +245,8 @@ function describeEnding(e: CheckEnding | undefined): string {
       return `was stopped for printing more than ${e.limitBytes} bytes`
     case 'not_launched':
       return `could not be launched (${e.message})`
+    case 'not_contained':
+      return `${describeEnding(e.ended)} but ${describeUncontained(e)}`
   }
 }
 

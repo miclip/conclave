@@ -3,8 +3,8 @@
  *
  * The relay could always be given a check time limit; no invocation could reach it. So nothing
  * here reads source or stops at an options object: both commands are driven through `main(...)`
- * with two seats and a merge, and what is asserted is the `timeout` the merged tree's check was
- * actually spawned with. Waiting out 600 s to prove a default is not a test anybody runs, and a
+ * with two seats and a merge, and what is asserted is the limit the merged tree's check was
+ * actually run under. Waiting out 600 s to prove a default is not a test anybody runs, and a
  * flag that is parsed and dropped looks the same at every earlier point.
  *
  *   node --test src/relay/checkTimeoutCli.test.ts
@@ -22,6 +22,7 @@ import { FLAG_SURFACE, main } from '../../bin/conclave.ts'
 import { parseCheckTimeout } from '../config/cliFlags.ts'
 import { formatSession, formatSessionJson } from '../workspace/sessionView.ts'
 import { readSession } from '../workspace/sessionRecord.ts'
+import { GROUP_RUNNER_HELPER, type GroupRequest } from '../process/groupRunner.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
@@ -88,7 +89,7 @@ interface Ran {
   code: number
   text: string
   created: string[]
-  /** The `timeout` of every spawn of exactly `check`, in order. */
+  /** The limit handed to the runner for every run of exactly `check`, in order. */
   timeouts: unknown[]
 }
 
@@ -109,7 +110,10 @@ async function run(
   const [log, error, spawnSync] = [console.log, console.error, childProcess.spawnSync]
   // Recorded and passed through, so the check really runs under the limit being reported.
   childProcess.spawnSync = ((...args: unknown[]) => {
-    if (args[0] === check) timeouts.push((args[1] as { timeout?: unknown }).timeout)
+    if ((args[1] as unknown[] | undefined)?.[0] === GROUP_RUNNER_HELPER) {
+      const request = JSON.parse((args[2] as { input: string }).input) as GroupRequest
+      if (request.command === check) timeouts.push(request.timeoutMs)
+    }
     return (spawnSync as (...a: unknown[]) => unknown)(...args)
   }) as typeof spawnSync
   syncBuiltinESMExports()
@@ -260,7 +264,7 @@ for (const [flags, ms] of [
 }
 
 test('the limit is always a whole number of milliseconds, and never zero', () => {
-  // `spawnSync` throws on a fraction and reads 0 as no limit at all.
+  // The runner reads 0 as no limit at all.
   assert.deepEqual(parseCheckTimeout('600'), { ms: 600_000 })
   assert.deepEqual(parseCheckTimeout('1.1'), { ms: 1100 })
   assert.deepEqual(parseCheckTimeout('0.0015'), { ms: 2 })
