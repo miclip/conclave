@@ -314,15 +314,16 @@ test('Codex /compact is allowed on evidence that compaction stays inside the rol
   assert.equal(entry?.disposition, 'allowed')
 })
 
-test('Codex /review is refused for stranding the seat, in both of its forms (#426)', () => {
+test('Codex /review is refused for its preset picker, and the form with instructions with it (#426)', () => {
   // Its description reads as a harmless work-mode change, which is how it came to be allowed.
-  // The refusal rests on what delivery does, so the reason must carry both measured failures:
-  // dropping either invites re-allowing the form it no longer mentions.
+  // The refusal rests on what the bare form does. The reason must also say why the other form is
+  // refused with it, and must not claim that one still strands the seat: it ends now (#586).
   for (const line of ['/review', '/review check calc.py']) {
     const ruling = ruleOnCommand(CODEX_COMMAND_POLICY, line)
     assert.equal(ruling.verdict, 'refused', line)
     assert.match(ruling.reason, /picker/, 'the bare form')
-    assert.match(ruling.reason, /no `Stop`/, 'the form with instructions')
+    assert.match(ruling.reason, /covers a command in every form/, 'the form with instructions')
+    assert.doesNotMatch(ruling.reason, /never sees it end|no `Stop`/, 'a failure that was fixed')
   }
 })
 
