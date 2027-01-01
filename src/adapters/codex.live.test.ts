@@ -286,7 +286,7 @@ test('#12 does /quit produce a SessionEnd on Codex?', { skip }, async (t) => {
 })
 
 test('#216 does a slash command raise UserPromptSubmit on Codex?', { skip }, async (t) => {
-  // THE EXPERIMENT #216 TURNS ON. `CODEX_COMMAND_POLICY` allows `/compact` and `/review`, and
+  // THE EXPERIMENT #216 TURNS ON. `CODEX_COMMAND_POLICY` allows `/compact`, and
   // `submitRaw` can deliver them -- but the correlation in `#onHook` has neither the raw-echo
   // exemption (#207) nor the harness-block one (#185). If a typed command raises
   // `UserPromptSubmit`, then a command sent between turns opens a turn, its echo lands while the

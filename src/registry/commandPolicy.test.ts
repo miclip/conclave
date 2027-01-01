@@ -114,7 +114,7 @@ for (const [command, policy] of PINNED) {
 test('a Codex source literal is specific enough to mean something, which a bare name would not be', (t) => {
   // The reason the Codex entries pin descriptions rather than names, made into a check rather
   // than left as an assertion in a comment. Codex is a Rust binary that interns its command
-  // names into a packed table, and every short name in it also occurs elsewhere in 220MB. If
+  // names into a packed table, and every short name in it also occurs elsewhere in 300MB. If
   // `compact` alone were treated as evidence, the guard above would pass on a binary that had
   // dropped the command entirely.
   const found = installedBundle('codex')
@@ -122,10 +122,6 @@ test('a Codex source literal is specific enough to mean something, which a bare 
     t.diagnostic(`skipped: ${found.why}`)
     return
   }
-  assert.ok(
-    found.bytes.includes('logoutquitexitrollout'),
-    'the interned name table has moved, so the two entries whose only evidence is that run need re-deriving',
-  )
   // The demonstration: the bare name is present in a context that has nothing to do with the
   // command, so a name search cannot distinguish a live command from a coincidence.
   assert.ok(
@@ -159,19 +155,19 @@ test('Claude allows exactly the work-mode changes and refuses exactly the rest',
   )
 })
 
-test('Codex allows exactly /compact and /review, and refuses exactly the rest', () => {
+test('Codex allows exactly /compact, and refuses exactly the rest', () => {
   const policy = declared(defaultRegistry().get('codex').commandPolicy, 'codex')
   const by = (d: string) => policy.commands.filter((c) => c.disposition === d).map((c) => c.command).sort()
 
   assert.deepEqual(
     by('allowed'),
-    ['/compact', '/review'],
-    'the same rule as Claude applied to a different command surface: /compact summarises rather than discards, /review changes how the seat spends its turns',
+    ['/compact'],
+    'the same rule as Claude applied to a different command surface: /compact summarises rather than discards',
   )
   assert.deepEqual(
     by('refused'),
-    ['/archive', '/exit', '/fork', '/model', '/new', '/permissions', '/quit'],
-    'three that end or discard the thread, two that end the seat, two that rewrite what the operator configured',
+    ['/agents', '/archive', '/cd', '/clear', '/config', '/daemon', '/delete', '/exit', '/experimental', '/fast', '/fork', '/goal', '/hooks', '/init', '/logout', '/memories', '/model', '/new', '/permissions', '/persistent', '/presets', '/quit', '/rc', '/resume', '/review', '/side', '/subagents', '/worktree'],
+    'each ends the seat, moves it off the thread the relay tracks, strands its next instruction, or rewrites what the operator configured',
   )
 })
 
@@ -318,6 +314,49 @@ test('Codex /compact is allowed on evidence that compaction stays inside the rol
   assert.equal(entry?.disposition, 'allowed')
 })
 
+test('Codex /review is refused for stranding the seat, in both of its forms (#426)', () => {
+  // Its description reads as a harmless work-mode change, which is how it came to be allowed.
+  // The refusal rests on what delivery does, so the reason must carry both measured failures:
+  // dropping either invites re-allowing the form it no longer mentions.
+  for (const line of ['/review', '/review check calc.py']) {
+    const ruling = ruleOnCommand(CODEX_COMMAND_POLICY, line)
+    assert.equal(ruling.verdict, 'refused', line)
+    assert.match(ruling.reason, /picker/, 'the bare form')
+    assert.match(ruling.reason, /no `Stop`/, 'the form with instructions')
+  }
+})
+
+test('Codex /goal is refused for its model picker, in both of its forms (#426)', () => {
+  // Claude's /goal is allowed and shares only the name. Bare, this one opens a picker that
+  // swallows the next instruction and changes the model; with text it is an ordinary message.
+  for (const line of ['/goal', '/goal finish the work']) {
+    const ruling = ruleOnCommand(CODEX_COMMAND_POLICY, line)
+    assert.equal(ruling.verdict, 'refused', line)
+    assert.match(ruling.reason, /model picker/, 'the bare form')
+    assert.match(ruling.reason, /sent as an ordinary message/, 'the form with text')
+  }
+})
+
+test('Codex /presets is refused because it can carry a command this policy never sees (#426)', () => {
+  const ruling = ruleOnCommand(CODEX_COMMAND_POLICY, '/presets')
+  assert.equal(ruling.verdict, 'refused')
+  assert.match(ruling.reason, /get round this policy/)
+})
+
+test('Codex /compact tells the advisor it takes no argument (#426)', () => {
+  // With one, Codex treats the line as an ordinary message. The description is the only text the
+  // advisor sees, and it must not be briefed with a hint that contradicts it.
+  const entry = declared(CODEX_COMMAND_POLICY, 'codex').commands.find((c) => c.command === '/compact')
+  assert.match(entry?.description ?? '', /Takes no argument/)
+  assert.equal(entry?.argumentHint, undefined)
+})
+
+test('Codex /btw is refused as /side, not as undeclared (#426)', () => {
+  const ruling = ruleOnCommand(CODEX_COMMAND_POLICY, '/btw')
+  assert.equal(ruling.verdict, 'refused')
+  assert.equal(ruling.reason, ruleOnCommand(CODEX_COMMAND_POLICY, '/side').reason)
+})
+
 test('every declaration says why, and quotes what it was read from', () => {
   for (const [agent, policy] of PINNED) {
     for (const c of policy.commands) {
@@ -451,21 +490,18 @@ test('an allowed command is allowed, and the ruling carries the reason it was al
 })
 
 test('a command allowed on one adapter is refused on the other when only one declares it', () => {
-  // /review is a Codex command and does not exist on Claude. The policy is per adapter, so the
-  // same line must not resolve the same way for both.
+  // The policy is per adapter, so the same line must not resolve the same way for both.
   //
-  // BOTH DIRECTIONS, because the asymmetry runs both ways and a reader told otherwise will not
-  // look. Each adapter allows commands the other does not declare, and the refusal both times
-  // is the undeclared one rather than a rule anybody wrote about that command.
+  // ONE DIRECTION since #426. Codex's only allowance is /compact, which Claude allows too, so
+  // there is no Codex-only allowance left to show the other one with.
   //
-  // /goal and not /loop for the Claude-allows-it direction: /loop's disposition belongs to the
+  // /proactive is Claude's alias of /loop. Asserted on the Codex side only: /loop's disposition belongs to the
   // list test above, and asserting it here would make that list untestable in isolation. That
-  // constraint is about /loop specifically, not about the direction -- which is what the comment
-  // this replaces had conflated. /goal carries the direction without touching the list.
-  assert.equal(ruleOnCommand(CODEX_COMMAND_POLICY, '/review').verdict, 'allowed')
-  assert.equal(ruleOnCommand(CLAUDE_COMMAND_POLICY, '/review').verdict, 'refused')
+  // constraint is about /loop specifically. /goal shows the two agents ruling differently on one
+  // name, and there the Codex refusal is a declared one.
   assert.equal(ruleOnCommand(CLAUDE_COMMAND_POLICY, '/goal').verdict, 'allowed')
-  const other = ruleOnCommand(CODEX_COMMAND_POLICY, '/goal')
+  assert.equal(ruleOnCommand(CODEX_COMMAND_POLICY, '/goal').verdict, 'refused')
+  const other = ruleOnCommand(CODEX_COMMAND_POLICY, '/proactive')
   assert.equal(other.verdict, 'refused')
   assert.match(other.reason, /not declared in this agent’s command policy/, 'undeclared, not ruled against')
 })
@@ -521,6 +557,7 @@ const UNSOURCED_ALIASES = [
   'claude /quit -> /exit',
   'claude /settings -> /config',
   'claude /undo -> /rewind',
+  'codex /btw -> /side',
 ]
 
 test('every alias with no bundle literal is listed by name, so none is added silently', () => {

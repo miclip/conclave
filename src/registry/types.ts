@@ -248,7 +248,7 @@ export interface InstructionCapabilities {
  * IT EXISTS and never what the OPERATOR configured. Everything in every declaration follows
  * from it.
  *
- *   - A work-mode change is ALLOWED. `/compact` on either pty CLI, `/review` on Codex: each
+ *   - A work-mode change is ALLOWED. `/compact` on either pty CLI, `/goal` on Claude: each
  *     alters how the seat spends its turns, and the seat, its context and its history all
  *     survive, so the relay's belief about the seat stays true across the change.
  *   - A command that ENDS OR DISCARDS CONTINUITY is REFUSED. The relay is left holding a seat
@@ -257,6 +257,9 @@ export interface InstructionCapabilities {
  *     continuity that is gone.
  *   - A command that ALTERS OPERATOR CONFIGURATION is REFUSED. The operator chose the seat's
  *     model, its permissions and its hooks, and the run report states those choices as fact.
+ *   - A command that LEAVES THE SEAT UNABLE TO TAKE ITS NEXT INSTRUCTION is REFUSED (#426):
+ *     it opens a picker that swallows what is typed next, or a turn the adapter never sees
+ *     end. Codex's `/review` does one or the other depending on its argument.
  *   - A command that MAKES THE SEAT'S WORK UNACCOUNTABLE was REFUSED on that ground alone, and
  *     `/loop` on Claude was the only one ever found. IT IS ALLOWED NOW, and the history is worth
  *     keeping because the reasoning is the point: a looped turn lands after `#exchangeTurn` has
