@@ -17,24 +17,13 @@
  * comment being a log of what has been seen rather than a claim about what exists.
  *
  * Names appear in the bundle that did NOT fire for that turn -- `session.execution.*`,
- * `session.reasoning.*`, `session.tool.*` -- because it used no tools and produced no reasoning
- * parts. They are deliberately NOT mapped here. Reading a name as a behaviour is the mistake
+ * `session.reasoning.*`, `session.tool.*`. Nor did they for turns that reasoned and used tools
+ * (#609): both arrive as PARTS, in `message.part.updated`. They are deliberately NOT mapped here. Reading a name as a behaviour is the mistake
  * this project already made once on this agent, and an unfired event is a guess about a payload
  * shape nobody has seen.
  */
 
-import type { AgentEvent } from '../../contract/session.ts'
 import type { ServerEvent } from './sse.ts'
-
-/** What the translator needs from the adapter to place an event in a run. */
-export interface TranslationContext {
-  /** The session this seat owns. Events for any other are not ours. */
-  sessionId: string
-  /** The turn in flight, if one is. */
-  openTurnKey?: string | undefined
-  next: () => number
-  now: () => number
-}
 
 /**
  * Which session an event is about, or `undefined` when it does not say.
@@ -68,9 +57,9 @@ export function isTransportLiveness(e: ServerEvent): boolean {
 /**
  * Whether this event is a seat that is still WORKING, as opposed to one worth showing a reader.
  *
- * Two questions that were being answered by one predicate (#226). `translate` returns an event
- * only for `message.part.delta`, and the silence clock was refreshed only where it returned one
- * -- so a turn whose work is tool calls refreshed nothing. Captured on a tool-using turn: ten
+ * Two questions that were being answered by one predicate (#226). Only
+ * `message.part.delta` becomes something to read, and the silence clock was once refreshed by
+ * nothing else -- so a turn whose work is tool calls refreshed nothing. Captured on a tool-using turn: ten
  * `message.part.updated`, one `message.part.delta`. A seat spending twelve minutes inside a
  * single long tool call -- `npm test` on this repo is exactly that, and it is what runs are told
  * to use -- had no way to say it was alive, and `DEFAULT_IDLE_MS` would reach it.
@@ -202,8 +191,27 @@ function describeError(err: unknown): string {
   return status === undefined ? `${name}: ${message}` : `${name}: ${message} (${status})`
 }
 
+/** The part an event is about, with its type when the event is the one that says it. */
+export function partOf(e: ServerEvent): { messageId: string; partId: string; type?: string | undefined } | undefined {
+  const p = e.properties ?? {}
+  if (e.type === 'message.part.delta') return { messageId: str(p['messageID']) ?? '', partId: str(p['partID']) ?? '' }
+  if (e.type !== 'message.part.updated') return undefined
+  const part = rec(p['part'])
+  const [messageId, partId] = [str(part['messageID']), str(part['id'])]
+  if (messageId === undefined || partId === undefined) return undefined
+  return { messageId, partId, type: str(part['type']) }
+}
+
+/** What the deltas of a part of this type are. Only `text` is the seat speaking (#609). */
+export function meaningOf(partType: string | undefined): 'text' | 'reasoning' | 'neither' | 'unknown' {
+  if (partType === undefined) return 'unknown'
+  return partType === 'text' || partType === 'reasoning' ? partType : 'neither'
+}
+
 /**
- * Text the child produced, if this event carries any.
+ * What this event adds to its part, if anything. NOT necessarily something the child said: a
+ * reasoning delta is identical to a reply's, `field: "text"` included, and only the part's type
+ * tells them apart (#609). See `meaningOf`.
  *
  * `message.part.delta` is the streaming form and the only one observed to carry incremental
  * text. Returning the DELTA rather than the accumulated message matters: a consumer that
@@ -221,35 +229,6 @@ export function textDelta(e: ServerEvent): string | undefined {
   if (typeof part === 'object' && part !== null) {
     const v = (part as Record<string, unknown>)['text']
     if (typeof v === 'string' && v !== '') return v
-  }
-  return undefined
-}
-
-/**
- * One server event as zero or one `AgentEvent`.
- *
- * ZERO IS THE COMMON CASE and is not a failure. Most of what the stream carries is about the
- * server rather than the seat -- plugins loading, catalogs updating, heartbeats -- and an
- * adapter that emitted something for each would fill a run's record with the server's
- * housekeeping. The events this returns are the ones a reader of a conclave run would recognise.
- */
-export function translate(e: ServerEvent, ctx: TranslationContext): AgentEvent | undefined {
-  // Not ours. A server shared between seats sends every seat's events here, and attributing
-  // another session's turn to this seat is worse than seeing nothing.
-  const sid = sessionOf(e)
-  if (sid !== undefined && sid !== ctx.sessionId) return undefined
-
-  const text = textDelta(e)
-  if (text !== undefined) {
-    return {
-      type: 'message',
-      role: 'assistant',
-      text,
-      ...(ctx.openTurnKey === undefined ? {} : { turnKey: ctx.openTurnKey as AgentEvent['turnKey'] }),
-      seq: ctx.next(),
-      at: ctx.now(),
-      provisional: false,
-    }
   }
   return undefined
 }

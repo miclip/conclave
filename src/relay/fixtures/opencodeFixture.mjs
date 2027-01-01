@@ -30,9 +30,9 @@
  *
  * ## What it emits
  *
- * The minimum the API adapter needs for an observed completion: `message.part.delta` carrying
- * the report, then `session.idle`, which is the terminal signal it grades `completed (proven)`
- * from. Staying quiet would leave the turn open until a clock ended it, so the fixture cannot
+ * One answered prompt as 1.18.27 streams it (`answeredPrompt`): the message and its part are
+ * announced, `message.part.delta` carries the report, and `session.idle` is the terminal signal
+ * the adapter grades `completed (proven)` from. Staying quiet would leave the turn open until a clock ended it, so the fixture cannot
  * accidentally pass by saying nothing.
  *
  * ## How it knows who it is
@@ -133,6 +133,7 @@ function implementerReply(turn) {
 }
 
 import { createServer } from 'node:http'
+import { answeredPrompt } from '../../adapters/opencodeApi/fakeServer.ts'
 
 /**
  * One session per seat, and every prompt on it answered the way the per-turn fixture answered.
@@ -172,12 +173,15 @@ const server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end('')
       let sent = ''
+      let id = 'msg_unnamed'
       try {
-        sent = (JSON.parse(body).parts ?? []).map((p) => p.text ?? '').join(' ')
+        const posted = JSON.parse(body)
+        sent = (posted.parts ?? []).map((p) => p.text ?? '').join(' ')
+        id = posted.messageID ?? id
       } catch {
         sent = ''
       }
-      setTimeout(() => answer(sent), 0)
+      setTimeout(() => answer(sent, id), 0)
       return
     }
     res.writeHead(200, { 'content-type': 'application/json' })
@@ -186,14 +190,13 @@ const server = createServer((req, res) => {
 })
 
 /** Compute the reply exactly as the per-turn fixture did, then say it and go idle. */
-function answer(sent) {
+function answer(sent, id) {
   prompt = sent
   const turn = nextTurn()
   const text = seat === 'advisor' ? advisorReply(turn) : implementerReply(turn)
-  push({ type: 'message.part.delta', properties: { sessionID: SESSION, text } })
-  // The terminal signal. Without it the turn stays open until a clock ends it (#220), which is
+  // Ends in the terminal signal. Without it the turn stays open until a clock ends it (#220), which is
   // a different verdict and would not prove what this file exists to prove.
-  push({ type: 'session.idle', properties: { sessionID: SESSION } })
+  answeredPrompt(SESSION, { id, text: sent }, [[['text', text]]]).forEach(push)
 }
 
 server.listen(0, '127.0.0.1', () => {

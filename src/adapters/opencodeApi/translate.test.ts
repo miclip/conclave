@@ -12,15 +12,13 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { partCloses } from './fakeServer.ts'
 import type { ServerEvent } from './sse.ts'
-import { isAbortError, isTransportLiveness, isTurnBoundary, sessionError, sessionOf, textDelta, translate } from './translate.ts'
+import { isAbortError, isTransportLiveness, isTurnBoundary, sessionError, meaningOf, partOf, sessionOf, textDelta } from './translate.ts'
 
-const ctx = (over: Partial<Parameters<typeof translate>[1]> = {}) => ({
-  sessionId: 'ses_ours',
-  openTurnKey: 'turn-1',
-  next: () => 1,
-  now: () => 1_700_000_000_000,
-  ...over,
+const delta = (text: string, sessionID = 'ses_ours'): ServerEvent => ({
+  type: 'message.part.delta',
+  properties: { sessionID, messageID: 'msg_1', partID: 'prt_1', field: 'text', delta: text },
 })
 
 test('a session event names the session it belongs to, however the payload spells it', () => {
@@ -31,25 +29,33 @@ test('a session event names the session it belongs to, however the payload spell
   assert.equal(sessionOf({ type: 'server.heartbeat', properties: {} }), undefined, 'server events belong to no session')
 })
 
-test('another session’s events are not this seat’s', () => {
-  const e: ServerEvent = { type: 'message.part.delta', properties: { sessionID: 'ses_theirs', text: 'hello' } }
-  assert.equal(translate(e, ctx()), undefined, 'a delta for another session must produce nothing here')
-})
-
-test('a text delta is child output, and is the DELTA rather than the whole message', () => {
+test('a delta is what was ADDED, and names its session, message and part', () => {
   // Re-emitting the accumulated message on every delta would report a turn's output once per
   // delta, and the relay's narration would grow quadratically across a long turn.
-  const e: ServerEvent = { type: 'message.part.delta', properties: { sessionID: 'ses_ours', text: 'part' } }
-  const out = translate(e, ctx())
-  assert.equal(out?.type, 'message')
-  assert.equal(out && 'text' in out ? out.text : undefined, 'part')
-  assert.equal(out && 'role' in out ? out.role : undefined, 'assistant')
+  assert.equal(textDelta(delta('part')), 'part')
+  assert.equal(sessionOf(delta('part', 'ses_theirs')), 'ses_theirs')
+  assert.deepEqual(partOf(delta('part')), { messageId: 'msg_1', partId: 'prt_1' }, 'and no type: it never says')
+})
+
+test('#609 an update says what type its part is, and is not itself something said', () => {
+  const update = partCloses({ sessionID: 'ses_ours', messageID: 'msg_1', partID: 'prt_1' }, 'reasoning', 'private') as ServerEvent
+  assert.deepEqual(partOf(update), { messageId: 'msg_1', partId: 'prt_1', type: 'reasoning' })
+  assert.equal(textDelta(update), undefined, 'its text repeats the deltas')
+  assert.equal(partOf({ type: 'message.part.updated', properties: { part: { type: 'tool' } } }), undefined, 'one that names no part identifies none')
+})
+
+test('#609 only a text part is the seat speaking, and a part nobody has announced is not one yet', () => {
+  // A reasoning delta looks the same as a reply's, so showing one on a guess is how reasoning got out.
+  assert.deepEqual(
+    ['text', 'reasoning', 'tool', 'step-start', 'a-kind-nobody-has-seen', undefined].map(meaningOf),
+    ['text', 'reasoning', 'neither', 'neither', 'neither', 'unknown'],
+  )
 })
 
 test('an empty delta carries nothing and is not child output', () => {
   // A seat proves it is working by SAYING something. An empty part is the stream's bookkeeping,
   // and counting it would hold the silence clock open on a turn producing nothing.
-  assert.equal(textDelta({ type: 'message.part.delta', properties: { text: '' } }), undefined)
+  assert.equal(textDelta(delta('')), undefined)
 })
 
 test('session.idle is the turn boundary, and nothing else observed is', () => {
@@ -80,14 +86,14 @@ test('heartbeats are transport liveness, not seat activity', () => {
   // working, so it must never reach the silence clock as child output.
   assert.equal(isTransportLiveness({ type: 'server.heartbeat' }), true)
   assert.equal(isTransportLiveness({ type: 'server.connected' }), true)
-  assert.equal(translate({ type: 'server.heartbeat' }, ctx()), undefined, 'and it is not an agent event')
+  assert.equal(textDelta({ type: 'server.heartbeat' }), undefined, 'and it says nothing')
 })
 
 test('the server’s own housekeeping produces nothing', () => {
   // Most of the stream is not about the seat. Emitting something per frame would fill a run's
   // record with plugin loads and catalog updates.
   for (const t of ['plugin.added', 'catalog.updated', 'reference.updated', 'integration.updated', 'session.diff']) {
-    assert.equal(translate({ type: t, properties: { sessionID: 'ses_ours' } }, ctx()), undefined, `${t} must not become an event`)
+    assert.equal(textDelta({ type: t, properties: { sessionID: 'ses_ours', text: 'x' } }), undefined, `${t} must not become output`)
   }
 })
 
@@ -96,7 +102,7 @@ test('an event whose names were never observed firing is not mapped', () => {
   // NOT fire for the probed turn, so their payload shapes are unknown. Mapping them would be
   // reading a name as a behaviour — the mistake already made once on this agent (#215).
   for (const t of ['session.execution.succeeded', 'session.reasoning.delta', 'session.tool.progress']) {
-    assert.equal(translate({ type: t, properties: { sessionID: 'ses_ours' } }, ctx()), undefined)
+    assert.equal(textDelta({ type: t, properties: { sessionID: 'ses_ours', delta: 'x' } }), undefined)
     assert.equal(isTurnBoundary({ type: t }), false, `${t} must not be treated as a boundary on the strength of its name`)
   }
 })

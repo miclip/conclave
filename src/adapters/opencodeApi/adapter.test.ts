@@ -19,6 +19,7 @@ import test from 'node:test'
 import type { AgentEvent, TurnEndEvent } from '../../contract/session.ts'
 import { activeTurn } from '../../outcomes/activeTurn.ts'
 import { OpenCodeApiAdapter } from './adapter.ts'
+import { partAdds, partCloses, partOpens, streamed, type PartPlace } from './fakeServer.ts'
 
 /** A stand-in OpenCode server: sessions, prompts, and an SSE stream a test can push into. */
 function fakeOpenCode(): {
@@ -176,7 +177,7 @@ test('streamed text is child output while the turn is still open', async () => {
   const { adapter, fake, seen, stop } = await seat()
   try {
     await adapter.send('write something', { kind: 'orchestrator' })
-    fake.push({ type: 'message.part.delta', properties: { sessionID: 'ses_fake', text: 'partial' } })
+    pushAll(fake, [...takenUp(fake, 0), partOpens(at(0), 'text'), partAdds(at(0), 'partial')])
     // PAST THE FLUSH INTERVAL. Deltas are coalesced (#219) -- a token at a time is not narration
     // a human can read -- so text appears one flush later rather than one event later.
     await settle(FLUSH_SETTLE_MS)
@@ -290,16 +291,10 @@ test('#220 a turn that goes silent is ended by the clock, not left open forever'
   }
 })
 
-// NOT TESTED HERE, and stated rather than faked: that streamed output pushes the silence
-// deadline out. A test was written for it and REMOVED, because it passed with the activity
-// record deleted -- the clock never fired inside its window either way, so it asserted nothing
-// while looking like a guard. Two mutations proved that: removing `touch` and removing
-// `lastActivityAt` both left it green.
-//
-// The mechanism is shared with the pty adapters -- the watchdog reads `lastActivityAt` and this
-// adapter sets it on every child event -- and `watchdog.test.ts` covers the clock itself. What is
-// missing is an adapter-level test that the wiring between them is connected, and that is worth
-// having: the whole of #220 was wiring that was never connected.
+// That streamed output pushes the silence deadline out is tested further down, by '#609 reasoning
+// keeps the silence clock off'. An earlier test for it was removed because the clock never fired
+// inside its window, so it stayed green with the activity record deleted. That one streams deltas
+// alone for twice the silence budget, and then sees the clock fire.
 
 test('a second prompt into a working session is refused rather than queued', async () => {
   // The server would take it: it answers 204 and folds the prompt into the work in hand, so the
@@ -444,8 +439,8 @@ test('#224 a turn nothing went wrong in is still completed and proven', async ()
 })
 
 test('#226 a turn working inside a tool is not killed by the silence clock', async () => {
-  // THE DEFECT, as the clock sees it. `translate` returns an event only for
-  // `message.part.delta`, and the silence clock was refreshed only where it returned one -- so a
+  // THE DEFECT, as the clock sees it. Only `message.part.delta` becomes something to read, and the
+  // silence clock was refreshed by nothing else -- so a
   // turn spent inside a long tool call refreshed nothing. Captured on a real tool-using turn:
   // ten `message.part.updated`, one delta. `npm test` on this repo is minutes, and it is what
   // runs are told to check with.
@@ -620,8 +615,9 @@ const takenUp = (fake: Seat['fake'], n: number): unknown[] => [
   event('session.status', { status: { type: 'busy' } }),
   event('message.updated', { info: { id: `msg_reply_${n}`, sessionID: 'ses_fake', role: 'assistant', parentID: promptId(fake, n) } }),
 ]
-const says = (n: number, delta: string): unknown =>
-  event('message.part.delta', { messageID: `msg_reply_${n}`, partID: `prt_${n}`, field: 'text', delta })
+const at = (n: number, partID = `prt_${n}`, messageID = `msg_reply_${n}`): PartPlace => ({ sessionID: 'ses_fake', messageID, partID })
+/** A whole text part of reply `n`. One still being written is `partOpens` and `partAdds`. */
+const says = (n: number, ...deltas: string[]): unknown[] => streamed(at(n), 'text', ...deltas)
 const finished = (fake: Seat['fake'], n: number, error?: unknown): unknown =>
   event('message.updated', {
     info: {
@@ -630,7 +626,7 @@ const finished = (fake: Seat['fake'], n: number, error?: unknown): unknown =>
     },
   })
 const answered = (fake: Seat['fake'], n: number, text: string): unknown[] => [
-  ...takenUp(fake, n), says(n, text), finished(fake, n), ...IDLE,
+  ...takenUp(fake, n), ...says(n, text), finished(fake, n), ...IDLE,
 ]
 
 /** One turn's endings and withdrawals, in order. A revision naming no one ending is spelled out. */
@@ -703,8 +699,7 @@ test('#597 text and tools after a deadline belong to that turn, and do not end o
   await pastDeadline(async (s, key) => {
     pushAll(s.fake, [
       ...takenUp(s.fake, 0),
-      says(0, 'late '),
-      says(0, 'words'),
+      ...says(0, 'late ', 'words'),
       event('message.part.updated', { part: { type: 'tool', messageID: 'msg_reply_0', tool: 'bash', state: { status: 'running' } } }),
     ])
     // Past the flush, and past another whole silence budget: output must not re-arm the clock.
@@ -913,7 +908,7 @@ for (const [which, unseen] of [
         if (route !== 'prompt_async' || ++prompts === 1) return false
         // Recorded 1 ms and 49 ms after this POST, both times before its answer.
         const leftovers = [
-          ...(unseen ? [says(0, 'old words'), event('session.error', { error: ABORTED })] : []),
+          ...(unseen ? [partAdds(at(0), 'old words'), event('session.error', { error: ABORTED })] : []),
           finished(s.fake, 0, ABORTED),
           ...IDLE,
         ]
@@ -923,7 +918,7 @@ for (const [which, unseen] of [
         return true
       }
       const first = await s.adapter.send('one', SEND)
-      pushAll(s.fake, [...takenUp(s.fake, 0), says(0, 'counting')])
+      pushAll(s.fake, [...takenUp(s.fake, 0), partOpens(at(0), 'text'), partAdds(at(0), 'counting')])
       await settle()
       await s.adapter.cancel()
       const second = await s.adapter.send('two', SEND)
@@ -1079,7 +1074,7 @@ test('#597 an old reply still trickling in after the next prompt is taken up is 
     await settle()
     await s.adapter.cancel()
     const second = await s.adapter.send('two', SEND)
-    pushAll(s.fake, [...takenUp(s.fake, 1), says(0, 'old'), finished(s.fake, 0, ABORTED), says(1, 'new'), finished(s.fake, 1), ...IDLE])
+    pushAll(s.fake, [...takenUp(s.fake, 1), ...says(0, 'old'), finished(s.fake, 0, ABORTED), ...says(1, 'new'), finished(s.fake, 1), ...IDLE])
     await settle()
     assert.deepEqual(s.seen.flatMap((e) => (e.type === 'message' ? [[e.turnKey, e.text]] : [])), [[second, 'new']])
     assert.deepEqual(endings(s.seen, second), ['completed/proven'])
@@ -1108,8 +1103,12 @@ const step = (fake: Seat['fake'], n: number, id: string, how: { finish?: string;
 const FAILED = event('session.error', { error: { name: 'UnknownError', data: { message: 'Model not found' } } })
 
 /** A seat whose first turn ended as `how`, with the second prompt just sent. */
-async function afterBadEnding(how: 'abort' | 'failure', body: (s: Seat, second: unknown) => Promise<void>): Promise<void> {
-  await withSeat({}, async (s) => {
+async function afterBadEnding(
+  how: 'abort' | 'failure',
+  body: (s: Seat, second: unknown) => Promise<void>,
+  opts: Parameters<typeof seat>[0] = {},
+): Promise<void> {
+  await withSeat(opts, async (s) => {
     await s.adapter.send('one', SEND)
     pushAll(s.fake, takenUp(s.fake, 0))
     if (how === 'abort') await s.adapter.cancel()
@@ -1132,7 +1131,7 @@ for (const [what, old] of [
       const standing: Record<string, string[]> = {}
       for (const [when, events] of [
         ['echoed', [echo, busy]],
-        ['reply begun', [reply, says(1, 'working')]],
+        ['reply begun', [reply, partOpens(at(1), 'text'), partAdds(at(1), 'working')]],
       ['finishing', [event('message.updated', { info: { id: 'msg_reply_1', role: 'assistant', parentID: promptId(s.fake, 1), finish: 'stop' } })]],
         ['tool step done', [step(s.fake, 1, 'msg_reply_1', { finish: 'tool-calls' })]],
         ['next step begun', [event('message.updated', { info: { id: 'msg_step_2', role: 'assistant', parentID: promptId(s.fake, 1) } })]],
@@ -1470,5 +1469,907 @@ test('#597 a stream that ends by itself during an abandoned close says nothing o
     await closing
     await settle()
     assert.deepEqual(endings(s.seen, key), [])
+  })
+})
+
+// --- #609: reasoning streams exactly as a reply does, and is not one ------------------------------
+
+const PRIVATE = 'PRIVATE-REASONING'
+const thinks = (n: number, part = `prt_think_${n}`, message?: string): unknown[] =>
+  streamed(at(n, part, message), 'reasoning', 'weighing ', PRIVATE, ' again')
+
+/** One turn's text, joined as the relay joins it when it rebuilds a report from the stream. */
+const reportOf = (seen: AgentEvent[], key: unknown): string =>
+  seen.flatMap((e) => (e.type === 'message' && e.turnKey === key ? [e.text.trim()] : [])).filter(Boolean).join('\n\n')
+const thinkingOf = (seen: AgentEvent[], key: unknown): AgentEvent[] =>
+  seen.filter((e) => e.type === 'thinking' && e.turnKey === key)
+const leaks = (seen: AgentEvent[]): boolean => JSON.stringify(seen).includes(PRIVATE)
+
+test('#609 reasoning is thinking, and only the reply is a message', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('Reply with exactly THIRD', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), ...thinks(0), ...says(0, 'TH', 'IRD'), finished(s.fake, 0), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { report: reportOf(s.seen, key), thought: thinkingOf(s.seen, key).length > 0, leaks: leaks(s.seen), endings: endings(s.seen, key) },
+      { report: 'THIRD', thought: true, leaks: false, endings: ['completed/proven'] },
+    )
+  })
+})
+
+test('#609 a turn that only reasons says nothing, and still completes', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), ...thinks(0), finished(s.fake, 0), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { messages: s.seen.filter((e) => e.type === 'message').length, thought: thinkingOf(s.seen, key).length > 0, endings: endings(s.seen, key) },
+      { messages: 0, thought: true, endings: ['completed/proven'] },
+    )
+  })
+})
+
+test('#609 reasoning and reply deltas that interleave are told apart by their part', async () => {
+  // Not recorded: parts never overlapped. Nothing in a delta promises that they will not.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const [thought, reply] = [at(0, 'prt_think'), at(0)]
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      partOpens(thought, 'reasoning'), partOpens(reply, 'text'),
+      partAdds(thought, PRIVATE), partAdds(reply, 'one '),
+      partAdds(thought, PRIVATE), partAdds(reply, 'two'),
+      partCloses(thought, 'reasoning', PRIVATE + PRIVATE), partCloses(reply, 'text', 'one two'),
+      finished(s.fake, 0), ...IDLE,
+    ])
+    await settle()
+    assert.deepEqual({ report: reportOf(s.seen, key), leaks: leaks(s.seen) }, { report: 'one two', leaks: false })
+  })
+})
+
+for (const [what, reasons, gapMs] of [
+  // The model with reasoning off: the replies run together without any.
+  ['no reasoning, all within one flush', false, 0],
+  ['reasoning before each, all within one flush', true, 0],
+  ['reasoning before each, a flush apart', true, FLUSH_SETTLE_MS],
+] as const) {
+  test(`#609 what is said before and after a tool stays two lines (${what})`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('read it', SEND)
+      const tool = (status: string): unknown =>
+        event('message.part.updated', {
+          part: { id: 'prt_tool', messageID: 'msg_reply_0', sessionID: 'ses_fake', type: 'tool', tool: 'bash', callID: 'call_1', state: { status } },
+        })
+      const before = "I'll read the file."
+      pushAll(s.fake, [
+        ...takenUp(s.fake, 0),
+        ...(reasons ? thinks(0) : []),
+        partOpens(at(0), 'text'), partAdds(at(0), before),
+        // Recorded: the text before a tool is closed only after the tool has been announced.
+        tool('pending'), tool('running'), partCloses(at(0), 'text', before), tool('completed'),
+        step(s.fake, 0, 'msg_reply_0', { finish: 'tool-calls' }),
+      ])
+      await settle(gapMs)
+      const next = 'msg_reply_0b'
+      pushAll(s.fake, [
+        event('message.updated', { info: { id: next, sessionID: 'ses_fake', role: 'assistant', parentID: promptId(s.fake, 0) } }),
+        ...(reasons ? thinks(0, 'prt_think_0b', next) : []),
+        ...streamed(at(0, 'prt_0b', next), 'text', 'It says ', 'blue.'),
+        step(s.fake, 0, next, { finish: 'stop' }),
+        ...IDLE,
+      ])
+      await settle()
+      assert.match(reportOf(s.seen, key), /^I'll read the file\.\n+It says blue\.$/)
+      assert.deepEqual(
+        { thought: thinkingOf(s.seen, key).length > 0, leaks: leaks(s.seen), endings: endings(s.seen, key) },
+        { thought: reasons, leaks: false, endings: ['completed/proven'] },
+      )
+    })
+  })
+}
+
+test('#609 only a text part speaks: a delta for any other kind is neither a reply nor reasoning', async () => {
+  // None was recorded streaming. A delta looks the same whatever it belongs to, so it is the part that decides.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      ...['tool', 'step-start', 'step-finish', 'a-kind-nobody-has-seen'].flatMap((type) => streamed(at(0, `prt_${type}`), type, `<${type}>`)),
+      ...says(0, 'the reply'), finished(s.fake, 0), ...IDLE,
+    ])
+    await settle()
+    assert.deepEqual(
+      { report: reportOf(s.seen, key), thinking: thinkingOf(s.seen, key).length },
+      { report: 'the reply', thinking: 0 },
+    )
+  })
+})
+
+test('#609 the prompt is announced as a text part too, and is not the seat speaking', async () => {
+  // Recorded: it arrives whole, in an update with no deltas, under the user's message.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('the prompt itself', SEND)
+    const [echo, ...rest] = answered(s.fake, 0, 'the reply')
+    const prompt = event('message.part.updated', {
+      part: { id: 'prt_prompt', messageID: promptId(s.fake, 0), sessionID: 'ses_fake', type: 'text', text: 'the prompt itself' },
+    })
+    pushAll(s.fake, [echo, prompt, ...rest])
+    await settle()
+    assert.equal(reportOf(s.seen, key), 'the reply')
+  })
+})
+
+test('#609 each turn’s reasoning and reply are its own', async () => {
+  await withSeat({}, async (s) => {
+    const keys: unknown[] = []
+    for (const [n, text] of ['first', 'second'].entries()) {
+      keys.push(await s.adapter.send(text, SEND))
+      pushAll(s.fake, [...takenUp(s.fake, n), ...thinks(n), ...says(n, text), finished(s.fake, n), ...IDLE])
+      await settle()
+    }
+    assert.deepEqual(
+      { reports: keys.map((k) => reportOf(s.seen, k)), thought: keys.map((k) => thinkingOf(s.seen, k).length > 0), leaks: leaks(s.seen) },
+      { reports: ['first', 'second'], thought: [true, true], leaks: false },
+    )
+  })
+})
+
+test('#609 an old turn’s parts, announced in it and still streaming after it, are not the next turn’s', async () => {
+  await withSeat({}, async (s) => {
+    const [thought, reply] = [at(0, 'prt_think'), at(0)]
+    await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), partOpens(thought, 'reasoning'), partOpens(reply, 'text')])
+    await settle()
+    await s.adapter.cancel()
+    // Between turns there is no open turn to hold text against, and reasoning is still not text.
+    pushAll(s.fake, [partAdds(thought, PRIVATE)])
+    await settle()
+    const second = await s.adapter.send('two', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 1), partAdds(thought, PRIVATE), partAdds(reply, 'old text')])
+    await settle(FLUSH_SETTLE_MS)
+    assert.equal(thinkingOf(s.seen, second).length, 0, 'the old turn’s reasoning is not this one’s')
+    pushAll(s.fake, [...thinks(1), partAdds(reply, 'old text'), ...says(1, 'new'), finished(s.fake, 1), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { report: reportOf(s.seen, second), thought: thinkingOf(s.seen, second).length > 0, leaks: leaks(s.seen), endings: endings(s.seen, second) },
+      { report: 'new', thought: true, leaks: false, endings: ['completed/proven'] },
+    )
+  })
+})
+
+test('#609 a long stretch of reasoning is a few thinking events that carry nothing', async () => {
+  // Coalesced for #219's reason, and `ThinkingEvent` carries nothing so that nothing can render it.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const [thought, reply] = [at(0, 'prt_think'), at(0)]
+    pushAll(s.fake, [...takenUp(s.fake, 0), partOpens(thought, 'reasoning')])
+    for (let i = 0; i < 10; i++) {
+      pushAll(s.fake, Array.from({ length: 20 }, () => partAdds(thought, `${PRIVATE} `)))
+      await settle(50)
+    }
+    const whileThinking = thinkingOf(s.seen, key)
+    pushAll(s.fake, [partCloses(thought, 'reasoning', `${PRIVATE} `.repeat(200)), partOpens(reply, 'text')])
+    pushAll(s.fake, Array.from({ length: 200 }, () => partAdds(reply, 'w ')))
+    pushAll(s.fake, [partCloses(reply, 'text', 'w '.repeat(200)), finished(s.fake, 0), ...IDLE])
+    await settle()
+    const thinking = thinkingOf(s.seen, key)
+    const messages = s.seen.filter((e) => e.type === 'message').length
+    assert.ok(whileThinking.length > 0, 'it is said while the seat is still reasoning, not once it has finished')
+    assert.ok(thinking.length <= 10, `200 deltas of reasoning became ${thinking.length} events`)
+    assert.ok(messages >= 1 && messages <= 3, `200 deltas of reply became ${messages} messages`)
+    for (const e of thinking) assert.deepEqual(Object.keys(e).sort(), ['at', 'provisional', 'seq', 'turnKey', 'type'])
+    assert.equal(reportOf(s.seen, key), 'w '.repeat(200).trim())
+  })
+})
+
+test('#609 reasoning keeps the silence clock off, delta by delta, and stopping lets it fire', async () => {
+  await withSeat(GO_QUIET, async (s) => {
+    const key = await s.adapter.send('think hard', SEND)
+    const thought = at(0, 'prt_think')
+    pushAll(s.fake, [...takenUp(s.fake, 0), partOpens(thought, 'reasoning')])
+    // Deltas alone, for twice the silence budget: an announcement would refresh the clock by itself.
+    for (let i = 0; i < 5; i++) {
+      await settle(120)
+      pushAll(s.fake, [partAdds(thought, PRIVATE)])
+    }
+    await settle(30)
+    assert.deepEqual(endings(s.seen, key), [], 'a seat that is reasoning is working')
+    await until('the deadline', () => endings(s.seen, key).length > 0)
+    assert.deepEqual(
+      { endings: endings(s.seen, key), messages: s.seen.filter((e) => e.type === 'message').length, thought: thinkingOf(s.seen, key).length > 0 },
+      { endings: [OPEN], messages: 0, thought: true },
+    )
+  })
+})
+
+// --- #609: a delta whose part, or whose message, is not known yet ---------------------------------
+//
+// NOT recorded: all 176 deltas came after both. But showing one on a guess is how reasoning got out,
+// and dropping one on a guess would lose a reply, so it is held until the stream says what it is.
+
+const unknown = at(0, 'prt_unknown')
+/** Everything said on any turn or none, since a late release could land on either. */
+const allText = (seen: AgentEvent[]): string => seen.flatMap((e) => (e.type === 'message' ? [e.text] : [])).join('')
+/** Warnings about what could not be identified. No test using this has the server report an error. */
+const warnings = (seen: AgentEvent[]) => seen.filter((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error')
+
+/** The same, where the turn before did end on an error the server reported. */
+const warningsAfter = (seen: AgentEvent[], key: unknown) => warnings(seen.slice(seen.findIndex((e) => e.type === 'turn_start' && e.turnKey === key)))
+
+/** One warning, not fatal, that says what it is about without quoting it. */
+function assertWarned(seen: AgentEvent[], when: string): void {
+  const all = warnings(seen)
+  assert.equal(all.length, 1, `${when}: one warning, however much was held; got ${JSON.stringify(all.map((e) => e.message.slice(0, 200)))}`)
+  assert.equal(all[0]!.fatal, false, 'the seat can go on')
+  assert.match(all[0]!.message, /\bpart/i, 'it says what was withheld')
+  const turn = seen.findLast((e, i) => e.type === 'turn_start' && i < seen.indexOf(all[0]!))
+  assert.equal(all[0]!.turnKey, turn?.turnKey, 'and which turn it is about, if any')
+  assert.ok(!leaks(seen), 'and nothing withheld is in it or anywhere else')
+}
+
+for (const [what, type, resolved] of [
+  ['an announcement', 'text', [partOpens(unknown, 'text'), partAdds(unknown, 'three'), partCloses(unknown, 'text', 'one two three')]],
+  ['a closing update, which repeats the whole text', 'text', [partAdds(unknown, 'three'), partCloses(unknown, 'text', 'one two three')]],
+  ['an announcement', 'reasoning', [partOpens(unknown, 'reasoning'), partAdds(unknown, 'three'), partCloses(unknown, 'reasoning', 'one two three')]],
+  ['a closing update', 'reasoning', [partAdds(unknown, 'three'), partCloses(unknown, 'reasoning', 'one two three')]],
+  ['an announcement', 'tool', [partOpens(unknown, 'tool')]],
+] as const) {
+  test(`#609 deltas ahead of their part are held, and ${what} says they were ${type}`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      pushAll(s.fake, [...takenUp(s.fake, 0), partAdds(unknown, 'one '), partAdds(unknown, 'two ')])
+      await settle(FLUSH_SETTLE_MS)
+      assert.equal(allText(s.seen), '', 'nothing is shown before it is known to be a reply')
+      pushAll(s.fake, [...resolved, ...says(0, 'Reply.'), finished(s.fake, 0), ...IDLE])
+      await settle()
+      assert.match(reportOf(s.seen, key), type === 'text' ? /^one two three\n*Reply\.$/ : /^Reply\.$/)
+      assert.deepEqual(
+        { thought: thinkingOf(s.seen, key).length > 0, warnings: warnings(s.seen).length, endings: endings(s.seen, key) },
+        { thought: type === 'reasoning', warnings: 0, endings: ['completed/proven'] },
+      )
+    })
+  })
+}
+
+test('#609 held text keeps its place among the parts around it', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const [a, b, c] = [at(0, 'prt_a'), at(0, 'prt_b'), at(0, 'prt_c')]
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      partAdds(a, 'first'),
+      partAdds(b, PRIVATE),
+      ...streamed(c, 'text', 'third'),
+      // Learned in the other order from the one they were said in.
+      partOpens(b, 'reasoning'), partOpens(a, 'text'),
+      finished(s.fake, 0), ...IDLE,
+    ])
+    await settle()
+    assert.match(reportOf(s.seen, key), /^first\n*third$/)
+    assert.deepEqual({ leaks: leaks(s.seen), warnings: warnings(s.seen).length }, { leaks: false, warnings: 0 })
+  })
+})
+
+test('#609 only an update for the same part, message and session says what a held delta is', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      partAdds(unknown, PRIVATE),
+      partOpens({ ...unknown, sessionID: 'ses_someone_else' }, 'text'),
+      partOpens({ ...unknown, messageID: 'msg_someone_else' }, 'text'),
+      partOpens({ ...unknown, partID: 'prt_someone_else' }, 'text'),
+      ...says(0, 'the reply'),
+    ])
+    await settle(FLUSH_SETTLE_MS)
+    assert.equal(leaks(s.seen), false)
+    pushAll(s.fake, [finished(s.fake, 0), ...IDLE])
+    await settle()
+    assertWarned(s.seen, 'none of them matched')
+    assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'the reply', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 another session’s unknown deltas are neither held here nor warned about', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), partAdds({ ...unknown, sessionID: 'ses_someone_else' }, PRIVATE), ...says(0, 'mine'), finished(s.fake, 0), ...IDLE])
+    await settle()
+    assert.deepEqual({ report: reportOf(s.seen, key), warnings: warnings(s.seen).length, leaks: leaks(s.seen) }, { report: 'mine', warnings: 0, leaks: false })
+  })
+})
+
+for (const [whose, parent] of [['this turn’s', 1], ['an old turn’s', 0]] as const) {
+  test(`#609 a part of a message nobody has placed is held until it turns out to be ${whose}`, async () => {
+    await withSeat({}, async (s) => {
+      await s.adapter.send('one', SEND)
+      pushAll(s.fake, answered(s.fake, 0, 'first'))
+      await settle()
+      const second = await s.adapter.send('two', SEND)
+      const message = 'msg_unplaced'
+      pushAll(s.fake, [
+        ...takenUp(s.fake, 1),
+        ...streamed(at(1, 'prt_t', message), 'reasoning', PRIVATE),
+        ...streamed(at(1, 'prt_u', message), 'text', 'unplaced'),
+      ])
+      await settle(FLUSH_SETTLE_MS)
+      assert.deepEqual(
+        { report: reportOf(s.seen, second), thinking: thinkingOf(s.seen, second).length },
+        { report: '', thinking: 0 },
+        'credited to nobody until its message says which prompt it answers',
+      )
+      pushAll(s.fake, [
+        event('message.updated', { info: { id: message, sessionID: 'ses_fake', role: 'assistant', parentID: promptId(s.fake, parent) } }),
+        ...says(1, 'Reply.'), finished(s.fake, 1), ...IDLE,
+      ])
+      await settle()
+      assert.match(reportOf(s.seen, second), parent === 1 ? /^unplaced\n*Reply\.$/ : /^Reply\.$/)
+      assert.deepEqual(
+        { thought: thinkingOf(s.seen, second).length > 0, warnings: warnings(s.seen).length, leaks: leaks(s.seen), endings: endings(s.seen, second) },
+        { thought: parent === 1, warnings: 0, leaks: false, endings: ['completed/proven'] },
+      )
+    })
+  })
+}
+
+for (const [what, deltas] of [
+  ['in a few large deltas', Array.from({ length: 40 }, () => PRIVATE.padEnd(50_000, '.'))],
+  ['in very many small ones', Array.from({ length: 20_000 }, () => PRIVATE)],
+] as const) {
+  test(`#609 what is held is bounded: too much (${what}) is given up with one warning, while the turn goes on`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      pushAll(s.fake, [...takenUp(s.fake, 0), ...says(0, 'before')])
+      pushAll(s.fake, deltas.map((d) => partAdds(unknown, d)))
+      await until('the warning', () => warnings(s.seen).length > 0)
+      assert.deepEqual(endings(s.seen, key), [], 'said while the turn is open, not saved for its end')
+      // Learned too late to be whole. A tail of it passed off as the reply would be worse than none.
+      pushAll(s.fake, [partOpens(unknown, 'reasoning'), partAdds(unknown, PRIVATE), ...streamed(at(0, 'prt_after'), 'text', 'after'), finished(s.fake, 0), ...IDLE])
+      await until('the ending', () => endings(s.seen, key).length > 0)
+      assertWarned(s.seen, 'overflow')
+      assert.match(reportOf(s.seen, key), /^before\n*after$/, 'what is known to be the reply is untouched')
+      assert.deepEqual(endings(s.seen, key), ['completed/proven'])
+    })
+  })
+}
+
+test('#609 an ordinary amount held is not too much', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const text = Array.from({ length: 100 }, (_, i) => `word${i} `)
+    pushAll(s.fake, [...takenUp(s.fake, 0), ...text.map((d) => partAdds(unknown, d)), partOpens(unknown, 'text'), finished(s.fake, 0), ...IDLE])
+    await settle()
+    assert.deepEqual({ report: reportOf(s.seen, key), warnings: warnings(s.seen).length }, { report: text.join('').trim(), warnings: 0 })
+  })
+})
+
+test('#609 a turn that goes idle with something unidentified says so, keeps its reply, and is still completed', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), partAdds(unknown, PRIVATE), ...says(0, 'the reply'), finished(s.fake, 0), ...IDLE])
+    await settle()
+    assertWarned(s.seen, 'idle')
+    const ended = s.seen.findIndex((e) => e.type === 'turn_end')
+    assert.ok(s.seen.findIndex((e) => e.type === 'error') < ended, 'before the ending, so it is read with it')
+    assert.ok(s.seen.findIndex((e) => e.type === 'message') < ended, 'and so is the reply that was waiting behind it')
+    // Nothing is left to hold it for. Learned now, or more of it, it belongs to no open turn.
+    pushAll(s.fake, [partOpens(unknown, 'text'), partAdds(unknown, PRIVATE), partAdds(at(0, 'prt_more'), PRIVATE)])
+    await settle(FLUSH_SETTLE_MS)
+    assertWarned(s.seen, 'after the turn')
+    assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'the reply', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 held deltas are still the seat working', async () => {
+  await withSeat(GO_QUIET, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, takenUp(s.fake, 0))
+    for (let i = 0; i < 5; i++) {
+      await settle(120)
+      pushAll(s.fake, [partAdds(unknown, PRIVATE)])
+    }
+    await settle(30)
+    assert.deepEqual({ endings: endings(s.seen, key), leaks: leaks(s.seen) }, { endings: [], leaks: false })
+  })
+})
+
+/** A silence deadline reached with one delta held behind a reply that is known. */
+async function heldPastDeadline(held: string, body: (s: Seat, key: unknown) => Promise<void>): Promise<void> {
+  await withSeat(GO_QUIET, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), ...says(0, 'known.'), partAdds(unknown, held)])
+    await until('the deadline', () => endings(s.seen, key).length > 0)
+    await body(s, key)
+  })
+}
+
+for (const type of ['text', 'reasoning']) {
+  test(`#609 a deadline warns of what is held and keeps it, because a later announcement can still say it was ${type}`, async () => {
+    const held = type === 'text' ? 'late words' : PRIVATE
+    await heldPastDeadline(held, async (s, key) => {
+      assertWarned(s.seen, 'deadline')
+      assert.ok(!allText(s.seen).includes(held))
+      assert.ok(s.seen.findIndex((e) => e.type === 'error') < s.seen.findIndex((e) => e.type === 'turn_end'))
+      assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'known.', endings: [OPEN] })
+
+      pushAll(s.fake, [partOpens(unknown, type), partCloses(unknown, type, held), finished(s.fake, 0), ...IDLE])
+      await settle()
+      assertWarned(s.seen, 'identified after it')
+      assert.match(reportOf(s.seen, key), type === 'text' ? /^known\.\n*late words$/ : /^known\.$/)
+      assert.deepEqual(
+        { thought: thinkingOf(s.seen, key).length > 0, endings: endings(s.seen, key) },
+        { thought: type === 'reasoning', endings: [OPEN, 'withdraws 0', 'completed/proven'] },
+      )
+    })
+  })
+}
+
+test('#609 a stream lost mid-turn with something unidentified says so, and the turn is still lost rather than completed', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), partAdds(unknown, PRIVATE), ...says(0, 'the reply')])
+    await settle()
+    s.fake.endStream()
+    await settle(150)
+    assertWarned(s.seen, 'stream lost')
+    assert.ok(s.seen.findIndex((e) => e.type === 'error') < s.seen.findIndex((e) => e.type === 'turn_end'))
+    assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'the reply', endings: ['transport_lost/uncertain open'] })
+  })
+})
+
+test('#609 a stream lost after a deadline warns of what arrived since, and changes no ending', async () => {
+  // The turn has its ending already, so nothing is settled here and the warning has to come by itself.
+  await pastDeadline(async (s, key) => {
+    pushAll(s.fake, [...takenUp(s.fake, 0), partAdds(unknown, PRIVATE), ...says(0, 'late reply')])
+    await settle()
+    assert.equal(warnings(s.seen).length, 0, 'precondition: nothing has given up on it yet')
+    s.fake.endStream()
+    await settle(150)
+    assertWarned(s.seen, 'stream lost after the deadline')
+    assert.deepEqual(
+      { report: reportOf(s.seen, key), endings: endings(s.seen, key), second: await trySend(s, 'two') },
+      { report: 'late reply', endings: [OPEN], second: 'refused' },
+    )
+  })
+})
+
+test('#609 what a deadline already warned of is not warned of again when the stream is lost', async () => {
+  await heldPastDeadline(PRIVATE, async (s, key) => {
+    s.fake.endStream()
+    await settle(150)
+    assertWarned(s.seen, 'deadline, then stream lost')
+    assert.deepEqual(endings(s.seen, key), [OPEN])
+  })
+})
+
+/** A turn with a reply that is known, waiting behind a delta that is not. */
+async function queuedBehindUnknown(held: string, body: (s: Seat, key: unknown) => Promise<void>, opts: Parameters<typeof seat>[0] = {}): Promise<void> {
+  await withSeat(opts, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), partAdds(unknown, held), ...says(0, 'known reply')])
+    await settle()
+    await body(s, key)
+  })
+}
+
+test('#609 a reply that is known, behind something that is not, waits through a deadline and comes out in order', async () => {
+  await queuedBehindUnknown('first words.', async (s, key) => {
+    await until('the deadline', () => endings(s.seen, key).length > 0)
+    assertWarned(s.seen, 'deadline')
+    assert.equal(reportOf(s.seen, key), '', 'the turn may go on, and out of order it could not be put back')
+    pushAll(s.fake, [partOpens(unknown, 'text')])
+    await settle(FLUSH_SETTLE_MS)
+    assert.match(reportOf(s.seen, key), /^first words\.\n*known reply$/)
+    pushAll(s.fake, [finished(s.fake, 0), ...IDLE])
+    await settle()
+    assertWarned(s.seen, 'recovered')
+    assert.deepEqual(endings(s.seen, key), [OPEN, 'withdraws 0', 'completed/proven'])
+  }, GO_QUIET)
+})
+
+for (const [what, finish, after] of [
+  ['the turn goes idle', async (s: Seat) => { pushAll(s.fake, [finished(s.fake, 0), ...IDLE]); await settle() }, [OPEN, 'withdraws 0', 'completed/proven']],
+  ['the stream is lost', async (s: Seat) => { s.fake.endStream(); await settle(150) }, [OPEN]],
+  ['the seat is abandoned', async (s: Seat) => { await s.adapter.close('abandoned'); await settle() }, [OPEN]],
+  ['the seat is closed', async (s: Seat) => { await s.adapter.close('graceful'); await settle() }, [OPEN, 'withdraws 0', 'timed_out/uncertain']],
+] as const) {
+  test(`#609 a known reply still waiting after a deadline is not lost when ${what}`, async () => {
+    await queuedBehindUnknown(PRIVATE, async (s, key) => {
+      await until('the deadline', () => endings(s.seen, key).length > 0)
+      await finish(s)
+      assertWarned(s.seen, what)
+      assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'known reply', endings: after })
+    }, GO_QUIET)
+  })
+}
+
+test('#609 cancelling with something unidentified warns of it, keeps the known reply, and is still cancelled', async () => {
+  await queuedBehindUnknown(PRIVATE, async (s, key) => {
+    await s.adapter.cancel()
+    await settle()
+    assertWarned(s.seen, 'cancel')
+    const ended = s.seen.findIndex((e) => e.type === 'turn_end')
+    for (const type of ['error', 'message']) assert.ok(s.seen.findIndex((e) => e.type === type) < ended, `${type} comes before the ending`)
+    assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'known reply', endings: ['cancelled/proven'] })
+  })
+})
+
+for (const mode of ['graceful', 'abandoned'] as const) {
+  test(`#609 a ${mode} close mid-turn with something unidentified warns of it and keeps the known reply`, async () => {
+    await queuedBehindUnknown(PRIVATE, async (s, key) => {
+      await s.adapter.close(mode)
+      await settle()
+      assertWarned(s.seen, mode)
+      assert.deepEqual({ report: reportOf(s.seen, key), endings: endings(s.seen, key) }, { report: 'known reply', endings: [] })
+    })
+  })
+}
+
+test('#609 how many things are held is bounded too, however small each is', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, takenUp(s.fake, 0))
+    pushAll(s.fake, Array.from({ length: 3_000 }, (_, i) => partAdds(at(0, `prt_many_${i}`), '.')))
+    pushAll(s.fake, says(0, 'known reply'))
+    await until('the warning', () => warnings(s.seen).length > 0)
+    assert.deepEqual(endings(s.seen, key), [])
+    pushAll(s.fake, [finished(s.fake, 0), ...IDLE])
+    await until('the ending', () => endings(s.seen, key).length > 0)
+    assertWarned(s.seen, 'count')
+    assert.equal(reportOf(s.seen, key), 'known reply')
+  })
+})
+
+test('#609 a reply to a message this adapter did not send is this turn’s, as it always was', async () => {
+  // The server can put user messages of its own into a turn, and quotes those as the parent. Not recorded.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const reply = 'msg_continued'
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      event('message.updated', { info: { id: reply, sessionID: 'ses_fake', role: 'assistant', parentID: 'msg_the_servers_own' } }),
+      ...streamed(at(0, 'prt_t', reply), 'reasoning', PRIVATE),
+      ...streamed(at(0, 'prt_c', reply), 'text', 'carried on'),
+      finished(s.fake, 0), ...IDLE,
+    ])
+    await settle()
+    assert.deepEqual(
+      { report: reportOf(s.seen, key), warnings: warnings(s.seen).length, leaks: leaks(s.seen) },
+      { report: 'carried on', warnings: 0, leaks: false },
+    )
+  })
+})
+
+test('#609 what a command says with no turn open is still shown, and what it reasons is not', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.submitRaw('/review')
+    const reply = 'msg_command_reply'
+    pushAll(s.fake, [
+      event('message.updated', { info: { id: reply, sessionID: 'ses_fake', role: 'assistant', parentID: 'msg_command' } }),
+      ...streamed(at(0, 'prt_t', reply), 'reasoning', PRIVATE),
+      ...streamed(at(0, 'prt_c', reply), 'text', 'looks fine'),
+    ])
+    await settle(FLUSH_SETTLE_MS)
+    assert.deepEqual({ text: allText(s.seen), leaks: leaks(s.seen) }, { text: 'looks fine', leaks: false })
+  })
+})
+
+// --- #609: a command's output, which belongs to no turn -------------------------------------------
+
+const COMMAND = 'msg_command'
+const ANSWER = 'msg_command_reply'
+const ofCommand = (partID: string): PartPlace => at(0, partID, ANSWER)
+const userMessage = (id: string): unknown => event('message.updated', { info: { id, sessionID: 'ses_fake', role: 'user' } })
+const replyTo = (parentID: string, id: string): unknown =>
+  event('message.updated', { info: { id, sessionID: 'ses_fake', role: 'assistant', parentID } })
+const COMMAND_TAKEN_UP = [userMessage(COMMAND), event('session.status', { status: { type: 'busy' } }), replyTo(COMMAND, ANSWER)]
+
+/** A seat running a command, with no turn open. */
+async function commanding(events: unknown[], body: (s: Seat) => Promise<void>): Promise<void> {
+  await withSeat({}, async (s) => {
+    await s.adapter.submitRaw('/review')
+    pushAll(s.fake, [...COMMAND_TAKEN_UP, ...events])
+    await settle()
+    await body(s)
+  })
+}
+
+for (const type of ['text', 'reasoning']) {
+  test(`#609 a command’s deltas ahead of their part are held until a closing update says they were ${type}`, async () => {
+    const held = type === 'text' ? 'looks ' : PRIVATE
+    await commanding([partAdds(ofCommand('prt_c'), held), partAdds(ofCommand('prt_c'), 'fine')], async (s) => {
+      await settle(FLUSH_SETTLE_MS)
+      assert.equal(allText(s.seen), '')
+      pushAll(s.fake, [partCloses(ofCommand('prt_c'), type, `${held}fine`), ...IDLE])
+      await settle()
+      assert.deepEqual(
+        { text: allText(s.seen), warnings: warnings(s.seen).length, leaks: leaks(s.seen) },
+        { text: type === 'text' ? 'looks fine' : '', warnings: 0, leaks: false },
+      )
+    })
+  })
+}
+
+for (const [what, finish] of [
+  ['the session goes idle', async (s: Seat) => pushAll(s.fake, IDLE)],
+  ['the stream is lost', async (s: Seat) => s.fake.endStream()],
+  ['the seat is closed', (s: Seat) => s.adapter.close('graceful')],
+  ['the seat is abandoned', (s: Seat) => s.adapter.close('abandoned')],
+  ['a prompt is sent', async (s: Seat) => void (await s.adapter.send('next', SEND))],
+] as const) {
+  test(`#609 a command with something unidentified says so, and keeps what it is known to have said, when ${what}`, async () => {
+    await commanding([partAdds(ofCommand('prt_c'), PRIVATE), ...streamed(ofCommand('prt_d'), 'text', 'looks fine')], async (s) => {
+      assert.deepEqual({ text: allText(s.seen), warnings: warnings(s.seen).length }, { text: '', warnings: 0 }, 'it waits, in order')
+      await finish(s)
+      await settle(150)
+      assertWarned(s.seen, what)
+      assert.deepEqual(s.seen.flatMap((e) => (e.type === 'message' ? [[e.text, e.turnKey]] : [])), [['looks fine', undefined]])
+      const started = s.seen.findIndex((e) => e.type === 'turn_start')
+      if (started >= 0) assert.ok(s.seen.findIndex((e) => e.type === 'message') < started, 'before the turn that follows it')
+    })
+  })
+}
+
+test('#609 a command’s held output is bounded, and the tail of what was given up on is not shown as the whole', async () => {
+  await commanding([...streamed(ofCommand('prt_a'), 'text', 'before')], async (s) => {
+    pushAll(s.fake, Array.from({ length: 40 }, () => partAdds(ofCommand('prt_c'), PRIVATE.padEnd(50_000, '.'))))
+    await until('the warning', () => warnings(s.seen).length > 0)
+    pushAll(s.fake, [partOpens(ofCommand('prt_c'), 'text'), partAdds(ofCommand('prt_c'), 'the tail'), partCloses(ofCommand('prt_c'), 'text', 'all of it')])
+    pushAll(s.fake, [...streamed(ofCommand('prt_d'), 'text', 'after'), ...IDLE])
+    await settle()
+    assertWarned(s.seen, 'overflow')
+    assert.equal(allText(s.seen), 'beforeafter')
+  })
+})
+
+test('#609 what a part was is forgotten when its command goes idle, even if the part never closed', async () => {
+  const part = ofCommand('prt_c')
+  await commanding([partOpens(part, 'text'), partAdds(part, 'first'), ...IDLE], async (s) => {
+    assert.equal(allText(s.seen), 'first')
+    // The same ids again. Remembered, they would be shown as text on the strength of the last command.
+    pushAll(s.fake, [partAdds(part, PRIVATE)])
+    await settle(FLUSH_SETTLE_MS)
+    assert.equal(leaks(s.seen), false)
+    pushAll(s.fake, IDLE)
+    await settle()
+    assertWarned(s.seen, 'the second command')
+    pushAll(s.fake, [partAdds(part, PRIVATE), ...IDLE])
+    await settle()
+    assert.equal(warnings(s.seen).length, 2, 'each command warns for itself')
+    assert.deepEqual({ text: allText(s.seen), leaks: leaks(s.seen) }, { text: 'first', leaks: false })
+  })
+})
+
+test('#609 a command still streaming when a prompt is sent does not speak in its turn', async () => {
+  const part = ofCommand('prt_c')
+  await commanding([partOpens(part, 'text'), partAdds(part, 'command')], async (s) => {
+    const key = await s.adapter.send('next', SEND)
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0),
+      partAdds(part, 'old'), ...streamed(ofCommand('prt_d'), 'text', 'old'), ...streamed(ofCommand('prt_t'), 'reasoning', PRIVATE),
+      // Another step of it, first heard of now.
+      replyTo(COMMAND, 'msg_command_step'), ...streamed(at(0, 'prt_e', 'msg_command_step'), 'text', 'old'),
+      ...says(0, 'new'), finished(s.fake, 0), ...IDLE,
+    ])
+    await settle()
+    assert.deepEqual(
+      { all: allText(s.seen), report: reportOf(s.seen, key), thinking: thinkingOf(s.seen, key).length, warnings: warnings(s.seen).length, endings: endings(s.seen, key) },
+      { all: 'commandnew', report: 'new', thinking: 0, warnings: 0, endings: ['completed/proven'] },
+    )
+  })
+})
+
+test('#609 a closed turn’s leftovers are neither a command’s output nor the next turn’s', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    // A message the server put into the turn, whose reply quotes it and not the prompt.
+    pushAll(s.fake, [...takenUp(s.fake, 0), userMessage('msg_the_servers_own'), ...says(0, 'first'), finished(s.fake, 0), ...IDLE])
+    await settle()
+    const leftovers = (step: string): unknown[] => [
+      partAdds(at(0), 'old'), ...streamed(at(0, 'prt_late'), 'text', 'old'), partAdds(at(0, 'prt_unannounced'), 'old'),
+      replyTo('msg_the_servers_own', step), ...streamed(at(0, `prt_${step}`, step), 'text', 'old'),
+    ]
+    await s.adapter.submitRaw('/review')
+    pushAll(s.fake, [...COMMAND_TAKEN_UP, ...leftovers('msg_step_a'), ...streamed(ofCommand('prt_c'), 'text', 'command'), ...IDLE])
+    await settle()
+    const second = await s.adapter.send('two', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 1), ...leftovers('msg_step_b'), ...says(1, 'second'), finished(s.fake, 1), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { all: allText(s.seen), second: reportOf(s.seen, second), warnings: warnings(s.seen).length, endings: endings(s.seen, second) },
+      { all: 'firstcommandsecond', second: 'second', warnings: 0, endings: ['completed/proven'] },
+    )
+  })
+})
+
+test('#609 a command’s text is coalesced as a turn’s is', async () => {
+  const part = ofCommand('prt_c')
+  await commanding([partOpens(part, 'text'), ...Array.from({ length: 200 }, () => partAdds(part, 'w ')), partCloses(part, 'text', 'w '.repeat(200)), ...IDLE], async (s) => {
+    const messages = s.seen.filter((e) => e.type === 'message').length
+    assert.ok(messages >= 1 && messages <= 3, `200 deltas became ${messages} messages`)
+    assert.equal(allText(s.seen), 'w '.repeat(200))
+  })
+})
+
+// --- #609: deltas ahead of the prompt they answer, after a turn that may still be talking ---------
+
+const OLD_STEP = 'msg_old_step'
+
+for (const how of ['abort', 'failure'] as const) {
+  test(`#609 after an ${how === 'abort' ? 'abort' : 'earlier failure'}, a reply that begins before its prompt is shown survives, once`, async () => {
+    await afterBadEnding(how, async (s, second) => {
+      // Nothing yet says whose: the last turn may still be talking.
+      pushAll(s.fake, [...thinks(1), partAdds(at(1), 'early '), partOpens(at(1), 'text'), partAdds(at(1), 'words ')])
+      await settle(FLUSH_SETTLE_MS)
+      assert.deepEqual(
+        { text: allText(s.seen), thinking: thinkingOf(s.seen, second).length },
+        { text: '', thinking: 0 },
+        'not credited to anybody yet',
+      )
+      pushAll(s.fake, [...takenUp(s.fake, 1), partAdds(at(1), 'and late'), partCloses(at(1), 'text', 'early words and late'), finished(s.fake, 1), ...IDLE])
+      await settle()
+      assert.deepEqual(
+        { all: allText(s.seen), report: reportOf(s.seen, second), thought: thinkingOf(s.seen, second).length > 0, warnings: warningsAfter(s.seen, second).length, leaks: leaks(s.seen), endings: endings(s.seen, second) },
+        { all: 'early words and late', report: 'early words and late', thought: true, warnings: 0, leaks: false, endings: ['completed/proven'] },
+      )
+    })
+  })
+
+  for (const [when, echoedFirst] of [['before the new prompt is shown', false], ['after it', true]] as const) {
+    test(`#609 after an ${how === 'abort' ? 'abort' : 'earlier failure'}, early deltas that prove to be the old turn’s ${when} never enter the new one`, async () => {
+      await afterBadEnding(how, async (s, second) => {
+        const old = (part: string): PartPlace => at(0, part, OLD_STEP)
+        const [echo, ...rest] = takenUp(s.fake, 1)
+        pushAll(s.fake, [
+          ...streamed(old('prt_old_t'), 'reasoning', PRIVATE), partAdds(at(1), 'new '), ...streamed(old('prt_old_u'), 'text', 'old'),
+          partAdds(at(1), 'reply'),
+        ])
+        const proof = replyTo(promptId(s.fake, 0), OLD_STEP)
+        pushAll(s.fake, echoedFirst ? [echo, proof, ...rest] : [proof, echo, ...rest])
+        pushAll(s.fake, [partAdds(old('prt_old_u'), 'old'), partCloses(at(1), 'text', 'new reply'), finished(s.fake, 1), ...IDLE])
+        await settle()
+        assert.deepEqual(
+          { all: allText(s.seen), report: reportOf(s.seen, second), thinking: thinkingOf(s.seen, second).length, warnings: warningsAfter(s.seen, second).length, leaks: leaks(s.seen), endings: endings(s.seen, second) },
+          { all: 'new reply', report: 'new reply', thinking: 0, warnings: 0, leaks: false, endings: ['completed/proven'] },
+        )
+      })
+    })
+  }
+}
+
+test('#609 early deltas nobody has placed neither keep a guarded turn alive nor let an old idle end it', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    for (let i = 0; i < 5; i++) {
+      pushAll(s.fake, [partAdds(at(1), 'word '), ...IDLE])
+      await settle(120)
+    }
+    assert.deepEqual(endings(s.seen, second), [OPEN], 'they may be the old turn’s, which says nothing of this one')
+    assertWarned(s.seen, 'the deadline')
+    // Still held, so a reply that does turn up is whole.
+    pushAll(s.fake, [...takenUp(s.fake, 1), partOpens(at(1), 'text'), finished(s.fake, 1), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { report: reportOf(s.seen, second), endings: endings(s.seen, second) },
+      { report: 'word word word word word', endings: [OPEN, 'withdraws 0', 'completed/proven'] },
+    )
+  }, GO_QUIET)
+})
+
+test('#609 once its prompt is shown, a guarded turn is still not kept alive by a message nobody has placed', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    pushAll(s.fake, takenUp(s.fake, 1).slice(0, 2))
+    const stray = at(0, 'prt_old_u', OLD_STEP)
+    for (let i = 0; i < 5; i++) {
+      pushAll(s.fake, [partOpens(stray, 'text'), partAdds(stray, 'old')])
+      await settle(120)
+    }
+    assert.deepEqual(endings(s.seen, second), [OPEN])
+  }, GO_QUIET)
+})
+
+test('#609 early deltas are held within the same bounds, and a known reply outlives giving up on them', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    pushAll(s.fake, Array.from({ length: 40 }, () => partAdds(at(0, 'prt_old_u', OLD_STEP), PRIVATE.padEnd(50_000, '.'))))
+    await until('the warning', () => warnings(s.seen).length > 0)
+    pushAll(s.fake, answered(s.fake, 1, 'the reply'))
+    await until('the ending', () => endings(s.seen, second).length > 0)
+    assertWarned(s.seen, 'overflow')
+    assert.deepEqual({ all: allText(s.seen), endings: endings(s.seen, second) }, { all: 'the reply', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 early deltas that are never placed are warned of, and the reply behind them is kept', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    pushAll(s.fake, [partAdds(at(0, 'prt_old_u', OLD_STEP), PRIVATE), ...answered(s.fake, 1, 'the reply')])
+    await settle()
+    assertWarned(s.seen, 'idle')
+    assert.deepEqual({ all: allText(s.seen), endings: endings(s.seen, second) }, { all: 'the reply', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 a message first heard of while the new prompt is unseen is the old turn’s, whatever it answers', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    pushAll(s.fake, [
+      replyTo('msg_nobody_knows', OLD_STEP), ...streamed(at(0, 'prt_old_u', OLD_STEP), 'text', 'old'),
+      ...answered(s.fake, 1, 'new'),
+    ])
+    await settle()
+    assert.deepEqual({ all: allText(s.seen), endings: endings(s.seen, second) }, { all: 'new', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 finishing an answer to a message the server put into a guarded turn does not finish the turn', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    const aside = event('message.updated', {
+      info: { id: 'msg_aside', sessionID: 'ses_fake', role: 'assistant', parentID: 'msg_the_servers_own', finish: 'stop', time: { created: 1, completed: 2 } },
+    })
+    // The idle may be the aborted turn's, which is what the guard is for (#597).
+    pushAll(s.fake, [...takenUp(s.fake, 1), userMessage('msg_the_servers_own'), aside, ...IDLE])
+    await settle()
+    assert.deepEqual(endings(s.seen, second), [])
+    pushAll(s.fake, [...says(1, 'new'), finished(s.fake, 1), ...IDLE])
+    await settle()
+    assert.deepEqual({ report: reportOf(s.seen, second), endings: endings(s.seen, second) }, { report: 'new', endings: ['completed/proven'] })
+  })
+})
+
+test('#609 a tool of a message nobody has placed does not keep a turn alive whose prompt is unseen', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    for (let i = 0; i < 5; i++) {
+      pushAll(s.fake, [event('message.part.updated', { part: { id: 'prt_old_tool', type: 'tool', messageID: OLD_STEP, state: { status: 'running' } } }), event('session.status', { status: { type: 'busy' } })])
+      await settle(120)
+    }
+    assert.deepEqual(endings(s.seen, second), [OPEN])
+  }, GO_QUIET)
+})
+
+test('#609 an old turn’s text does not keep a turn alive whose prompt is unseen', async () => {
+  await afterBadEnding('abort', async (s, second) => {
+    for (let i = 0; i < 5; i++) {
+      pushAll(s.fake, [partAdds(at(0), 'old')])
+      await settle(120)
+    }
+    assert.deepEqual(endings(s.seen, second), [OPEN])
+  }, GO_QUIET)
+})
+
+test('#609 in a turn that follows a clean one, a message nobody has placed is still the seat working', async () => {
+  await withSeat(GO_QUIET, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, takenUp(s.fake, 0).slice(0, 2))
+    for (let i = 0; i < 5; i++) {
+      await settle(120)
+      pushAll(s.fake, [partAdds(at(0), 'word ')])
+    }
+    await settle(30)
+    assert.deepEqual(endings(s.seen, key), [])
+  })
+})
+
+test('#609 a seat that goes on reasoning is reported to be, every few seconds', async (t) => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const thought = at(0, 'prt_think')
+    pushAll(s.fake, [...takenUp(s.fake, 0), partOpens(thought, 'reasoning'), partAdds(thought, PRIVATE), partAdds(thought, PRIVATE)])
+    await settle()
+    assert.equal(thinkingOf(s.seen, key).length, 1)
+    const now = Date.now
+    t.mock.method(Date, 'now', () => now() + 5_000)
+    pushAll(s.fake, [partAdds(thought, PRIVATE), partAdds(thought, PRIVATE)])
+    await settle()
+    assert.equal(thinkingOf(s.seen, key).length, 2)
+  })
+})
+
+test('#609 each command starts afresh: its reasoning is reported, and nothing given up on before is held against it', async () => {
+  const part = ofCommand('prt_c')
+  await commanding([...streamed(ofCommand('prt_t'), 'reasoning', PRIVATE), partAdds(part, PRIVATE), ...IDLE], async (s) => {
+    assertWarned(s.seen, 'the first')
+    pushAll(s.fake, [...streamed(ofCommand('prt_t'), 'reasoning', PRIVATE), ...streamed(part, 'text', 'looks fine'), ...IDLE])
+    await settle()
+    assert.deepEqual(
+      { thinking: thinkingOf(s.seen, undefined).length, text: allText(s.seen), leaks: leaks(s.seen) },
+      { thinking: 2, text: 'looks fine', leaks: false },
+    )
   })
 })
