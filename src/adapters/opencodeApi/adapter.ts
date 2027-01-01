@@ -17,6 +17,9 @@
  * #185, #207 and #216 -- four defects, three of them shipped, two of them run-killing. Here a
  * prompt is a POST and the response is an event. There is no echo, so there is nothing to
  * correlate wrongly.
+ *
+ * WHAT IT HAS TO WORK OUT INSTEAD is what each piece of the stream is. Reasoning arrives exactly as
+ * a reply does, and is a `thinking` event with no text rather than a message (#609). See `parts.ts`.
  */
 
 import { randomBytes } from 'node:crypto'
@@ -27,11 +30,31 @@ import { DEFAULT_WATCHDOG_MS, TurnWatchdog } from '../../outcomes/watchdog.ts'
 import { TurnVerdictTracker } from '../../outcomes/tracker.ts'
 import { AsyncQueue } from '../asyncQueue.ts'
 import { OpenCodeClient, OpenCodeApiError, wasRefused } from './client.ts'
+import { StreamedParts, type Said } from './parts.ts'
 import { startOpenCodeServer, type StartedServer } from './server.ts'
 import type { ServerEvent } from './sse.ts'
-import { isAbortError, isSeatLiveness, isTurnBoundary, messageOf, sessionError, sessionOf, translate } from './translate.ts'
+import { isAbortError, isSeatLiveness, isTurnBoundary, messageOf, partOf, sessionError, sessionOf, textDelta } from './translate.ts'
 
-interface TurnState {
+/**
+ * What is being said, by a turn or by a command run with no turn open (#215, #609).
+ *
+ * Both stream alike, so both are held, coalesced and warned of alike. A command's has no `key`,
+ * because its output belongs to no turn.
+ */
+interface Output {
+  key?: TurnKey | undefined
+  /** Streamed text not yet emitted as a message (#219). */
+  pending?: string | undefined
+  /** The part `pending` is from. Two parts are two statements, and never share a message (#609). */
+  pendingPart?: string | undefined
+  flushTimer?: ReturnType<typeof setTimeout> | undefined
+  /** When reasoning was last reported (#609). */
+  thoughtAt?: number | undefined
+  /** Said once a turn or a command, however much could not be identified (#609). */
+  warned?: boolean | undefined
+}
+
+interface TurnState extends Output {
   key: TurnKey
   prompt: string
   /** The id its prompt was posted under, which every reply to it quotes as `parentID`. */
@@ -56,7 +79,8 @@ interface TurnState {
   /**
    * Set when this was sent while an earlier turn's last events could still arrive. See `#leftovers`.
    *
-   *   unseen    the server has not shown this prompt. Everything else is taken to be the old turn's
+   *   unseen    the server has not shown this prompt. Everything else is taken to be the old turn's,
+   *             but for deltas of a message not yet placed, which are held until it is (#609)
    *   seen      it has, which says nothing of an idle: one names no prompt, so it is not believed
    *   finished  the reply to this prompt is complete, so an idle now is this turn's
    */
@@ -73,9 +97,6 @@ interface TurnState {
    * then recovers from, ending here would truncate a working turn. If no idle follows, the silence clock reaches it, which is what that clock is for.
    */
   failure?: string | undefined
-  /** Streamed text not yet emitted as a message (#219). */
-  pending?: string | undefined
-  flushTimer?: ReturnType<typeof setTimeout> | undefined
   /** The ending last reported and not withdrawn. */
   ending?: { seq: number; verdict: Verdict; transportOpen: boolean } | undefined
   /**
@@ -93,6 +114,15 @@ interface TurnState {
  * a few hundred messages instead of 46,289.
  */
 const FLUSH_MS = 250
+
+/**
+ * How often a seat that goes on reasoning is reported to be (#609).
+ *
+ * Far longer than `FLUSH_MS` because there is nothing to read: one event says it. Repeated at all so
+ * that a long stretch does not look like a seat that stopped. The silence clock does not wait for
+ * these. Every delta refreshes it.
+ */
+const THINKING_MS = 5_000
 
 /**
  * How long `cancel()` waits for the server to answer an abort (#597).
@@ -172,8 +202,15 @@ export class OpenCodeApiAdapter implements AgentSession {
   #client: OpenCodeClient
   #events = new AsyncQueue<AgentEvent>()
   #turns: TurnState[] = []
-  /** Which turn a message belongs to, for prompts and the replies that name them as parent. */
-  #messages = new Map<string, TurnState>()
+  /** Whose each message is: a turn's, for its prompt and the replies that name it, or `#outside`. */
+  #messages = new Map<string, Output>()
+  /** What a command says while no turn is open. One for the session, emptied after each (#609). */
+  readonly #outside: Output = {}
+  /**
+   * What is being streamed now, by the open turn or by `#outside`, and never both. Emptied by
+   * `#finishOutput` when either is over, so neither inherits what the other's parts were (#609).
+   */
+  #parts = new StreamedParts()
   /**
    * The last turn may not have sent its last event (#597).
    *
@@ -303,37 +340,39 @@ export class OpenCodeApiAdapter implements AgentSession {
         const mine = sessionOf(e) === this.sessionId
         if (mine) this.#trackMessage(e)
         const open = this.#openTurn()
+        // Before leftovers are dropped: an old turn's message is how its held text is known to be old.
+        if (mine) this.#learn(e, open)
         if (mine && open && this.#isLeftover(e, open)) continue
-        const mapped = translate(e, {
-          sessionId: this.sessionId,
-          ...(open ? { openTurnKey: String(open.key) } : {}),
-          next: () => ++this.#seq,
-          now: () => Date.now(),
-        })
-        if (mapped) {
-          if (open) {
-            open.spoke = true
-            // A SIGN OF LIFE ON EVERY DELTA, even though only some of them are emitted below.
-            // Liveness and narration are different questions: the silence clock wants to know
-            // that SOMETHING arrived, and a reader wants sentences. Coalescing the second must
-            // not coarsen the first, or the seat would look quiet between flushes (#219, #220).
-            open.lastActivityAt = Date.now()
-            this.#watchdog.touch(String(open.key))
-          }
-          if (mapped.type === 'message' && open) this.#buffer(open, mapped.text)
-          else this.#events.push(mapped)
+        const text = mine ? textDelta(e) : undefined
+        if (text !== undefined) {
+          const output = open ?? this.#outside
+          this.#parts.add(partOf(e)!, text)
+          this.#say(output, this.#parts.take(this.#isOurs(output)))
+          if (this.#parts.overfull) this.#giveUp(output)
         }
-        // THE SESSION IS CHECKED HERE TOO, and it was not at first. `translate` filters by
+        // Not a sign of life from a guarded turn while it may be the last one's.
+        const unplaced = open?.guarded !== undefined && this.#isUnplaced(e)
+        if (text !== undefined && open && !unplaced) {
+          open.spoke = true
+          // A SIGN OF LIFE ON EVERY DELTA, whatever it turns out to be, even though few of them are
+          // emitted as they come. Liveness and narration are different questions: the silence
+          // clock wants to know that SOMETHING arrived, and a reader wants sentences. Coalescing
+          // or holding the second must not coarsen the first, or the seat would look quiet
+          // between flushes (#219, #220) and while it reasons (#609).
+          open.lastActivityAt = Date.now()
+          this.#watchdog.touch(String(open.key))
+        }
+        // THE SESSION IS CHECKED HERE TOO, and it was not at first. What is said is filtered by
         // session, so a stranger's output could never become our event -- but the boundary check
         // sat outside that filter, and one server sends every session's events down one stream.
         // Another seat going idle would have ended this seat's turn, silently: the turn would
         // simply finish early and the seat would look fast. A test written for exactly that
         // caught it.
-        // A SEAT AT WORK IS ALIVE EVEN WHEN IT IS SAYING NOTHING (#226). Narration is what
-        // `translate` returns; liveness is a wider set, and conflating them let a turn spent
+        // A SEAT AT WORK IS ALIVE EVEN WHEN IT IS SAYING NOTHING (#226). Narration comes from
+        // deltas alone; liveness is a wider set, and conflating them let a turn spent
         // inside one long tool call look silent to a clock whose whole job is telling those
         // apart. Touched without emitting: nothing here is worth putting in front of a reader.
-        if (open && isSeatLiveness(e) && mine) {
+        if (open && isSeatLiveness(e) && mine && !unplaced) {
           open.lastActivityAt = Date.now()
           this.#watchdog.touch(String(open.key))
         }
@@ -358,7 +397,10 @@ export class OpenCodeApiAdapter implements AgentSession {
           if (open && isAbortError(e) && open.abort.sent) open.abort.reported = true
           else if (open) open.failure = failure
         }
-        if (isTurnBoundary(e) && open && mine) this.#idle(open)
+        if (isTurnBoundary(e) && mine) {
+          if (open) this.#idle(open)
+          else this.#finishOutput(this.#outside)
+        }
       }
     } catch (e) {
       if (this.#closed) return
@@ -379,6 +421,8 @@ export class OpenCodeApiAdapter implements AgentSession {
     if (this.#closed) return
     this.#deaf = true
     const open = this.#openTurn()
+    // By itself and not left to `#settle`, which a turn that already has an ending never reaches.
+    this.#finishOutput(open ?? this.#outside)
     if (open && !open.ending) {
       this.#settle(open, lost('the event stream ended while this turn was open'), { open: true, synthesized: true })
     }
@@ -392,10 +436,13 @@ export class OpenCodeApiAdapter implements AgentSession {
   /** Learn whose message this is, and how far the server has got with a guarded turn's prompt. */
   #trackMessage(e: ServerEvent): void {
     const message = messageOf(e)
-    const turn = message && this.#messages.get(message.parentId ?? message.id)
-    if (!turn) return
-    this.#messages.set(message.id, turn)
-    if (!turn.guarded) return
+    const owner = message && this.#messages.get(message.parentId ?? message.id)
+    if (!owner) return
+    this.#messages.set(message.id, owner)
+    const turn = this.#turns.find((t) => t === owner)
+    if (!turn?.guarded) return
+    // Answering something the server put into the turn is not answering its prompt.
+    if (message.parentId !== undefined && message.parentId !== turn.messageId) return
     if (turn.guarded === 'unseen') turn.guarded = 'seen'
     const { finished } = message
     // A step that called tools is not the end of the reply.
@@ -406,9 +453,97 @@ export class OpenCodeApiAdapter implements AgentSession {
     else turn.failure = finished.error
   }
 
+  /** Whether a message is this output's, for `StreamedParts`: no answer until something has said. */
+  #isOurs(output: Output): (messageId: string) => boolean | undefined {
+    return (messageId) => {
+      const owner = this.#messages.get(messageId)
+      return owner && owner === output
+    }
+  }
+
+  /** Learn what a part is, or whose message it is in, and say what that settles (#609). */
+  #learn(e: ServerEvent, open: TurnState | undefined): void {
+    const output = open ?? this.#outside
+    if (e.type === 'message.updated') {
+      const message = messageOf(e)
+      // Neither ours nor an answer to one of ours: a command's, or one the server put into a turn.
+      // It is whoever's is being streamed now. If that turn has yet to be seen, it is an older one's.
+      if (message && !this.#messages.has(message.id)) {
+        this.#messages.set(message.id, open?.guarded === 'unseen' ? (this.#turns.at(-2) ?? output) : output)
+      }
+    } else if (e.type === 'message.part.updated') {
+      const part = partOf(e)
+      if (part?.type === undefined) return
+      this.#parts.announce(part, part.type)
+    } else return
+    this.#say(output, this.#parts.take(this.#isOurs(output)))
+  }
+
+  #say(output: Output, said: Said[]): void {
+    for (const s of said) {
+      if (s.kind === 'text') this.#buffer(output, s.text, s.part)
+      else this.#think(output)
+    }
+  }
+
+  /** The seat is reasoning. Said without a word of it, and not once per delta (#609). */
+  #think(output: Output): void {
+    const now = Date.now()
+    if (output.thoughtAt !== undefined && now - output.thoughtAt < THINKING_MS) return
+    output.thoughtAt = now
+    this.#emit({ type: 'thinking', ...keyed(output), seq: ++this.#seq, at: now, provisional: false })
+  }
+
+  /** Stop waiting to learn what is held: drop what is unknown, saying so, and say the rest. */
+  #giveUp(output: Output): void {
+    const { said, lost } = this.#parts.giveUp(this.#isOurs(output))
+    if (lost) this.#warnWithheld(output)
+    this.#say(output, said)
+  }
+
+  /** Nothing more will be learned of this. Its last words go out, and what its parts were is let go. */
+  #finishOutput(output: Output): void {
+    this.#giveUp(output)
+    this.#flush(output)
+    this.#parts.clear()
+    // `#outside` serves the next command too. A turn that has closed is not used again, and one
+    // that is still open has already had its warning.
+    if (output === this.#outside) output.warned = output.thoughtAt = undefined
+  }
+
+  /**
+   * Tell the operator that some of what was streamed is not being shown.
+   *
+   * WITHOUT QUOTING IT. It is withheld because it may be reasoning, and this line is read in the
+   * same places a reply is.
+   */
+  #warnWithheld(output: Output): void {
+    if (output.warned) return
+    output.warned = true
+    this.#emit({
+      type: 'error',
+      message:
+        'opencode streamed output without saying what part it was. It may be reasoning, ' +
+        'so it is withheld, and the reply may be incomplete or late',
+      fatal: false,
+      ...keyed(output),
+      seq: ++this.#seq,
+      at: Date.now(),
+      provisional: false,
+    })
+  }
+
+  /** Whether this names a message, and nothing has said whose it is. */
+  #isUnplaced(e: ServerEvent): boolean {
+    const message = messageOf(e)
+    return message !== undefined && !this.#messages.has(message.id)
+  }
+
   /** Whether this is an earlier turn's, arriving after `open` was sent. See `#leftovers`. */
   #isLeftover(e: ServerEvent, open: TurnState): boolean {
-    if (open.guarded === 'unseen') return true
+    // Except what nobody has placed: the message that says it answers this prompt may be next, so
+    // its deltas are held like any others that cannot be told yet (#609).
+    if (open.guarded === 'unseen') return !this.#isUnplaced(e)
     // Nobody has asked for this one to stop.
     if (open.guarded && isAbortError(e) && !open.abort.sent) return true
     const message = messageOf(e)
@@ -432,35 +567,40 @@ export class OpenCodeApiAdapter implements AgentSession {
    * `events.ndjson` -- so coalescing in any one of them would leave the other two broken. It
    * belongs at the source.
    *
-   * FLUSHED ON A TIMER rather than on a part boundary, because a part can be a whole answer: a
+   * FLUSHED ON A TIMER and not only between parts, because a part can be a whole answer: a
    * seat that streams one long reply would otherwise produce nothing until it finished, and a
    * human watching would see silence where the pty adapters show progress. The interval is short
    * against how a person reads and enormous against how fast tokens arrive.
+   *
+   * Flushed between parts as well, or what was said before a tool runs straight into what was said
+   * after it: neither carries any space of its own (#609).
    */
-  #buffer(turn: TurnState, text: string): void {
-    turn.pending = (turn.pending ?? '') + text
-    if (turn.flushTimer) return
+  #buffer(output: Output, text: string, part: string): void {
+    if (output.pendingPart !== part) this.#flush(output)
+    output.pendingPart = part
+    output.pending = (output.pending ?? '') + text
+    if (output.flushTimer) return
     const timer = setTimeout(() => {
-      turn.flushTimer = undefined
-      this.#flush(turn)
+      output.flushTimer = undefined
+      this.#flush(output)
     }, FLUSH_MS)
     timer.unref?.()
-    turn.flushTimer = timer
+    output.flushTimer = timer
   }
 
-  #flush(turn: TurnState): void {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
+  #flush(output: Output): void {
+    if (output.flushTimer) {
+      clearTimeout(output.flushTimer)
+      output.flushTimer = undefined
     }
-    const text = turn.pending
-    turn.pending = undefined
+    const text = output.pending
+    output.pending = undefined
     if (!text) return
     this.#emit({
       type: 'message',
       role: 'assistant',
       text,
-      turnKey: turn.key,
+      ...keyed(output),
       seq: ++this.#seq,
       at: Date.now(),
       provisional: false,
@@ -523,7 +663,14 @@ export class OpenCodeApiAdapter implements AgentSession {
 
     // FLUSHED BEFORE THE ENDING, or a turn's last words arrive after its own `turn_end` and a
     // reader sees the verdict before the sentence it was reached on.
-    this.#flush(turn)
+    //
+    // A turn left OPEN may still be told what it is holding, so that is warned of and kept, with
+    // the text waiting behind it. Released now, it could not be put back in order (#609).
+    if (!open) this.#finishOutput(turn)
+    else {
+      if (this.#parts.unidentified(this.#isOurs(turn))) this.#warnWithheld(turn)
+      this.#flush(turn)
+    }
     // A clock left armed on a settled turn fires a second verdict for it.
     this.#watchdog.forget(String(turn.key))
     if (before) {
@@ -579,6 +726,8 @@ export class OpenCodeApiAdapter implements AgentSession {
       )
     }
     if (open) throw new Error('a turn is already in flight on this session')
+    // A command may have left something unsaid. It goes out before the turn it is no part of.
+    this.#finishOutput(this.#outside)
 
     const key = turnKey(`${this.sessionId}-turn-${this.#turns.length}`)
     const turn: TurnState = {
@@ -767,6 +916,8 @@ export class OpenCodeApiAdapter implements AgentSession {
     // The follow loop is awaited before the server goes, so a `session.idle` already on the wire
     // is read rather than lost to the teardown that was about to happen anyway.
     await Promise.race([this.#following, new Promise((r) => setTimeout(r, 2_000).unref?.())])
+    // Either way nothing more will be heard, and this claims nothing about how the turn went.
+    this.#finishOutput(this.#openTurn() ?? this.#outside)
     if (mode !== 'abandoned') {
       await this.#server.stop()
       // The server is gone, so a turn reported while it might still be running is not any more.
@@ -777,6 +928,9 @@ export class OpenCodeApiAdapter implements AgentSession {
     this.#events.close()
   }
 }
+
+/** An event's turn, when what it reports belongs to one. */
+const keyed = ({ key }: Output): { turnKey?: TurnKey } => (key === undefined ? {} : { turnKey: key })
 
 /** A turn nothing will be heard about. Uncertain by construction: it may well have finished. */
 const lost = (detail: string): Verdict => ({

@@ -322,6 +322,11 @@ extent of it.
   `task_complete` on Codex; anything weaker is labelled as what it is. A run exiting 0 is
   not evidence a turn finished, and is not treated as any. `npm run conformance` prints
   each agent's claims with what backs them.
+- Reasoning kept out of the conversation. It counts as a seat working, and its text is never
+  shown, recorded or routed. Claude Code marks it in the transcript. OpenCode streams it in
+  events identical to a reply's, and only the type of the part each belongs to tells them
+  apart, so text whose part has not been identified is held, within a limit, rather than shown
+  on a guess. If it never is, it is withheld and the operator is told so, without quoting it.
 
 `--operator agent` tells the advisor a machine is answering escalations: ask readily, but
 about premises and unobservable criteria rather than permission — and treat the answer as an

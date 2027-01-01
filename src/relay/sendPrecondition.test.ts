@@ -33,7 +33,7 @@ import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { AsyncQueue } from '../adapters/asyncQueue.ts'
 import { OpenCodeApiAdapter } from '../adapters/opencodeApi/adapter.ts'
-import { fakeOpenCode } from '../adapters/opencodeApi/fakeServer.ts'
+import { answeredPrompt, fakeOpenCode } from '../adapters/opencodeApi/fakeServer.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import type { ChildLiveness } from '../outcomes/liveness.ts'
 import type {
@@ -753,15 +753,14 @@ test('#597 a real OpenCode seat whose abort is never answered ends the run peer_
   })
   const exited = new Promise<NodeJS.Signals | null>((r) => server!.once('exit', (_code, signal) => r(signal)))
   let prompts = 0
-  fake.hooks.onPost = (route, res) => {
+  fake.hooks.onPost = (route, res, body) => {
     if (route === 'abort') return true
     if (route !== 'prompt_async') return false
     res.writeHead(204).end()
     // Answers its briefing, and then nothing it is asked.
     if (++prompts === 1) {
-      const sessionID = impl.sessionId
-      fake.push({ type: 'message.part.delta', properties: { sessionID, delta: 'ack' } })
-      fake.push({ type: 'session.idle', properties: { sessionID } })
+      const { messageID } = JSON.parse(body) as { messageID: string }
+      answeredPrompt(impl.sessionId, { id: messageID, text: '' }, [[['text', 'ack']]]).forEach(fake.push)
     }
     return true
   }
