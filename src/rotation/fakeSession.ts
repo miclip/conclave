@@ -363,7 +363,12 @@ export class FakeRotationSession implements AgentSession {
    * A sentinel rather than `undefined`, which a default parameter cannot distinguish from
    * an omitted argument.
    */
-  lateSignal(replacement: Verdict | 'none' = COMPLETED, reason: RevisionEvent['reason'] = 'late_signal'): void {
+  lateSignal(
+    replacement: Verdict | 'none' = COMPLETED,
+    reason: RevisionEvent['reason'] = 'late_signal',
+    /** As the pty adapters set it: a deadline leaves the transport open. */
+    transportOpen = replacement !== 'none' && replacement.outcome === 'timed_out',
+  ): void {
     if (this.#lastEndSeq === undefined) throw new Error('no turn_end to withdraw')
     this.emit({
       type: 'revision',
@@ -389,6 +394,7 @@ export class FakeRotationSession implements AgentSession {
       type: 'turn_end',
       verdict: replacement,
       synthesized: false,
+      ...(transportOpen ? { transportOpen: true } : {}),
       ...(this.#lastKey === undefined ? {} : { turnKey: this.#lastKey }),
       seq: this.#lastEndSeq,
       at: Date.now(),

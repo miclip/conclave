@@ -350,10 +350,10 @@ export function describePromptMismatch(sent: string, received: string): PromptMi
  * Once, and the bound is the whole design:
  *
  *   - A retry is only safe if the malformed turn is OVER, and only the CHILD can say that.
- *     Neither CLI accepts input mid-turn; a re-send into an open turn is spliced into it rather
- *     than queued (#117), which turns one corrupted message into two. So the retry is gated on
- *     the child's own account of the ending -- its `Stop`, a `SessionEnd`, the process exiting,
- *     or Codex's transcript record of the abort -- and never on conclave having typed ESC.
+ *     A re-send into an open turn can join it rather than start one (#117, #591), which turns one
+ *     corrupted message into two. So the retry is gated on the child's own account of the ending --
+ *     its `Stop`, a `SessionEnd`, the process exiting, or Codex's transcript record of the abort --
+ *     and never on conclave having typed ESC.
  *     Typing ESC is something this process did; no Claude Code HOOK reports an interruption,
  *     and Codex's `turn_aborted` may never arrive, so a `cancelled` verdict at `assumed`
  *     confidence is compatible with a child still running the fragment. See
@@ -451,9 +451,8 @@ export function promptRetryExhausted(first: PromptMismatch, again: PromptMismatc
 export function promptRetryNotAttempted(mismatch: PromptMismatch, why: string): string {
   return (
     `${RETRY_EXHAUSTED}: the child accepted a corrupted prompt and it was NOT sent again, because ` +
-    `${why}. Neither CLI accepts input mid-turn, so a re-send into a turn the CHILD has not said ` +
-    `it finished is spliced into the malformed one rather than replacing it -- two corrupted ` +
-    `messages instead of one. The malformed turn was cancelled; send again once the seat is ` +
+    `${why}. A re-send into a turn the CHILD has not said it finished can join the malformed one ` +
+    `rather than replace it -- two corrupted messages instead of one. The malformed turn was cancelled; send again once the seat is ` +
     `idle.\n` +
     `${mismatch.message}`
   )

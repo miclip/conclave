@@ -196,8 +196,8 @@ plain message alike; `>both <message>` leaves a note without spending it — and
 first turn. Console only — `relay` ends the run at every pause, so a checkpoint there would stop
 it dead with nobody able to release it.
 
-During a run an addressed line is queued and delivered at the next turn boundary — neither
-CLI takes input mid-turn. Between runs the participants are still alive and an addressed
+During a run an addressed line is queued and delivered at the next turn boundary: sent
+mid-turn, it could join the running turn instead of starting its own. Between runs the participants are still alive and an addressed
 line is asked directly, so you get the answer back.
 
 Permission prompts appear as `! advisor needs a permission decision for Bash — /allow or

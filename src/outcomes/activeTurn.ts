@@ -2,9 +2,10 @@
  * Is this participant in the middle of a turn?
  *
  * One question, one answer, two callers: the relay's peer send and the console's `/continue`.
- * Both are about to put bytes into a child, neither CLI accepts input mid-turn, and a send that
- * lands mid-turn is not queued -- it produces no `UserPromptSubmit` hook, the relay concludes it
- * has lost the transport, and the run ends (#117). The two used to answer it differently and
+ * Both are about to put bytes into a child and wait for the turn that starts, and a send that lands
+ * mid-turn cannot be relied on to start one. It can join the turn already running, as Codex's does
+ * (#591). In #117 it produced no `UserPromptSubmit` hook, the relay concluded it had lost the
+ * transport, and the run ended. The two used to answer it differently and
  * both were wrong, in opposite directions.
  *
  * ## Why not CPU

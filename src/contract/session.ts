@@ -227,15 +227,22 @@ export interface TurnEndEvent extends EventBase {
    *
    * A verdict and a transport are different claims, and this is the only place the difference
    * is expressed to anyone downstream. A verdict is what the emitter concluded about a turn;
-   * this says whether the child was seen to stop. They come apart in exactly one place and it
-   * is the place that matters: a `timed_out` minted by a clock running out with nothing
-   * arriving. Nothing observed the child stop -- that is what a deadline IS -- and the child
-   * most likely to be still working is the one that has gone quiet mid-work.
+   * this says whether the transport is still held open for it. They come apart where a turn is
+   * settled first: a refused permission, briefly, and the one that matters, a `timed_out`
+   * minted by a clock running out with nothing arriving. Nothing observed the child stop -- that
+   * is what a deadline IS -- and the child most likely to be still working is the one that has
+   * gone quiet mid-work.
    *
-   * Consumers about to put bytes into that child need the second claim, not the first. Neither
-   * CLI accepts input mid-turn, so a send there is not queued: it is spliced into a running
-   * turn, and #117 is four runs lost to exactly that. `outcomes/activeTurn.ts` is the predicate
-   * both of them ask, and this field is what it reads.
+   * Consumers about to put bytes into that child need the second claim, not the first. A send
+   * mid-turn does not open a turn of its own: #117 is four runs lost to one spliced into the turn
+   * that was running, and Codex 0.180.0 takes one in as another prompt for that turn (#591).
+   * `outcomes/activeTurn.ts` is the predicate both of them ask, and this field is what it reads.
+   *
+   * When the transport later closes, the ending is withdrawn and replaced by one without this,
+   * even if its verdict is the same (#592). Two exceptions: the next `turn_start` says it already,
+   * and an `abandoned` close claims nothing. Closed is not always a confirmed stop. A `Stop`, a
+   * terminal record and an exit are; a cancellation closes it once the ESC is typed, which is the
+   * way out of a turn nothing will ever confirm.
    *
    * ## Adapters must set it, and absent means CLOSED
    *
@@ -246,9 +253,10 @@ export interface TurnEndEvent extends EventBase {
    * `ClaudePtyHookAdapter#apply` / `CodexPtyHookAdapter#apply` do, from the transport state they
    * already keep (`#openTurnKey`).
    *
-   * The one-shot adapters (`kimi.ts`, `opencode.ts`) do not, and that is correct rather than an
-   * omission: a turn there IS a process invocation, so a turn that has ended is a process that
-   * has exited and there is nothing left executing to protect.
+   * The one-shot adapter (`kimi.ts`) does not, and that is correct rather than an omission: a
+   * turn there IS a process invocation, so a turn that has ended is a process that has exited and
+   * there is nothing left executing to protect. `opencodeApi` does not either, and that one IS an
+   * omission: its child is a server, which outlives a deadline.
    */
   transportOpen?: boolean | undefined
 }
@@ -259,6 +267,10 @@ export interface TurnEndEvent extends EventBase {
  *
  * The common case is a turn we called `timed_out` that a late `Stop` proves was
  * `completed` all along.
+ *
+ * A `late_signal` always changes what was claimed: the outcome, its confidence, a model refusal,
+ * or whether the transport is open. More evidence for the same claim is not announced
+ * (#592). `snapshot()` has it, so a turn's provenance there can be longer than its `turn_end`'s.
  */
 export interface RevisionEvent extends EventBase {
   type: 'revision'

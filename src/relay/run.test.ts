@@ -1335,6 +1335,24 @@ test('supersession by another timed_out says the turn is still running', async (
   await run.abort()
 })
 
+test('#592 supersession by a timed_out with the transport closed claims neither a running turn nor a stopped child', async (t) => {
+  const dir = repo(t)
+  const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it, slowly.'])
+  impl.endTurn = { index: 1, verdict: TIMED_OUT }
+  const relay = await relayOf(dir, new FakeRotationSession('advisor', 'codex', ['Do it.', 'DONE']), [impl])
+  t.after(() => relay.stop())
+
+  const run = relay.start('Keep the work moving.')
+  await run.untilPause()
+  impl.lateSignal(TIMED_OUT, 'late_signal', false)
+  await until('the pause to be marked superseded', () => run.pause?.superseded?.verdict)
+
+  assert.match(run.pause!.superseded!.note, /transport is now closed for that turn, which does not confirm the child stopped\. The run is still paused/)
+  assert.doesNotMatch(run.pause!.superseded!.note, /still running/)
+  assert.equal(run.state, 'paused')
+  await run.abort()
+})
+
 test('supersession by a terminal verdict other than completed uses neutral formatVerdict wording', async (t) => {
   const dir = repo(t)
   const impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did it, slowly.'])

@@ -516,7 +516,7 @@ onComposerSubmit(function (prompt) {
 // ORCH_FAKE_ESC_TURN: a child that does NOT stop when it is told to. On a bare ESC it opens a
 // turn of its own instead -- which is what a resumed session, a queued prompt, or a human at
 // the same terminal looks like from outside. The #174 recovery has to refuse to type into
-// that: a re-send here is spliced into a running turn rather than replacing the malformed one.
+// that: a re-send here can join a running turn rather than replacing the malformed one.
 // ORCH_FAKE_RAW: put the stand-in in RAW MODE, which is what both real CLIs do and what this
 // one otherwise does not. It matters for exactly two things, and both are transport questions:
 //

@@ -2007,7 +2007,9 @@ export function recordSession(
         if (e.event.type === 'turn_start') inFlight.add(e.participant)
         if (e.event.type === 'turn_end') inFlight.delete(e.participant)
         // The two events that change a VERDICT, as opposed to what a seat is doing. A turn
-        // ending produces the grade; a revision withdraws or replaces one. Snapshotting on
+        // ending produces the grade; a revision withdraws or replaces one. Evidence that only
+        // adds to a grade raises neither (#592), so its provenance reaches the record with the
+        // next refresh, which is the one `close()` awaits at the latest. Snapshotting on
         // every event would re-read the transcript for every tool call the child makes, and
         // snapshotting only at the end would leave a long run with nothing to read until it
         // was over -- which for the runs most worth watching is the whole point.

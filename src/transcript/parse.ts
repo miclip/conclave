@@ -305,14 +305,24 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
   /**
    * A prompt arriving, from either record shape.
    *
-   * Shared so the wrapped and flat paths cannot come to disagree. The rule is the flat one's,
-   * unchanged: `task_started` is written BEFORE the prompt, so the turn usually exists already
-   * and adopting it is right; creating one unconditionally produced a phantom second turn per
-   * exchange.
+   * Shared so the wrapped and flat paths cannot come to disagree. `task_started` is written
+   * BEFORE the prompt, so the turn usually exists already; creating one unconditionally produced
+   * a phantom second turn per exchange.
+   *
+   * A turn can take more than one: Codex accepts a message typed while it is working, under the
+   * same turn id (#591). Every prompt a running turn is given is kept, in order, repeats included.
+   * Opening a record for the second one shifted every later turn by one.
+   *
+   * A wrapped prompt names its turn and that is believed over whichever turn is open. A flat one,
+   * or a wrapped one whose id is empty, names none: it is the running turn's, or if that has
+   * ended, the next one's.
    */
-  const adoptPrompt = (text: string): void => {
-    if (current && current.prompt === '') {
-      current.prompt = text
+  const adoptPrompt = (text: string, id?: string): void => {
+    const unseen = id ? !byId.has(id) : false
+    const turn = id ? ensure(id) : current?.state === 'in_progress' ? current : undefined
+    if (turn) {
+      turn.prompt = [turn.prompt, text].filter(Boolean).join('\n\n')
+      if (unseen) current = turn
       return
     }
     current = {
@@ -408,7 +418,7 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
           if (kind === 'UserMessage' || kind === 'AgentMessage') {
             const text = itemText(item)
             if (text) {
-              if (kind === 'UserMessage') adoptPrompt(text)
+              if (kind === 'UserMessage') adoptPrompt(text, typeof p.turn_id === 'string' ? p.turn_id : undefined)
               else adoptReport(text)
             }
           }

@@ -253,7 +253,7 @@ it is present, its newest entry's 'event' is the answer, per the states above.`
  * every entry in the journal counts.
  */
 export function sendHookTimeoutDiagnostic(opening: string, evidence: PromptEvidence, journal: string, sentAt?: number): string {
-  return `${opening} Most often the previous turn had not finished -- neither CLI accepts input mid-turn -- so try a longer --settle. If it recurs at the first turn, read the attempts journal below before naming a cause: it says whether the hooks fired at all, and for what.
+  return `${opening} Most often the previous turn had not finished -- a message sent mid-turn cannot be relied on to start a turn of its own -- so try a longer --settle. If it recurs at the first turn, read the attempts journal below before naming a cause: it says whether the hooks fired at all, and for what.
 
 Four states are known to produce this, and two of them are transient; evidence that fits none
 of them is reported as such below rather than forced into one:
