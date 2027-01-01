@@ -241,8 +241,8 @@ export interface TurnEndEvent extends EventBase {
    * When the transport later closes, the ending is withdrawn and replaced by one without this,
    * even if its verdict is the same (#592). Two exceptions: the next `turn_start` says it already,
    * and an `abandoned` close claims nothing. Closed is not always a confirmed stop. A `Stop`, a
-   * terminal record and an exit are; a cancellation closes it once the ESC is typed, which is the
-   * way out of a turn nothing will ever confirm.
+   * terminal record and an exit are; a pty cancellation closes it once the ESC is typed, which is
+   * the way out of a turn nothing will ever confirm. `opencodeApi` waits for its server to answer.
    *
    * ## Adapters must set it, and absent means CLOSED
    *
@@ -255,8 +255,8 @@ export interface TurnEndEvent extends EventBase {
    *
    * The one-shot adapter (`kimi.ts`) does not, and that is correct rather than an omission: a
    * turn there IS a process invocation, so a turn that has ended is a process that has exited and
-   * there is nothing left executing to protect. `opencodeApi` does not either, and that one IS an
-   * omission: its child is a server, which outlives a deadline.
+   * there is nothing left executing to protect. `opencodeApi` does, until its
+   * server confirms the ending: that child is a server, which outlives a deadline.
    */
   transportOpen?: boolean | undefined
 }

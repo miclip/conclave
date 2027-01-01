@@ -79,8 +79,10 @@ export class OpenCodeClient {
    * prompt route would make `send` block for the length of a turn and there would be nothing to
    * observe in the meantime.
    */
-  async promptAsync(sessionId: string, text: string, model?: string): Promise<void> {
+  async promptAsync(sessionId: string, text: string, model?: string, messageId?: string): Promise<void> {
     await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/prompt_async`, {
+      // Kept by the server as the user message's id, and quoted as `parentID` by every reply.
+      ...(messageId === undefined ? {} : { messageID: messageId }),
       parts: [{ type: 'text', text }],
       ...(model === undefined ? {} : { model: splitModel(model) }),
     })
@@ -131,9 +133,18 @@ export class OpenCodeClient {
     await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/command`, { command, arguments: args })
   }
 
-  /** Stop the turn in flight without killing anything. */
-  async abort(sessionId: string): Promise<void> {
-    await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/abort`, {})
+  /**
+   * Stop the turn in flight without killing anything.
+   *
+   * Waits at most `withinMs` for the answer, which is the server's own `true` or `false`. Anything
+   * else throws, an empty 200 included: only `wasRefused` then means it was not done. `true` comes
+   * back for a session with nothing to stop as well.
+   */
+  async abort(sessionId: string, withinMs: number): Promise<boolean> {
+    const route = `/session/${encodeURIComponent(sessionId)}/abort`
+    const answer = await this.#json<unknown>('POST', route, {}, AbortSignal.timeout(withinMs))
+    if (typeof answer === 'boolean') return answer
+    throw new OpenCodeApiError('refused', route, undefined, `${route} did not say whether it aborted`)
   }
 
   // COMPACTION IS NOT HERE. `/session/{id}/summarize` exists and answers 400 to an empty body,
@@ -165,7 +176,7 @@ export class OpenCodeClient {
     }
   }
 
-  async #json<T>(method: string, route: string, body: unknown): Promise<T | undefined> {
+  async #json<T>(method: string, route: string, body: unknown, signal?: AbortSignal): Promise<T | undefined> {
     let res: Response
     try {
       res = await this.#fetch(`${this.#baseUrl}${route}`, {
@@ -174,6 +185,7 @@ export class OpenCodeClient {
         // A GET carries none. `fetch` rejects outright on a GET with a body, so this is not
         // tidiness -- it is the difference between a working read and a TypeError.
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(signal ? { signal } : {}),
       })
     } catch (e) {
       // The server is not there. Distinct from a refusal, and the repair is different.
@@ -183,7 +195,13 @@ export class OpenCodeClient {
       const detail = await res.text().catch(() => '')
       throw new OpenCodeApiError('refused', route, res.status, `${method} ${route} -> ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`)
     }
-    const text = await res.text().catch(() => '')
+    let text: string
+    try {
+      text = await res.text()
+    } catch (e) {
+      // Cut off, which is not the same as empty: empty is how a route with nothing to say succeeds.
+      throw new OpenCodeApiError('unreachable', route, undefined, `${method} ${route} was cut off while answering: ${describe(e)}`)
+    }
     if (text === '') return undefined
     try {
       return JSON.parse(text) as T
@@ -194,6 +212,10 @@ export class OpenCodeClient {
     }
   }
 }
+
+/** Whether the server itself said no. Any other failure leaves open that it did what was asked. */
+export const wasRefused = (e: unknown): boolean =>
+  e instanceof OpenCodeApiError && e.kind === 'refused' && e.status !== undefined && e.status >= 300
 
 /**
  * The username OpenCode's Basic auth requires. NOT decoration -- it is checked.

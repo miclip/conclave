@@ -11,7 +11,7 @@
  * the one thing a network never does.
  */
 
-import { createServer, type Server } from 'node:http'
+import { createServer, type Server, type ServerResponse } from 'node:http'
 
 export interface FakeOpenCode {
   server: Server
@@ -22,12 +22,15 @@ export interface FakeOpenCode {
   endStream: () => void
   /** Every request seen, as `METHOD /path`. */
   posted: string[]
+  /** Set by a test to answer a POST itself. Returning true means it has, or never will. */
+  hooks: { onPost?: (route: string, res: ServerResponse, body: string) => boolean }
   close: () => Promise<void>
 }
 
 export function fakeOpenCode(sessionId = 'ses_fake'): FakeOpenCode {
   const clients: Array<{ write: (s: string) => void; end: () => void }> = []
   const posted: string[] = []
+  const hooks: FakeOpenCode['hooks'] = {}
   const server = createServer((req, res) => {
     const url = (req.url ?? '').split('?')[0] ?? ''
     posted.push(`${req.method} ${url}`)
@@ -39,13 +42,14 @@ export function fakeOpenCode(sessionId = 'ses_fake'): FakeOpenCode {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
+      if (req.method === 'POST' && hooks.onPost?.(url.split('/').at(-1) ?? '', res, body)) return
       if (url === '/session' && req.method === 'POST') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ id: sessionId }))
         return
       }
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('')
+      res.end(url.endsWith('/abort') ? 'true' : '')
     })
   })
   const port = new Promise<number>((resolve) => {
@@ -57,6 +61,12 @@ export function fakeOpenCode(sessionId = 'ses_fake'): FakeOpenCode {
     push: (event) => clients.forEach((c) => c.write(`data: ${JSON.stringify(event)}\n\n`)),
     endStream: () => clients.forEach((c) => c.end()),
     posted,
-    close: () => new Promise<void>((r) => server.close(() => r())),
+    hooks,
+    close: () =>
+      new Promise<void>((r) => {
+        server.close(() => r())
+        // A request a test left unanswered would otherwise hold this open for good.
+        server.closeAllConnections()
+      }),
   }
 }
