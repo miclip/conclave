@@ -47,11 +47,21 @@
  *   `/goal`'s `claude -p` description is exactly such a string.
  *
  *   Codex is a Rust binary. Its command NAMES are interned into a packed string table with no
- *   separators -- `...logoutquitexitrolloutps...` -- and every short name in it also occurs
- *   somewhere else in a 220MB binary, so searching for `compact` proves precisely nothing.
- *   What is specific is each command's DESCRIPTION, which is long, unique, and unambiguously
- *   the slash-command help text. Those are what the Codex entries pin, and the two entries
- *   whose evidence is only the name table say so and quote the interned run.
+ *   separators -- `...statuslinepetslogoutrolloutps...` -- and every short name in it also occurs
+ *   somewhere else in a 300MB binary, so searching for `compact` proves precisely nothing.
+ *   What is specific is each command's DESCRIPTION, so those are what the Codex entries pin:
+ *   read off the live composer, then found in the binary's description table, as for Claude.
+ *   Several also occur in prose elsewhere, and the search passes while any copy survives; each
+ *   of those entries says so. `/quit`, `/exit` and `/persistent` pin a longer run instead.
+ *
+ *   NOT DECLARED ON CODEX, so refused as undeclared. The 0.180.0 menu has 59 commands, and
+ *   typing the name also offers `/quit` and `/btw`. These were read and left out because their
+ *   descriptions do not settle a ruling, or because they only touch the terminal: `/daybreak`,
+ *   `/ide`, `/keymap`, `/vim`, `/approve`, `/skills`, `/import`, `/rename`, `/app`, `/recap`,
+ *   `/plan`, `/voice`, `/copy`, `/export`, `/raw`, `/tui`, `/diff`, `/mention`, `/status`,
+ *   `/warnings`, `/pwd`, `/usage`, `/title`, `/statusline`, `/theme`, `/pets`, `/mcp`,
+ *   `/plugins`, `/feedback`, `/ps`, `/stop`. `/recap` and `/plan` are the two an advisor might
+ *   want; neither was run.
  *
  * WHAT THIS FILE DOES NOT DO. It grants no command. Nothing submits anything to a seat on the
  * strength of an entry here: `ruleOnCommand` answers a question and the wiring that would act
@@ -66,7 +76,7 @@ import type { CommandDeclaration, CommandPolicy } from './types.ts'
 /** Verbatim `claude --version` on the machine every Claude literal below was read from. */
 const CLAUDE_VERSION = '2.1.346 (Claude Code)'
 /** Verbatim `codex --version` on the machine every Codex literal below was read from. */
-const CODEX_VERSION = 'codex-cli 0.147.0'
+const CODEX_VERSION = 'codex-cli 0.180.0'
 
 export const CLAUDE_COMMAND_POLICY: CommandPolicy = {
   kind: 'declared',
@@ -342,7 +352,7 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
     {
       command: '/compact',
       description:
-        'Summarises the conversation to stay under the context limit.',
+        'Summarises the conversation to stay under the context limit. Takes no argument: `/compact` followed by any text is sent to the seat as an ordinary message and compacts nothing.',
       disposition: 'allowed',
       reason:
         'The same housekeeping allowance as on Claude, and on the same ground: it summarises the conversation to stay under the context limit rather than discarding it.',
@@ -350,21 +360,34 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
       // for starting a fresh rollout that the adapter's latched transcript path cannot follow,
       // and a `/compact` that did the same would have to be refused for the same reason.
       //
-      // It does not. `compacted` is a RECORD TYPE within the rollout -- it sits in the
-      // installed binary's record enum beside `session_meta`, `response_item`, `turn_context`
-      // and `event_msg`, and conclave's own Codex parser already counts it by reading
-      // `d.type === 'compacted'` out of the transcript it is tailing (`parseCodex` in
-      // `src/transcript/parse.ts`). A compaction that began a new rollout could not be counted
-      // from the old one, so the file the adapter holds open survives the command.
+      // It does not, MEASURED on 0.153.4 and 0.180.0: `/compact` appended `task_started`,
+      // `compacted` and `task_complete` to the same rollout, and the next send went through and was read back
+      // from it. `compacted` is a record type `parseCodex` in `src/transcript/parse.ts` already
+      // counts. No `UserPromptSubmit` is raised for it, so the relay sees no turn for it.
+      //
+      // WITH AN ARGUMENT IT IS NOT A COMMAND. `/compact focus on x` was recorded as a user
+      // message with that text and answered as a prompt. The description says so, because the
+      // advisor has no other way to learn it.
       source: 'summarize conversation to prevent hitting the context limit',
     },
     {
       command: '/review',
       description:
         'Reviews the changes currently in the tree and reports what it finds. Reach for it when work is finished and wants checking before it is handed on.',
-      disposition: 'allowed',
+      disposition: 'refused',
       reason:
-        'A work-mode change: it puts the seat into reviewing its own changes. Nothing about the thread, its rollout or its history is replaced, so the relay’s belief about the seat survives it.',
+        'Leaves the seat unable to take its next instruction, in both forms. Alone it opens a preset picker, which swallows whatever is typed next. With instructions it opens a turn that raises no `Stop`, so the adapter never sees it end and rejects every later send. Ask the seat for a review in an ordinary instruction instead.',
+      // ALLOWED UNTIL IT WAS MEASURED (0.153.4, and the same again on 0.180.0), as a work-mode
+      // change whose description is harmless.
+      // The description still is; the delivery is not. Run through `submitRaw`:
+      //   - `/review` showed "Select a review preset" and waited. The next `send` was still
+      //     pending 18 seconds later.
+      //   - `/review <instructions>` raised `UserPromptSubmit` carrying the instructions WITHOUT
+      //     `/review `, so the echo matched nothing and the turn read as unsolicited. The rollout
+      //     recorded `task_complete` with a null last message, no `Stop` fired, and 32 seconds
+      //     on the next `send` was rejected with "a turn is already open on this session".
+      // Nothing here says whether 0.147.0 did the same. Re-argue this if the adapter learns to
+      // close a turn on `task_complete` alone.
       source: 'review my current changes and find issues',
     },
     {
@@ -374,6 +397,10 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Discards continuity, and on Codex it also breaks the PARSER, which is why this refusal is stronger than its Claude counterpart rather than merely parallel to it. `CodexPtyHookAdapter.#onHook` latches the transcript path the first time a hook carries one and never revises it, so a new chat leaves the adapter tailing a rollout the session has stopped writing to: no `task_complete` ever appears again and every later turn resolves by deadline.',
+      // Measured on 0.180.0: outside a git repository the next prompt was written to a second
+      // rollout and the first gained nothing. Inside one, which is where seats run, `/new` first
+      // asks "Where should the new conversation run?" and the next instruction is lost to that
+      // picker. 0.153.4 had no picker.
       source: 'start a new chat during a conversation',
     },
     {
@@ -383,16 +410,22 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Discards continuity by the same route as `/new`: the fork is a different thread with a different rollout, and the latched transcript path still points at the one that was left behind.',
+      // Measured on 0.180.0: the next prompt went to a new rollout whose `session_meta` carries
+      // `forked_from_id`. Inside a git repository the same where-to-run picker as `/new` comes
+      // first.
       source: 'fork the current chat',
     },
     {
       command: '/archive',
       description:
-        'Archives this session and exits.',
+        'Archives this session.',
       disposition: 'refused',
       reason:
-        'Ends the seat. Its own description says the session is archived AND exited, so it is `/exit` with a filing step attached.',
-      source: 'archive this session and exit',
+        'Takes the session out of service. It first asks for confirmation, and that dialog swallows the next instruction; confirmed, the session the relay is holding is archived.',
+      // Measured on 0.180.0: "Archive this session?" with "No" preselected, and the next prompt
+      // was lost to it. Never confirmed, so what a confirmed archive does is from its own
+      // description, which said "and exit" in 0.153.4 and no longer does.
+      source: 'archive this session',
     },
     {
       command: '/quit',
@@ -400,11 +433,12 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
         'Ends the CLI session.',
       disposition: 'refused',
       reason: 'Ends the seat.',
-      // Evidence of a different KIND from the entries above, and weaker, so it is spelled out
-      // rather than dressed up: Codex interns its command names into a packed table, and this
-      // is the run of that table containing `quit` and `exit` adjacently. It pins that the two
-      // names are still in the command table; it does not pin what either one does.
-      source: 'logoutquitexitrollout',
+      // Both names are offered with the description "exit Codex", and `/quit` only when typed:
+      // the `/` menu lists `/exit` alone. That phrase has three hits, two of them unrelated, so the
+      // source is its place in the description table, between `/plugins`'s and `/feedback`'s. It
+      // names neither command. Up to 0.153.4 the interned names ran `logoutquitexitrollout`; that
+      // run is gone, so both NAMES rest on the live composer alone.
+      source: 'browse pluginsexit Codexsend logs to maintainers',
     },
     {
       command: '/exit',
@@ -412,7 +446,7 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
         'Ends the CLI session.',
       disposition: 'refused',
       reason: 'Ends the seat.',
-      source: 'logoutquitexitrollout',
+      source: 'browse pluginsexit Codexsend logs to maintainers',
     },
     {
       command: '/model',
@@ -421,7 +455,9 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Alters operator configuration, and falsifies the immutable launch-model report exactly as it does on Claude. On Codex it moves the reasoning effort with the model, so one command changes two things the run report states as launch facts.',
-      source: 'choose what model and reasoning effort to use',
+      // The composer shows `<current model> · choose model and reasoning effort`. The source is
+      // the fixed part. The older "choose what model ..." is still in the binary and is not shown.
+      source: 'choose model and reasoning effort',
     },
     {
       command: '/permissions',
@@ -430,7 +466,214 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
       disposition: 'refused',
       reason:
         'Alters operator configuration, and on Codex it changes what the ADAPTER is asked to decide: this seat mediates approvals through `decidePermission`, so rewriting the approval policy rewrites the questions conclave answers on the operator’s behalf.',
-      source: '/permissions - choose what Codex is allowed to do',
+      // This pinned `/permissions - choose ...`, which is the getting-started list and not the
+      // composer. The composer's text is the source now; it also occurs inside that other line.
+      source: 'choose what Codex is allowed to do',
+    },
+    {
+      command: '/clear',
+      description:
+        'Clears the terminal and starts a new chat.',
+      disposition: 'refused',
+      reason:
+        'Discards continuity. By its own description it starts a new chat, so it is `/new` with the screen cleared, and the latched transcript path is left behind the same way.',
+      // Measured on 0.180.0: the next prompt went to a second rollout, with no picker even inside
+      // a git repository.
+      source: 'clear the terminal and start a new chat',
+    },
+    {
+      command: '/resume',
+      description:
+        'Replaces the current chat with a saved one.',
+      disposition: 'refused',
+      reason:
+        'Discards continuity: the seat would be holding some other conversation, and the relay would go on addressing it as the one it briefed.',
+      source: 'resume a saved chat',
+    },
+    {
+      command: '/side',
+      description:
+        'Starts a side conversation in a fork of this one.',
+      disposition: 'refused',
+      reason:
+        'Discards continuity: what is typed next goes to the fork, a different thread from the one the relay is tracking.',
+      // Measured on 0.180.0: a second pane opened and the next prompt went to a rollout carrying
+      // `forked_from_id`. The phrase also occurs in a tip that names `/side`.
+      //
+      // `/btw` is absent from the `/` menu, but typing it offers it with this same description.
+      // No literal says the two are one command, so its source is null.
+      source: 'start a side conversation',
+      aliases: [{ command: '/btw', source: null }],
+    },
+    {
+      command: '/agents',
+      description:
+        'Opens the agent command center, which lists and switches between agent sessions.',
+      disposition: 'refused',
+      reason:
+        'Leaves the seat unable to take its next instruction: it moves the screen to a command center, and what is typed next does not reach the conversation.',
+      // Measured on 0.180.0: the next prompt opened no turn in any rollout. Three hits, the other
+      // two in tips about this same command.
+      source: 'open the agent command center',
+    },
+    {
+      command: '/subagents',
+      description:
+        'Switches between the subagents of this session.',
+      disposition: 'refused',
+      reason:
+        'Discards continuity: it points the composer at a subagent’s thread, so the relay’s next instruction would not reach the seat it is addressed to.',
+      source: "switch between this session's subagents",
+    },
+    {
+      command: '/delete',
+      description:
+        'Permanently deletes this session.',
+      disposition: 'refused',
+      reason:
+        'Ends the session, and destroys the rollout that the run’s evidence is read from.',
+      source: 'permanently delete this session',
+    },
+    {
+      command: '/logout',
+      description:
+        'Logs out of Codex.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: it removes the operator’s stored credentials, for this seat and for every other Codex on the machine.',
+      source: 'log out of Codex',
+    },
+    {
+      command: '/goal',
+      description:
+        'Switches the seat to persistent mode for long-running tasks.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration, and leaves the seat unable to take its next instruction. It opens a model picker for persistent mode, which swallows what is typed next, and choosing from it changes the seat’s model. With text after it, it is not a command at all: the line is sent as an ordinary message.',
+      // REFUSED WHERE CLAUDE'S IS ALLOWED: the two share a name and nothing else. Measured on
+      // 0.180.0. `/goal` showed "Select a Model for Persistent Mode" and the next `send` was still
+      // pending 15 seconds later; an Enter there reported "Model changed to gpt-6.3-astra
+      // persistent". `/goal <text>` was recorded as a user message in every rollout read, with no
+      // goal record and no further turn. One run of six had not ended 11 seconds on, unexplained.
+      //
+      // 0.153.4 was different: `/goal <text>` set a goal there, and its turns raised no
+      // `UserPromptSubmit`. So re-measure this one on every move, whatever its description says.
+      source: 'use persistent mode for long-running tasks',
+    },
+    {
+      command: '/hooks',
+      description:
+        'Views and manages lifecycle hooks.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration, and the part conclave’s own evidence rests on: a turn is known to have ended because `Stop` fires, and this is where that hook can be switched off.',
+      // Two hits, the other in a tip that names `/hooks`.
+      source: 'view and manage lifecycle hooks',
+    },
+    {
+      command: '/experimental',
+      description:
+        'Toggles experimental features.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: which features are on is the operator’s choice.',
+      source: 'toggle experimental features',
+    },
+    {
+      command: '/memories',
+      description:
+        'Configures how memories are used and generated.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration, and it can outlive the run: what is set here governs later sessions too.',
+      source: 'configure memory use and generation',
+    },
+    {
+      command: '/fast',
+      description:
+        'Runs at twice the speed for increased usage.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: it spends the operator’s plan faster than they chose to.',
+      // WEAK: five hits, and the others are service-tier entries in the bundled model catalog. The
+      // search would still pass with `/fast` gone. The live composer is the evidence.
+      source: '2x speed, increased usage',
+    },
+    {
+      command: '/cd',
+      description:
+        'Changes the current working directory.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: the directory a seat works in is set at launch, and the relay attributes changes by reading git state there.',
+      source: 'change the current working directory',
+    },
+    {
+      command: '/init',
+      description:
+        'Creates an AGENTS.md file with instructions for Codex.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: it writes an instruction file that every later Codex session in the repository reads.',
+      // Two hits in the bundle: the command table, and the getting-started list (`/init - ...`).
+      source: 'create an AGENTS.md file with instructions for Codex',
+    },
+    {
+      command: '/persistent',
+      description:
+        'Switches the seat to persistent mode.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration, and leaves the seat unable to take its next instruction, by the same model picker as `/goal`.',
+      // Measured on 0.180.0: the next `send` was still pending 15 seconds later. The phrase alone has
+      // three hits, two of them advice about `/goal`, so the source runs on into the next description.
+      source: 'enable persistent modeopen the agent command center',
+    },
+    {
+      command: '/worktree',
+      description:
+        'Starts or continues a conversation in a new worktree.',
+      disposition: 'refused',
+      reason:
+        'Discards continuity, and moves the seat out of the directory where the relay reads git state to attribute changes.',
+      source: 'start or continue a conversation in a new worktree',
+    },
+    {
+      command: '/presets',
+      description:
+        'Runs or saves reusable prompts and slash commands.',
+      disposition: 'refused',
+      reason:
+        'Would get round this policy: a preset can hold a slash command, and the ruling here sees only `/presets`.',
+      // Read from the description, not run.
+      source: 'run or save reusable prompts and slash commands',
+    },
+    {
+      command: '/config',
+      description:
+        'Configures Codex preferences.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration.',
+      source: 'configure Codex preferences',
+    },
+    {
+      command: '/daemon',
+      description:
+        'Manages the local background server.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: the server is shared by the operator’s other Codex sessions.',
+      source: 'Manage the local background server',
+    },
+    {
+      command: '/rc',
+      description:
+        'Manages remote control for the local background server.',
+      disposition: 'refused',
+      reason:
+        'Alters operator configuration: who may drive the operator’s sessions remotely is theirs to decide.',
+      source: 'manage remote control for the local background server',
     },
   ],
 }

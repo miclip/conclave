@@ -474,9 +474,9 @@ export class CodexPtyHookAdapter implements AgentSession {
    * below compares two unrelated strings, and the run dies on a transport fault that never
    * happened.
    *
-   * Whether Codex raises that hook for a command is unproven -- `codex.live.test.ts` carries the
-   * probe. The guard is cheap and the failure it prevents is a dead run rather than a degraded
-   * one, so it does not wait for the answer.
+   * On 0.180.0 Codex raises no such hook for `/compact`. For `/review <text>` it does, carrying
+   * `<text>` alone, which this exact match does not recognise; `/review` is refused for that and
+   * more (#426). The guard is cheap and what it prevents is a dead run.
    */
   #rawSubmissions: string[] = []
   #opts: CodexAdapterOptions

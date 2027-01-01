@@ -328,7 +328,7 @@ of its own. What a Claude seat allows by default:
 | `/goal [<condition> \| clear]` | one uncounted turn, and its report. The seat opens a turn of its own on the condition and works until it holds; the relay waits for that turn to end before sending anything else, does not count it against `--max-turns`, and collects no report from it. `deadlines` still bounds it |
 | `/loop [interval] [prompt]` | **the record.** The seat drives its own subsequent turns. They count against `--max-turns` and `--rounds` like any other, but nothing collects their reports, so what they did is not in the run record |
 
-A Codex seat allows `/compact` and `/review`.
+A Codex seat allows `/compact`, without an argument.
 
 `/loop` is the one to think about before leaving it on. It is allowed because a loop the
 operator permitted and the advisor then chose to delegate is work sanctioned twice, not work
