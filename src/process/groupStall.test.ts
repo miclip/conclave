@@ -116,6 +116,12 @@ function running(pid: number): boolean {
   return state !== '' && !state.startsWith('Z')
 }
 
+/** How many processes are in a group. */
+function groupSize(pgid: number): number {
+  const { stdout } = spawnSync('/bin/ps', ['-A', '-o', 'pgid='], { encoding: 'utf8' })
+  return stdout.split('\n').filter((line) => line.trim() === String(pgid)).length
+}
+
 /** Kills what it finds before failing, so a red run does not leave the thing it reports. */
 function assertEnded(pid: number, what: string): void {
   const alive = running(pid)
@@ -349,8 +355,12 @@ test('an interrupt typed at the terminal reaches the check while this process is
   let out = ''
   child.stdout.on('data', (c: Buffer) => (out += c.toString()))
   const closed = new Promise((resolve) => child.once('close', resolve))
-  const leader = join(r.cwd, 'leader')
-  await waitFor(() => existsSync(leader) && readFileSync(leader, 'utf8') !== '', { within: 10_000, describe: 'the check to be running' })
+  // Both of them: a shell interrupted before its `sleep` exists waits the `sleep` out, and only then
+  // dies of the interrupt. Seen in CI, and in 51 of 300 tries with a plain `/bin/sh` on macOS.
+  await waitFor(() => existsSync(join(r.cwd, 'leader')) && groupSize(pidIn(r.cwd, 'leader')) === 2, {
+    within: 10_000,
+    describe: 'the check and its sleep to be running',
+  })
   process.kill(-child.pid!, 'SIGINT')
   await closed
   assertEnded(pidIn(r.cwd, 'leader'), 'the check')
