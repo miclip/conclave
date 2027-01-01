@@ -14,6 +14,8 @@
  *                  byte-identical to a user cancellation. Only the permission event plus
  *                  our own record of the mediated deny separates them.
  *   correlation    turn_id, present on every hook except SessionStart.
+ *   review         `/review <text>` is the exception to completion: no Stop, two turn ids and a
+ *                  second rollout (0.180.0). See `#endedReviews` (#586).
  *
  * The adapter owns process lifecycle, sanitized environment, input serialization, hook
  * ingestion, transcript reconciliation and evidence classification. No relay policy, no
@@ -47,7 +49,8 @@ import { CODEX_PERMISSION_ENCODING, InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
 import { TranscriptSessionView } from '../transcript/reconcile.ts'
-import { TASK_COMPLETE_ERROR } from '../transcript/parse.ts'
+import { findRollout, isForeignRollout } from '../transcript/codexRollout.ts'
+import { REVIEW_ENDED, TASK_COMPLETE_ERROR } from '../transcript/parse.ts'
 import { AsyncQueue } from './asyncQueue.ts'
 import { BoundedSingleFlight, type Abandonment } from './boundedReconcile.ts'
 import {
@@ -278,6 +281,9 @@ export const CANCEL_EVIDENCE_POLL_MS = 750
 const QUIT_GRACE_MS = 5_000
 const QUIT_POLL_MS = 100
 
+/** How long a caller waits on a search for this session's rollout. See `#locateTranscript`. */
+const LOCATE_TRANSCRIPT_MS = 1_000
+
 const RECOVERY_POLL_MS = 50
 
 const SEND_TURN_IN_FLIGHT =
@@ -459,6 +465,12 @@ export class CodexPtyHookAdapter implements AgentSession {
   #view: TranscriptSessionView | undefined
   #sessionId = ''
   #transcriptPath: string | undefined
+  /**
+   * A rollout that is NOT this session's, kept because it says which directory ours is in (#590).
+   * Set only while `#view` is unset; see `#learnTranscript`.
+   */
+  #foreignRollout: string | undefined
+  #locating: Promise<void> | undefined
   #seq = 0
   #interactive = false
   #closed = false
@@ -475,8 +487,8 @@ export class CodexPtyHookAdapter implements AgentSession {
    * happened.
    *
    * On 0.180.0 Codex raises no such hook for `/compact`. For `/review <text>` it does, carrying
-   * `<text>` alone, which this exact match does not recognise; `/review` is refused for that and
-   * more (#426). The guard is cheap and what it prevents is a dead run.
+   * `<text>` alone; `#takeRawEcho` knows that one. `/review` is refused to the advisor for its
+   * bare form (#426), so what reaches here is a person's, or another caller's.
    */
   #rawSubmissions: string[] = []
   #opts: CodexAdapterOptions
@@ -682,11 +694,12 @@ export class CodexPtyHookAdapter implements AgentSession {
   readonly #closingDrain = new ClosingDrain()
 
   async #pollTranscript(): Promise<void> {
-    if (!this.#view) return
+    if (!this.#view && !this.#foreignRollout) return
     if (this.#polling) return this.#polling
     this.#polling = (async () => {
       try {
-        for (const e of await this.#view!.poll()) {
+        await this.#locateTranscript()
+        for (const e of (await this.#view?.poll()) ?? []) {
           // CONTENT ONLY. The view also derives `turn_start` and `turn_end` from the
           // transcript, and those are the hooks' job: `Stop` proves completion, a parsed
           // `stop_reason` merely suggests it. Emitting both put two lifecycle events in one
@@ -699,6 +712,8 @@ export class CodexPtyHookAdapter implements AgentSession {
           if (e.type === 'turn_start' || e.type === 'turn_end') continue
           this.#emit(e)
         }
+        // After the loop, so what the review said is out before it is over.
+        for (const ended of this.#endedReviews()) this.#settleFromRecord(ended.turn, ended.record)
       } catch {
         // Unreadable mid-write is ordinary; the next tick picks it up.
       } finally {
@@ -812,15 +827,7 @@ export class CodexPtyHookAdapter implements AgentSession {
     // boot.
     if (d.payload['transcript_path'] && !this.#transcriptPath) {
       this.#sessionId = String(d.payload['session_id'] ?? '')
-      this.#transcriptPath = String(d.payload['transcript_path'])
-      this.#view = new TranscriptSessionView({
-        path: this.#transcriptPath,
-        agent: 'codex',
-        sessionId: this.#sessionId,
-        cwd: this.#opts.cwd,
-        guarantees: this.guarantees,
-        ...(this.#opts.readLeaseMs === undefined ? {} : { readLeaseMs: this.#opts.readLeaseMs }),
-      })
+      this.#learnTranscript(String(d.payload['transcript_path']))
     }
 
     switch (d.event) {
@@ -881,7 +888,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         // consumed unconditionally either way (#216), and nothing between here and the emit
         // reads the raw submissions or the pending claim, so the move changes nothing except
         // that `turn_start` can say what kind of turn it is.
-        const rawEcho = this.#takeRawEcho(turn.prompt)
+        const rawEcho = this.#takeRawEcho(turn.prompt, String(d.payload['transcript_path'] ?? ''))
         const pending = this.#pendingPrompt
         // For symmetry with Claude's classification, not because Codex has been seen to deliver
         // harness blocks: if one ever arrives, it is the harness talking, not the seat helping
@@ -1000,6 +1007,63 @@ export class CodexPtyHookAdapter implements AgentSession {
     }
   }
 
+  /**
+   * Bind the transcript a hook named, unless it belongs to another thread (#590).
+   *
+   * The binding is for the life of the session, so a wrong one is not recovered from. When
+   * `/review` is a session's first turn, the first hook to arrive is the reviewer's, naming the
+   * reviewer's rollout: binding that left every later turn with no narration and no evidence.
+   * Then ours is looked for by id instead, and until it is found there is no view, which every
+   * reader already handles as "no evidence".
+   */
+  #learnTranscript(path: string): void {
+    if (isForeignRollout(path, this.#sessionId)) {
+      this.#foreignRollout = path
+      void this.#locateTranscript()
+      return
+    }
+    this.#bindTranscript(path)
+  }
+
+  #bindTranscript(path: string): void {
+    this.#foreignRollout = undefined
+    this.#transcriptPath = path
+    this.#view = new TranscriptSessionView({
+      path,
+      agent: 'codex',
+      sessionId: this.#sessionId,
+      cwd: this.#opts.cwd,
+      guarantees: this.guarantees,
+      ...(this.#opts.readLeaseMs === undefined ? {} : { readLeaseMs: this.#opts.readLeaseMs }),
+    })
+  }
+
+  /**
+   * Look once for this session's own rollout, if it is still being looked for.
+   *
+   * One search at a time, and a caller waits at most `LOCATE_TRANSCRIPT_MS` for it: `close()` and
+   * `cancel()` come through here, and a directory that does not answer must not hold either. A
+   * search left behind still binds when it lands, unless a hook has named the file meanwhile.
+   */
+  async #locateTranscript(): Promise<void> {
+    const near = this.#foreignRollout
+    if (this.#view || near === undefined) return
+    this.#locating ??= findRollout(this.#sessionId, near)
+      .then((path) => {
+        if (path !== undefined && !this.#view) this.#bindTranscript(path)
+      })
+      .finally(() => {
+        this.#locating = undefined
+      })
+    let timer: NodeJS.Timeout | undefined
+    await Promise.race([
+      this.#locating,
+      new Promise<void>((r) => {
+        timer = setTimeout(r, LOCATE_TRANSCRIPT_MS)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+
   #turnFor(d: HookDelivery): TurnState | undefined {
     return d.turnKey ? this.#turns.get(String(d.turnKey)) : undefined
   }
@@ -1041,10 +1105,12 @@ export class CodexPtyHookAdapter implements AgentSession {
    *   SessionEnd      the session is over, so no turn in it is running
    *   child exit      the strongest form of the same statement
    *   cancel()        ESC typed and the input queue drained -- a completed cancellation
+   *   the transcript  recording an ending: when something reconciles, and live for a `/review`,
+   *                   which raises no `Stop` (`#endedReviews`)
    *
    * A deadline expiring closes none of them, which is the whole point.
    *
-   * Three of those four are the CHILD's account and the fourth is ours. A completed
+   * All but one of those are the CHILD's account, and `cancel()` is ours. A completed
    * cancellation is the right rule for THIS question -- may a new send start? -- because a
    * cancelled seat is one an operator has taken back, and refusing forever after an unanswered
    * ESC would leave the seat unusable. It is not evidence that the child stopped: no Claude Code
@@ -1155,7 +1221,9 @@ export class CodexPtyHookAdapter implements AgentSession {
       provisional: false,
     }
     const announce = (): void => {
-      this.#stopTailing()
+      // Not when another turn is open: a review can be read as over after the next prompt was
+      // taken, and that turn still needs its tail (#586).
+      if (this.#openTurnKey === undefined || this.#openTurnKey === String(turn.key)) this.#stopTailing()
       this.#emit(end)
     }
     if (!drain) {
@@ -1232,7 +1300,8 @@ export class CodexPtyHookAdapter implements AgentSession {
    * degraded its own claim -- see `DEADLINE_OUTCOMES`. Both are re-checked; neither is
    * strengthened by a read that failed.)
    *
-   *   no transcript known    `#view` is unset -- no `SessionStart` has told us where it is
+   *   no transcript known    `#view` is unset -- no hook has named this session's own rollout,
+   *                          and a search for it by id has not found it (#590)
    *   unreadable             a read that throws; `#reconcileFromTranscript` swallows it
    *   still in progress      the turn has no terminal record, which is a real answer: hung
    *   ambiguous              fewer completed records than turns claiming them, so the
@@ -1266,6 +1335,7 @@ export class CodexPtyHookAdapter implements AgentSession {
   }
 
   async #reconcileFromTranscript(token?: Abandonment): Promise<void> {
+    await this.#locateTranscript()
     if (!this.#view) return
     let snap: SessionSnapshot
     try {
@@ -1284,7 +1354,8 @@ export class CodexPtyHookAdapter implements AgentSession {
     // That read may have committed the closing message a held ending is waiting for, and it banks
     // its events rather than emitting them. Emit them now: an update applied below announces the
     // ending, and the message would follow it out (#447).
-    if (this.#closingDrain.holding) await this.#pollTranscript()
+    // A review's ending has the same need: no hook announced it, so nothing else delivered first.
+    if (this.#closingDrain.holding || this.#endedReviews().length > 0) await this.#pollTranscript()
 
     // The bound expired while that read was outstanding, so this run is observationally
     // abandoned. The view above is updated and stays updated -- that work is done and discarding
@@ -1315,53 +1386,77 @@ export class CodexPtyHookAdapter implements AgentSession {
       if (token?.abandoned) return
       const record = byKey.get(String(turn.key))
       if (!record) continue
-      const state = { ...emptyTranscriptState(), exists: true }
-      if (record.state === 'cancelled') {
-        // parseCodex only sets this from an explicit turn_aborted record.
-        state.turnAbortedReason =
-          record.provenance?.find((p) => p.detail.startsWith('turn_aborted'))?.detail.split('=')[1] ??
-          'interrupted'
-      } else if (record.state === 'completed') {
-        state.taskComplete = true
-        state.hasAssistantAfterPrompt = true
-        state.finalStopReason = 'end_turn'
-      } else if (record.state === 'unknown_abnormal_end') {
-        // An errored `task_complete` (#35). Terminal and `proven`, exactly like the two above:
-        // the turn's machinery finished and the child said so, and what it finished with was a
-        // failure. Rebuilt through `taskCompleteError` rather than trusted as a parsed state,
-        // because everything the tracker holds has to be expressible as EVIDENCE -- a verdict
-        // the adapter posted around the classifier is how `events()` and `snapshot()` came to
-        // disagree in the first place.
-        //
-        // `taskComplete` is set alongside it. Both are true: the record exists and it carried
-        // an error, and the classifier needs the first to know the child announced an ending
-        // at all rather than merely dying quietly.
-        state.taskComplete = true
-        state.taskCompleteError =
-          record.provenance
-            ?.find((p) => p.detail.startsWith(TASK_COMPLETE_ERROR))
-            ?.detail.slice(TASK_COMPLETE_ERROR.length) ?? 'no message'
-        state.modelRefusal = record.modelRefusal
-      }
-      // The child's own file saying this turn ended is an OBSERVATION of the child, so it may
-      // close the transport -- and it must do so BEFORE the update is applied, or the
-      // replacement `turn_end` goes out still claiming the child may be running and every
-      // consumer of `transportOpen` keeps refusing to send to a turn that is demonstrably over.
-      //
-      // The errored case is included deliberately. A turn that ended BADLY is still a turn that
-      // ended, and the child is executing nothing: leaving the transport open there would make
-      // #35 unrecoverable in a new way -- the seat could not be sent to at all, where before it
-      // was merely sent an empty message.
-      if (
-        record.state === 'completed' ||
-        record.state === 'cancelled' ||
-        record.state === 'unknown_abnormal_end'
-      ) {
-        this.#closeTransport(String(turn.key))
-      }
-      if (record.assistantText) turn.assistantText = record.assistantText
-      this.#apply(turn, turn.tracker.resetTranscript(state), true)
+      this.#settleFromRecord(turn, record)
     }
+  }
+
+  /** Put one turn's transcript record through the tracker, closing the transport if it ended. */
+  #settleFromRecord(turn: TurnState, record: TurnRecord): void {
+    const state = { ...emptyTranscriptState(), exists: true }
+    if (record.state === 'cancelled') {
+      // parseCodex only sets this from an explicit turn_aborted record.
+      state.turnAbortedReason =
+        record.provenance?.find((p) => p.detail.startsWith('turn_aborted'))?.detail.split('=')[1] ??
+        'interrupted'
+    } else if (record.state === 'completed') {
+      state.taskComplete = true
+      state.hasAssistantAfterPrompt = true
+      state.finalStopReason = 'end_turn'
+    } else if (record.state === 'unknown_abnormal_end') {
+      // An errored `task_complete` (#35). Terminal and `proven`, exactly like the two above:
+      // the turn's machinery finished and the child said so, and what it finished with was a
+      // failure. Rebuilt through `taskCompleteError` rather than trusted as a parsed state,
+      // because everything the tracker holds has to be expressible as EVIDENCE -- a verdict
+      // the adapter posted around the classifier is how `events()` and `snapshot()` came to
+      // disagree in the first place.
+      //
+      // `taskComplete` is set alongside it. Both are true: the record exists and it carried
+      // an error, and the classifier needs the first to know the child announced an ending
+      // at all rather than merely dying quietly.
+      state.taskComplete = true
+      state.taskCompleteError =
+        record.provenance
+          ?.find((p) => p.detail.startsWith(TASK_COMPLETE_ERROR))
+          ?.detail.slice(TASK_COMPLETE_ERROR.length) ?? 'no message'
+      state.modelRefusal = record.modelRefusal
+    }
+    // The child's own file saying this turn ended is an OBSERVATION of the child, so it may
+    // close the transport -- and it must do so BEFORE the update is applied, or the
+    // replacement `turn_end` goes out still claiming the child may be running and every
+    // consumer of `transportOpen` keeps refusing to send to a turn that is demonstrably over.
+    //
+    // The errored case is included deliberately. A turn that ended BADLY is still a turn that
+    // ended, and the child is executing nothing: leaving the transport open there would make
+    // #35 unrecoverable in a new way -- the seat could not be sent to at all, where before it
+    // was merely sent an empty message.
+    if (
+      record.state === 'completed' ||
+      record.state === 'cancelled' ||
+      record.state === 'unknown_abnormal_end'
+    ) {
+      this.#closeTransport(String(turn.key))
+    }
+    if (record.assistantText) turn.assistantText = record.assistantText
+    this.#apply(turn, turn.tracker.resetTranscript(state), true)
+  }
+
+  /**
+   * Every `/review` the transcript shows is over and nothing has ended yet, with its record (#586).
+   *
+   * Review-only. A review raises no `Stop`, so the transcript is the only thing that will ever
+   * end it. Every other turn has one, and ending those here would race the hook that does.
+   *
+   * Not only the OPEN turn. Codex queues a prompt typed during a review and takes it as soon as
+   * the review is over -- 460 ms later, measured -- so the next turn can open before a poll has
+   * read that the last one ended. Settling makes a review neither live nor open, so each is
+   * found here once.
+   */
+  #endedReviews(): { turn: TurnState; record: TurnRecord }[] {
+    return this.#allTurns().flatMap((turn) => {
+      if (turn.tracker.settled && String(turn.key) !== this.#openTurnKey) return []
+      const record = this.#recordOf(turn)
+      return record?.provenance?.some((p) => p.detail.startsWith(REVIEW_ENDED)) ? [{ turn, record }] : []
+    })
   }
 
   async #onExit(reason: string): Promise<void> {
@@ -1462,9 +1557,19 @@ export class CodexPtyHookAdapter implements AgentSession {
    * EXACT on the trimmed text. A looser match would let a genuine corruption of an instruction
    * pass as a command's echo -- the failure the correlation exists to catch, reintroduced
    * through its own exemption.
+   *
+   * One command is echoed without its name: `/review <text>` comes back as `<text>` (#586,
+   * 0.180.0). Still exact, on what follows the name, and only from a hook that names ANOTHER
+   * thread's rollout, which a reviewer's does and an ordinary prompt's does not. The text alone
+   * is not enough: a review interrupted before its hook leaves its entry here, and sending those
+   * words as an instruction would then be taken for the review and never resolve.
    */
-  #takeRawEcho(prompt: string): boolean {
-    const i = this.#rawSubmissions.indexOf(prompt.trim())
+  #takeRawEcho(prompt: string, transcript: string): boolean {
+    const text = prompt.trim()
+    const review = isForeignRollout(transcript, this.#sessionId)
+      ? this.#rawSubmissions.findIndex((raw) => /^\/review\s+([^]+)$/.exec(raw)?.[1] === text)
+      : -1
+    const i = review >= 0 ? review : this.#rawSubmissions.indexOf(text)
     if (i < 0) return false
     this.#rawSubmissions.splice(i, 1)
     return true
@@ -1866,6 +1971,7 @@ export class CodexPtyHookAdapter implements AgentSession {
   }
 
   async snapshot(): Promise<SessionSnapshot> {
+    await this.#locateTranscript()
     if (!this.#view) {
       return {
         sessionId: this.#sessionId,

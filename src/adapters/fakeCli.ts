@@ -448,6 +448,9 @@ onComposerSubmit(function (prompt) {
     post('SessionEnd', { reason: 'quit' }).then(function () { process.exit(0) })
     return
   }
+  // ORCH_FAKE_SWALLOW_SLASH: a slash command that raises no hook of its own. Codex's /compact
+  // is one; a test delivering a command's hooks by hand needs the same silence here.
+  if (process.env.ORCH_FAKE_SWALLOW_SLASH && prompt.trim().charAt(0) === '/') return
   if (process.env.ORCH_FAKE_DEFER_SLASH && prompt.trim().charAt(0) === '/' && !deferredSlash) {
     turns += 1
     deferredSlash = { id: 'fake-turn-' + turns, prompt: prompt }

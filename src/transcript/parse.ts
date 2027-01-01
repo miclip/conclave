@@ -14,7 +14,7 @@
  *   correlation   claude: prompt_id           codex: turn_id
  */
 
-import type { ModelRefusal } from '../contract/outcome.ts'
+import type { ModelRefusal, Provenance } from '../contract/outcome.ts'
 import type { TurnRecord } from '../contract/session.ts'
 import { turnKey } from '../contract/session.ts'
 
@@ -233,6 +233,22 @@ export const TASK_COMPLETE_ERROR = 'task_complete carried an error -- '
 // --- Codex -------------------------------------------------------------------------
 
 /**
+ * How a review's ending announces itself in its turn's provenance, ahead of the parent's id (#586).
+ *
+ * Exported because the Codex adapter closes a LIVE turn on this and on no other transcript
+ * record: an ordinary turn's `task_complete` lands just after its `Stop`, and the hook is what
+ * ends it.
+ */
+export const REVIEW_ENDED = 'review ended by its parent turn '
+
+/** What a rollout says about one `/review`, keyed by the parent turn that ran it. */
+interface ReviewEvidence {
+  /** The reviewer's turn: the one a hook announced, and whose ending is never recorded here. */
+  turn?: TurnRecord | undefined
+  exited: boolean
+}
+
+/**
  * Whether an errored `task_complete` is the provider refusing the seat's model (#563).
  *
  * Observed on codex-cli 0.153.4: `codex_error_info` says only `other`, and the provider's
@@ -265,6 +281,7 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
   let compactions = 0
   let sessionId: string | undefined
   let current: TurnRecord | undefined
+  const reviews = new Map<string, ReviewEvidence>()
   /** Codex writes it once, in `session_meta`, rather than on every record as Claude does. */
   const cliVersions = new Set<string>()
 
@@ -330,6 +347,28 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
     return rec
   }
 
+  /**
+   * The turn a terminal record is about.
+   *
+   * `/review` runs as two turns (#586, measured on 0.180.0). The PARENT enters review mode, leaves
+   * it, and is the one whose ending is recorded; the REVIEWER is the one hooks announce, and its
+   * own ending goes only to the reviewer thread's rollout. They are one piece of work, so the
+   * parent's ending is the reviewer's, and the parent is not a turn of its own.
+   *
+   * Only on the whole chain: this id entered review mode, a turn named it as its parent, and it
+   * left review mode. Anything less, and the record is about the turn it names.
+   */
+  const endedTurn = (id: string | undefined): TurnRecord | undefined => {
+    const review = id === undefined ? undefined : reviews.get(id)
+    return review?.exited && review.turn ? review.turn : (ensure(id) ?? current)
+  }
+
+  /** Says a review's ending was its parent's. Nothing for a record about its own turn. */
+  const reviewEnding = (rec: TurnRecord, id: string | undefined): Provenance[] =>
+    id !== undefined && reviews.get(id)?.turn === rec
+      ? [{ source: 'transcript', detail: `${REVIEW_ENDED}${id}` }]
+      : []
+
   for (const d of records) {
     if (d.type === 'compacted') {
       compactions += 1
@@ -373,6 +412,11 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
               else adoptReport(text)
             }
           }
+          if (typeof p.turn_id === 'string') {
+            if (kind === 'EnteredReviewMode') reviews.set(p.turn_id, { exited: false })
+            const review = reviews.get(p.turn_id)
+            if (kind === 'ExitedReviewMode' && review) review.exited = true
+          }
           break
         }
         case 'user_message': {
@@ -404,10 +448,12 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
             current = ensure(p.turn_id)
           }
           if (current) current.startedAt = Date.parse(d.timestamp ?? '') || undefined
+          const review = reviews.get(p.turn_attribution?.parent_turn_id)
+          if (review && p.turn_id) review.turn ??= current
           break
         }
         case 'task_complete': {
-          const rec = ensure(p.turn_id) ?? current
+          const rec = endedTurn(p.turn_id)
           if (rec) {
             // `task_complete` can carry an ERROR. Observed live as
             // `usage_limit_exceeded` -- the workspace was out of credits -- with
@@ -428,6 +474,7 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
                   source: 'transcript',
                   detail: `${TASK_COMPLETE_ERROR}${info}${err.message ?? 'no message'}`,
                 },
+                ...reviewEnding(rec, p.turn_id),
               ]
               const refusal = codexModelRefusal(err.message)
               if (refusal) rec.modelRefusal = refusal
@@ -438,7 +485,7 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
             }
             rec.state = 'completed'
             rec.confidence = 'proven'
-            rec.provenance = [{ source: 'transcript', detail: 'task_complete' }]
+            rec.provenance = [{ source: 'transcript', detail: 'task_complete' }, ...reviewEnding(rec, p.turn_id)]
             if (p.last_agent_message) {
               const final = String(p.last_agent_message)
               rec.report = final
@@ -453,12 +500,13 @@ export function parseCodex(records: Record<string, any>[]): ParsedTranscript {
         }
         case 'turn_aborted': {
           // The record Claude Code has no equivalent of.
-          const rec = ensure(p.turn_id) ?? current
+          const rec = endedTurn(p.turn_id)
           if (rec) {
             rec.state = 'cancelled'
             rec.confidence = 'proven'
             rec.provenance = [
               { source: 'transcript', detail: `turn_aborted reason=${p.reason}` },
+              ...reviewEnding(rec, p.turn_id),
             ]
           }
           break
