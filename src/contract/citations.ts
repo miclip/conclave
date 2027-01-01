@@ -200,7 +200,7 @@ export const CITED: Record<string, string> = {
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
   // though the rest of docs/** is frozen design record.
   'src/adapters/claude.ts:3147-3160': 'containedFallback: true,',
-  'src/adapters/codex.ts:2040-2054': 'containedFallback: true,',
+  'src/adapters/codex.ts:2120-2134': 'containedFallback: true,',
   'src/rotation/rotate.ts:484':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
   'src/relay/relay.ts:6138': 'async #considerRotation(',
@@ -236,7 +236,7 @@ export const CITED: Record<string, string> = {
     "    return halted ?? this.#acknowledge(impl, (await impl.session.snapshot()).compactionGeneration)",
   'src/relay/relay.ts:9869':
     'const rotated = await this.#considerRotation(seat, report.prose, handle)',
-  'src/adapters/codex.ts:1049-1061': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/codex.ts:1129-1141': 'this.#view = new TranscriptSessionView({',
   'src/adapters/claude.ts:1756-1760': 'this.#view = new TranscriptSessionView({',
   'src/relay/relay.ts:2849':
     'const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }',
@@ -251,7 +251,7 @@ export const CITED: Record<string, string> = {
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:412': 'export async function rotate(',
   'src/adapters/claude.ts:2514': "#state: SessionState = 'running'",
-  'src/adapters/codex.ts:1562': "#state: SessionState = 'running'",
+  'src/adapters/codex.ts:1642': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:80': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1850': 'snap.turns.map(',
   // Re-pinned on #300's spelling: the read moved from the LAST turn to the exchange's OWN

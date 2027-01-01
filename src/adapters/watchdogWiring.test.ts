@@ -31,7 +31,7 @@ import test from 'node:test'
 import type { AgentEvent, TurnEndEvent } from '../contract/session.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
-import { COMPOSER_JS } from './fakeCli.ts'
+import { CODEX_BOOT_JS, COMPOSER_JS } from './fakeCli.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
 
 /**
@@ -75,6 +75,8 @@ function post(event, extra) {
 // without it the framing would be recorded as part of the prompt, and since #174 the adapters
 // compare that against what they sent.
 process.stdout.write('\\x1b[?2004h')
+${CODEX_BOOT_JS}
+drawCodexComposer()
 ${COMPOSER_JS}
 let turns = 0
 // One prompt at a time. The await below only orders anything if a second chunk cannot begin

@@ -198,7 +198,7 @@ readiness, correlation key, transcript structure and cancellation observability:
 
 | | Claude Code 2.1.222 | Codex 0.146.0 |
 |---|---|---|
-| readiness | `SessionStart` at boot, blocks first turn | no hook until the first turn |
+| readiness | `SessionStart` at boot, blocks first turn | no hook until the first turn; the composer holding the cursor (0.180.0) |
 | correlation | `prompt_id` | `turn_id` |
 | completion | `Stop` | `Stop` **and** `task_complete` |
 | cancellation | nothing recorded, anywhere | `turn_aborted` with a reason |

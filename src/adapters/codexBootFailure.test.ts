@@ -105,3 +105,9 @@ test('#508 negotiated then signalled: the signal, not the filler exit code', () 
   assert.doesNotMatch(m, /before negotiating/)
   assert.match(m, /Its terminal showed no text before it exited\.$/, 'an escape-only buffer is not text')
 })
+
+test('#601 a negotiated terminal that is blank at the deadline may be slow, and says so', () => {
+  const m = codexBootFailureMessage({ screen: '', alive: true, noComposer: { cwd: '/w', lines: [] } })
+  assert.match(m, /its screen is blank/)
+  assert.match(m, /--ready-timeout SECONDS/, 'there is no question on screen for a longer wait to leave unanswered')
+})
