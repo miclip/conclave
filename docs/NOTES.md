@@ -663,6 +663,69 @@ skipped, 703 s. **Not run on Linux.** The zombie rule exists partly for Linux's 
 
 - **A process that leaves the group is neither ended nor detected**: `setsid`, a daemon, a job
   under `set -m`. Such a check can still pass with that process running.
-- **A helper killed with SIGKILL orphans the group.** The check is red, `signalled`, but nothing
-  ends what it started.
+- **A helper killed with SIGKILL no longer orphans the group**, as it did when this was written:
+  see #587 below for what ends it, and for the two cases that are still out of reach.
 - **A check has no controlling terminal**, so one that opens `/dev/tty` fails where it did not.
+
+---
+
+## A check's runner is bounded too, and a stalled one is an ending of its own (#587)
+
+**Done [2027-01-01] on `fix-587-589`.** The check's limit is enforced inside the helper, and only
+once the helper has read its request. One that stalled in that read held the orchestrator for 883
+seconds, until it was killed by hand; `spawnSync` blocks the event loop `--test-timeout` needs.
+
+**The cause is not known.** It was seen once, on a request carrying a 2 MiB command. A 570-second
+probe of the original helper, run by the advisor of this session, sent it over 2,500 such requests
+and every one succeeded. The new runner was also given the same command 574 times without a stall.
+Neither says what the cause was. What is fixed is that a stall, whatever causes it, ends.
+
+### Two bounds, and why `spawnSync` had to go
+
+| from | to | bound |
+|---|---|---|
+| asking for the check | the helper saying it has started | `STARTUP_MS`, 30 s, whatever the check's limit |
+| the check starting | the helper reporting its end | `backstopMs`: the limit, `CLEANUP_MS`, 5 s of slack |
+
+`CLEANUP_MS` is the SIGTERM grace, the wait after SIGKILL, three `ps` limits and the wait for the
+exit: 14 s. The helper uses the same constants (`src/process/groupCleanup.ts`).
+
+At a limit of 0 the second bound does not exist, the helper arms no timer, and the first bound
+still applies. One `spawnSync` timeout cannot say that. So a worker thread runs the helper and the
+caller blocks on shared memory with a timeout of its own. The facade is still synchronous, and the
+helper is still in the terminal's foreground group, so an interrupt reaches it as before. The
+thread costs about 35 ms a check: a median of 57 ms before and 91 ms after, for a command that
+does nothing (macOS arm64).
+
+### What a stall leaves
+
+The helper is killed with SIGKILL and the check ends `runner_stalled`. That is never a pass, and not
+a verdict on the tree. The helper writes `launching` before it starts a check and `started <pid>`
+after, so what it got to is known:
+
+- neither: no check was started, and there is nothing to contain.
+- both: the group is sent SIGKILL and waited for. If it is not gone, `not_contained`.
+- `launching` alone: a check may be running and its group is unknown. `not_contained`, unverified.
+
+The same is done for a helper killed by anything else.
+
+### Mutation evidence
+
+48 mutations, one at a time in the worktree under `conclave mutations begin`/`end`, each seen on
+disk and restored to its sha256: both deadlines, the zero limit, each term of the cleanup budget,
+the helper and group kills, launch uncertainty, worker abandonment, both callers' reporting and
+the zombie fixture. Each is caught by a test of its own. One survived at first, the fixture not
+waiting at all, because Perl forks fast enough on an idle machine; the test that forks a second
+late is there for that.
+
+Removing either deadline first showed as a hang, because the test is blocked by the very wait it
+is testing and `--test-timeout` cannot reach it. So no stall in `src/process/groupStall.test.ts`
+lasts forever: each ends by itself within 5 s of the bound it is there to test, the helper exiting 70,
+and with the deadline gone the test fails on what came back instead.
+
+### What this does not establish
+
+- **A helper that stalls after the start of a check with no limit still holds the run.** No flag
+  can ask for that: `--check-timeout 0` is refused.
+- **A check whose runner died before naming it is reported, not ended.**
+- **If this process is killed as well as the helper**, nothing ends the group.

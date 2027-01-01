@@ -25,10 +25,19 @@ export type CommandEnding =
   | { kind: 'output_overflow'; limitBytes: number }
   /** The SHELL could not be started. A missing command is an exit of 127; see `shellStatus` in `src/relay/integrate.ts`. */
   | { kind: 'not_launched'; message: string }
+  /** The RUNNER stopped answering and was killed (#587). Nothing is known of how the command ended. */
+  | ({ kind: 'runner_stalled' } & Stalled)
+
+/** Which of the runner's own bounds passed: on starting the check, or on reporting how it ended. */
+export interface Stalled {
+  phase: 'startup' | 'check'
+  limitMs: number
+}
 
 /** A process group that was still live, or could not be shown not to be, after SIGKILL and a wait. */
 export interface Uncontained {
-  pgid: number
+  /** Absent when the runner died after launching the check and before saying which group it was. */
+  pgid?: number
   /** Members last seen in any state but zombie. Empty when `verifyError` is why nothing is known. */
   survivors: number[]
   /** Why the process table could not be read, when it could not. */
@@ -44,9 +53,19 @@ export type CheckEnding = CommandEnding | ({ kind: 'not_contained'; ended: Comma
 
 /** Why a check was not contained, as a clause and on one line. */
 export function describeUncontained(u: Uncontained): string {
+  const group = u.pgid === undefined ? 'its process group' : `process group ${u.pgid}`
   return u.verifyError === undefined
-    ? `left process group ${u.pgid} running after SIGKILL (surviving pids: ${u.survivors.join(', ')})`
-    : `could not confirm that process group ${u.pgid} ended (${u.verifyError})`
+    ? `left ${group} running after SIGKILL (surviving pids: ${u.survivors.join(', ')})`
+    : `could not confirm that ${group} ended (${u.verifyError})`
+}
+
+/** Why a check has no ending of its own, as a clause and on one line. */
+export function describeStalled(s: Stalled): string {
+  const missing =
+    s.phase === 'startup'
+      ? `within ${s.limitMs} ms that the check had started`
+      : `within ${s.limitMs} ms of the check starting how it ended`
+  return `has no result because its runner stalled: it did not report ${missing}, and was killed`
 }
 
 /** How much a check may print, on both streams together, before it is stopped. */
@@ -56,11 +75,13 @@ interface Ended {
   status: number | null
   signal: string | null
   error?: Error
+  stalled?: Stalled
   uncontained?: Uncontained
 }
 
 /** `error` is read before `status` and `signal`: both are also set on a timeout we caused. */
 function commandEnding(r: Ended, limitMs: number): CommandEnding {
+  if (r.stalled) return { kind: 'runner_stalled', ...r.stalled }
   if (r.error) {
     const code = (r.error as NodeJS.ErrnoException).code
     if (code === 'ETIMEDOUT') return { kind: 'timed_out', limitMs }

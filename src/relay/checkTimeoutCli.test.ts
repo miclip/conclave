@@ -11,19 +11,20 @@
  */
 
 import { strict as assert } from 'node:assert'
-import childProcess, { execFileSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
+import workerThreads from 'node:worker_threads'
 import { FLAG_SURFACE, main } from '../../bin/conclave.ts'
 import { parseCheckTimeout } from '../config/cliFlags.ts'
 import type { RunReport } from './report.ts'
 import { formatSession, formatSessionJson } from '../workspace/sessionView.ts'
 import { readSession } from '../workspace/sessionRecord.ts'
-import { GROUP_RUNNER_HELPER, type GroupRequest } from '../process/groupRunner.ts'
+import type { GroupRequest } from '../process/groupRunner.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
@@ -111,15 +112,15 @@ async function run(
   const timeouts: unknown[] = []
   const input = new PassThrough()
   const before = process.cwd()
-  const [log, error, spawnSync] = [console.log, console.error, childProcess.spawnSync]
+  const [log, error, Worker] = [console.log, console.error, workerThreads.Worker]
   // Recorded and passed through, so the check really runs under the limit being reported.
-  childProcess.spawnSync = ((...args: unknown[]) => {
-    if ((args[1] as unknown[] | undefined)?.[0] === GROUP_RUNNER_HELPER) {
-      const request = JSON.parse((args[2] as { input: string }).input) as GroupRequest
-      if (request.command === check) timeouts.push(request.timeoutMs)
+  workerThreads.Worker = class extends Worker {
+    constructor(...args: ConstructorParameters<typeof Worker>) {
+      const request = (args[1]?.workerData as { request?: GroupRequest } | undefined)?.request
+      if (request?.command === check) timeouts.push(request.timeoutMs)
+      super(...args)
     }
-    return (spawnSync as (...a: unknown[]) => unknown)(...args)
-  }) as typeof spawnSync
+  }
   syncBuiltinESMExports()
   console.error = (...a: unknown[]) => void said.push(a.map(String).join(' '))
   console.log = (...a: unknown[]) => {
@@ -149,7 +150,7 @@ async function run(
     process.chdir(before)
     console.log = log
     console.error = error
-    childProcess.spawnSync = spawnSync
+    workerThreads.Worker = Worker
     syncBuiltinESMExports()
   }
 }

@@ -58,7 +58,7 @@ import { execFileSync } from 'node:child_process'
 import { constants } from 'node:os'
 import { stripVTControlCharacters } from 'node:util'
 import type { Verdict } from '../contract/outcome.ts'
-import { describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { describeStalled, describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
 import { runInGroup } from '../process/groupRunner.ts'
 import {
   checkCommand,
@@ -220,6 +220,8 @@ export function describeCheck(c: IntegrationCheckResult): string {
       return `${command} was stopped after ${c.durationMs} ms for printing more than ${e.limitBytes} bytes`
     case 'not_launched':
       return `${command} could not be launched after ${c.durationMs} ms: ${e.message}`
+    case 'runner_stalled':
+      return `${command} ${describeStalled(e)} after ${c.durationMs} ms`
     case 'not_contained':
       return `${describeCheck({ ...c, ending: e.ended })}, but ${describeUncontained(e)}`
   }

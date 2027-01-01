@@ -11,11 +11,12 @@ import { strict as assert } from 'node:assert'
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { runIntegrationChecks } from '../relay/integrate.ts'
 import { runCheck } from '../rotation/record.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
+import { endZombieParentAfter, zombie, ZOMBIE_READY } from '../testkit/zombieGroup.ts'
 import { GROUP_RUNNER_HELPER, runInGroup, type GroupReport } from './groupRunner.ts'
 
 interface Row {
@@ -159,25 +160,73 @@ test('a limit longer than a timer can hold, or none, does not stop the check at 
   }
 })
 
-/**
- * Leaves the group holding one zombie and nothing else: the child exits, and its parent has moved
- * to a session of its own and does not reap it.
- */
-const ZOMBIE = `perl -MPOSIX -e 'if (!fork) { exit } POSIX::setsid(); sleep 12' >/dev/null 2>&1 & echo $! > parent; sleep 0.5; echo ok`
+/** What it exits with for a parent, pid 20, started in group 10, and its child, pid 21. */
+function readiness(rows: string): number | null {
+  const r = spawnSync('awk', ['-v', 'group=10', '-v', 'parent=20', ZOMBIE_READY], { input: rows, encoding: 'utf8' })
+  assert.equal(r.stderr, '')
+  return r.status
+}
 
-test('a group holding only a zombie is gone', (t) => {
-  const dir = tempDir(t, 'conclave-group')
-  const r = run(dir, `${LEADER}${ZOMBIE}`)
-  // The zombie outlasts the run, or this would only be showing that an empty group is gone.
-  const members = spawnSync('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8' })
-    .stdout.split('\n')
-    .map((l) => l.trim().split(/\s+/))
-    .filter(([pgid]) => Number(pgid) === recorded(dir, 'leader'))
-  assert.equal(members.length, 1)
-  assert.match(members[0]![1]!, /^Z/)
-  process.kill(recorded(dir, 'parent'), 'SIGKILL')
-  assert.deepEqual(r, { status: 0, signal: null, stdout: 'ok\n', stderr: '' })
+test('the zombie fixture is not ready while the child is alive', () => {
+  assert.equal(readiness('20 10 20 Ss\n21 20 10 S\n'), 1)
 })
+
+test('the zombie fixture is not ready while the parent is still in the group', () => {
+  assert.equal(readiness('20 10 10 S\n21 20 10 Z\n'), 1)
+})
+
+test('the zombie fixture is not ready for a zombie the parent did not start', () => {
+  assert.equal(readiness('20 10 20 Ss\n21 9 10 Z\n'), 1)
+})
+
+test('the zombie fixture is not ready for a zombie outside the group', () => {
+  assert.equal(readiness('20 10 20 Ss\n21 20 20 Z\n'), 1)
+})
+
+test('the zombie fixture is not ready when only some other process is outside the group', () => {
+  assert.equal(readiness('20 10 10 S\n21 20 10 Z\n30 1 30 Ss\n'), 1)
+})
+
+test('the zombie fixture is ready when the parent has left and the child is a zombie', () => {
+  assert.equal(readiness('20 10 20 Ss\n21 20 10 Z\n'), 0)
+})
+
+function runZombie(t: TestContext, dir: string, forkAfterS = 0) {
+  const r = run(dir, `${LEADER}${zombie(forkAfterS)}\necho ok`)
+  endZombieParentAfter(t, dir)
+  assert.equal(r.stderr, '')
+  return r
+}
+
+test('the zombie fixture ends the parent it started when its test is over', async (t) => {
+  let parent = 0
+  await t.test('its test', (inner) => {
+    const dir = tempDir(inner, 'conclave-group')
+    runZombie(inner, dir)
+    parent = recorded(dir, 'parent')
+    assert.ok(table().some((p) => p.pid === parent), 'there must be a parent to end')
+  })
+  // Well inside the 12 s after which it would end by itself.
+  await waitFor(() => !table().some((p) => p.pid === parent), { within: 4_000, describe: 'the parent to be gone' })
+})
+
+for (const [name, forkAfterS] of [
+  ['a group holding only a zombie is gone', 0],
+  ['a group holding only a zombie is gone, however late the zombie', 1],
+] as const) {
+  test(name, (t) => {
+    const dir = tempDir(t, 'conclave-group')
+    const r = runZombie(t, dir, forkAfterS)
+    // The zombie outlasts the run, or this would only be showing that an empty group is gone.
+    const members = spawnSync('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8' })
+      .stdout.split('\n')
+      .map((l) => l.trim().split(/\s+/))
+      .filter(([pgid]) => Number(pgid) === recorded(dir, 'leader'))
+    assert.equal(members.length, 1)
+    assert.match(members[0]![1]!, /^Z/)
+    assert.deepEqual(r, { status: 0, signal: null, stdout: 'ok\n', stderr: '' })
+  })
+}
 
 test('a group that cannot be confirmed gone is waited for, then reported with the reason', (t) => {
   const dir = tempDir(t, 'conclave-group')
@@ -187,8 +236,7 @@ test('a group that cannot be confirmed gone is waited for, then reported with th
   const path = process.env.PATH
   process.env.PATH = `${dir}:${path}`
   t.after(() => (process.env.PATH = path))
-  const r = run(dir, `${LEADER}${ZOMBIE}`)
-  process.kill(recorded(dir, 'parent'), 'SIGKILL')
+  const r = runZombie(t, dir)
   assert.equal(r.status, 0)
   assert.equal(r.stdout, 'ok\n')
   assert.deepEqual(r.uncontained, {
@@ -217,6 +265,8 @@ test('an interrupt sent to the helper reaches the check, which is no longer in t
   helper.kill('SIGINT')
   await closed
   assertGone(dir)
-  const report = JSON.parse(out.split('\n')[0]!) as GroupReport
+  const [launching, started, header] = out.split('\n')
+  assert.deepEqual([launching, started], ['launching', `started ${recorded(dir, 'leader')}`])
+  const report = JSON.parse(header!) as GroupReport
   assert.deepEqual(report, { status: null, signal: 'SIGINT', stdoutBytes: 3 })
 })
