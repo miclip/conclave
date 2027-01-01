@@ -259,7 +259,8 @@ export interface InstructionCapabilities {
  *     model, its permissions and its hooks, and the run report states those choices as fact.
  *   - A command that LEAVES THE SEAT UNABLE TO TAKE ITS NEXT INSTRUCTION is REFUSED (#426):
  *     it opens a picker that swallows what is typed next, or a turn the adapter never sees
- *     end. Codex's `/review` does one or the other depending on its argument.
+ *     end. Codex's bare `/review` does the first. Given instructions it did the second, until
+ *     the adapter learned to read that ending (#586).
  *   - A command that MAKES THE SEAT'S WORK UNACCOUNTABLE was REFUSED on that ground alone, and
  *     `/loop` on Claude was the only one ever found. IT IS ALLOWED NOW, and the history is worth
  *     keeping because the reasoning is the point: a looped turn lands after `#exchangeTurn` has

@@ -376,18 +376,18 @@ export const CODEX_COMMAND_POLICY: CommandPolicy = {
         'Reviews the changes currently in the tree and reports what it finds. Reach for it when work is finished and wants checking before it is handed on.',
       disposition: 'refused',
       reason:
-        'Leaves the seat unable to take its next instruction, in both forms. Alone it opens a preset picker, which swallows whatever is typed next. With instructions it opens a turn that raises no `Stop`, so the adapter never sees it end and rejects every later send. Ask the seat for a review in an ordinary instruction instead.',
+        'Alone it opens a preset picker, which swallows whatever is typed next and leaves the seat unable to take its next instruction. With instructions it runs and ends like any other turn, but a ruling covers a command in every form, so that one is refused along with it. Ask the seat for a review in an ordinary instruction instead.',
       // ALLOWED UNTIL IT WAS MEASURED (0.153.4, and the same again on 0.180.0), as a work-mode
       // change whose description is harmless.
       // The description still is; the delivery is not. Run through `submitRaw`:
       //   - `/review` showed "Select a review preset" and waited. The next `send` was still
       //     pending 18 seconds later.
       //   - `/review <instructions>` raised `UserPromptSubmit` carrying the instructions WITHOUT
-      //     `/review `, so the echo matched nothing and the turn read as unsolicited. The rollout
-      //     recorded `task_complete` with a null last message, no `Stop` fired, and 32 seconds
-      //     on the next `send` was rejected with "a turn is already open on this session".
-      // Nothing here says whether 0.147.0 did the same. Re-argue this if the adapter learns to
-      // close a turn on `task_complete` alone.
+      //     `/review ` and never raised `Stop`, so its turn read as unsolicited and every later
+      //     `send` was rejected. FIXED IN THE ADAPTER (#586): it knows that echo, and ends the
+      //     turn on the review's own records in the rollout.
+      // Nothing here says whether 0.147.0 did the same. What is left is the picker. Allowing the
+      // form with instructions needs a ruling that can tell the two apart.
       source: 'review my current changes and find issues',
     },
     {
