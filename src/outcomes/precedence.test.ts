@@ -110,13 +110,11 @@ test('SYNTHETIC: turn_aborted then Stop', () => {
   assert.equal(first.supersedes, undefined, 'nothing to withdraw yet')
 
   const second = t.observeHook('Stop', { hook_event_name: 'Stop' })
-  // The verdict does not change outcome, but provenance gains the corroborating channel,
-  // so the tracker reports an update rather than silently dropping the observation.
-  assert.equal(t.verdict!.outcome, 'cancelled')
-  if (second?.verdict) {
-    assert.equal(second.verdict.outcome, 'cancelled')
-    assert.equal(second.supersedes?.outcome, 'cancelled', 'outcome must not flip')
-  }
+  // The claim does not change, so nothing is withdrawn (#592). The observation is not dropped
+  // either: the standing verdict gains the corroborating channel.
+  assert.equal(second, undefined)
+  assert.equal(t.verdict!.outcome, 'cancelled', 'outcome must not flip')
+  assert.match(provenanceText(t.verdict!), /Stop also fired/)
 })
 
 test('SYNTHETIC: Stop then turn_aborted withdraws the provisional completed', () => {

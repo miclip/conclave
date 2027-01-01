@@ -867,7 +867,7 @@ export function describeLiveness(
     return (
       head(descendantLed ? descendantsWorkingPhrase(l.workingDescendants) : PHRASE.working) +
       descendantNote +
-      `Continuing sends into a live turn, which neither CLI accepts${tail}`
+      `Continuing sends into a live turn, and the message can join it instead of starting one${tail}`
     )
   }
   // Over ACTIVITY, not over the aggregate: this sentence explains the reading, so counting a
@@ -889,8 +889,8 @@ export function describeLiveness(
     head(descendantLed ? descendantsWorkingPhrase(l.workingDescendants) : low > high ? PHRASE.barely : PHRASE.bursts) +
     descendantNote +
     `The samples disagree: ${low} below ${IDLE_CPU_PERCENT}% and ${high} at or above. ` +
-    `${output} Continuing still sends into whatever produced the high sample, which neither ` +
-    `CLI accepts mid-turn${tail}`
+    `${output} Continuing still sends into whatever produced the high sample, and a message sent ` +
+    `mid-turn can join that turn instead of starting one${tail}`
   )
 }
 

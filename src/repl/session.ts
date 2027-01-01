@@ -18,7 +18,7 @@
  *     the entire duration of the work and is otherwise silent (§5c, the intervention gap).
  *   - pauses as decision points rather than as the end of the run.
  *
- * It does not close the intervention gap. Neither child ingests input mid-turn, so a line
+ * It does not close the intervention gap. Nothing is sent to a child mid-turn, so a line
  * typed against activity seen here is still delivered at the next turn boundary, where it
  * reads as context for the NEXT action. Seeing sooner is not intervening sooner, and the
  * prompt says so rather than implying otherwise.
@@ -787,7 +787,7 @@ function renderPause(p: RunPause, width: number): string {
  *
  * This used to read `pause.verdictOf.participant` instead, and that field is narrower than it
  * looks: it is set at exactly two halt sites, both `turn_incomplete`
-  * (`src/relay/relay.ts:8932` and `src/relay/relay.ts:9786`). So FOUR of the five seat-scoped
+  * (`src/relay/relay.ts:8941` and `src/relay/relay.ts:9795`). So FOUR of the five seat-scoped
  * reasons -- `rotation_candidate`, `implementer_unanswered`, `merge_blocked`, `review_blocked`
  * -- named a seat in their scope and were sampled by rank anyway, because the field the guard
  * read was empty. The scope is the field that is always populated, which is the other half of
@@ -801,16 +801,16 @@ function renderPause(p: RunPause, width: number): string {
  * pause never mentioned. The rank fallback's own comment argued it was right "only because
  * there is one of them", which is an argument for deriving the seat from the pause instead of
  * from a rank. Worse than useless on one of them: resuming an `advisor_escalated` pause sends
-  * to the ADVISOR (`src/relay/relay.ts:9366`), so the fallback measured children that were not
+  * to the ADVISOR (`src/relay/relay.ts:9375`), so the fallback measured children that were not
  * about to be sent to at all.
  *
  * What that gives up, stated rather than discovered: the `advisor_escalated` halt raised when a
-  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9704`) is
+  * seat's turn completed and its report could not be read (`src/relay/relay.ts:9713`) is
  * conclave-scoped by design -- "the reason names who is being asked to take it, and the scope
  * follows the reason" -- yet the thing an operator wants to know there is whether THAT seat's
  * child is still writing. Under the rank fallback that seat was sampled at N=1 by coincidence
  * of being the only implementer. It is not sampled now. The pause still carries its own
-  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9715`), which is what the operator
+  * liveness EVIDENCE from the halt site (`src/relay/relay.ts:9724`), which is what the operator
  * reads;
  * what is gone is a refusal derived from a rank scan. Narrowing that halt's scope, if the
  * refusal is wanted back, is a change to the halt site rather than to this guard.
@@ -1761,11 +1761,11 @@ export async function runSession(opts: SessionOptions): Promise<number> {
       recording.set('paused', { pause: run.pause })
       return
     }
-    // Refused when the child is mid-turn, because continuing SENDS -- and neither CLI accepts
-    // input mid-turn, so the run ends `transport_failed`. A watchdog that says "completion is
-    // uncertain" correctly warns off rotate and abort, which leaves continue looking like the
-    // safe choice when it is the destructive one. Reported by an operator who lost a run to
-    // exactly that, with the token counter still moving.
+    // Refused when the child is mid-turn, because continuing SENDS -- and a send into a running
+    // turn cannot be relied on to start one, so the run can end `transport_failed`. A watchdog that
+    // says "completion is uncertain" correctly warns off rotate and abort, which leaves continue
+    // looking like the safe choice when it is the destructive one. Reported by an operator who lost
+    // a run to exactly that, with the token counter still moving.
     //
     // WHAT IS READ HAS CHANGED (#117). This used to sample the child's CPU and refuse anything
     // that was not clearly idle. CPU is a proxy for "is this child mid-turn" and it is wrong in
@@ -1814,7 +1814,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
     //
     // Where a bare withdrawal comes from is the whole argument, and there is exactly one
     // source. `Tracker.resetTranscript` is the only call that can return an update with
-    // `supersedes` set and no `verdict` (`src/outcomes/tracker.ts:23-27`), and it is reached
+    // `supersedes` set and no `verdict` (`src/outcomes/tracker.ts:28-32`), and it is reached
     // only from the adapters' reconcile-after-rewrite path (`Claude#reconcileFromTranscript`,
     // `Codex`'s equivalent). It fires when a compacted or rewritten transcript no longer
     // contains the evidence a reported verdict rested on, so the tracker withdraws the claim
@@ -1939,7 +1939,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
         }
         write(yellow(`  not continuing: ${child.id} is in the middle of a turn.`))
         write(`  ${describeActiveTurn(turn)}`)
-        write(`  continuing SENDS, and neither CLI accepts input mid-turn.`)
+        write(`  continuing SENDS, and a message sent mid-turn can join that turn instead of starting one.`)
         if (colour) write(dim(`  for colour only, deciding nothing: ${describeLiveness(colour, undefined)}`))
         // "Wait for it to end" is the right advice for a turn that is merely long and the wrong
         // advice for this one -- though not because a clock ended the turn. The deadline never
@@ -2755,7 +2755,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
         write(`  ${dim('→')} ${bold(id)}`)
         for (const t of texts) write(`      ${t.split('\n')[0]}`)
       }
-      write(dim('  delivered at the next exchange — no child ingests input mid-turn'))
+      write(dim('  delivered at the next exchange, never into a turn that is running'))
       return
     }
 

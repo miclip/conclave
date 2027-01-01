@@ -505,7 +505,7 @@ test('a command waits for the turn boundary and is never typed into a live turn'
   assert.deepEqual(
     impl.rawSubmits.map((r) => r.whileBusy),
     [false],
-    'nothing may be typed while a turn is open: neither CLI queues it, and the run then reports a transport it never lost',
+    'nothing may be typed while a turn is open: it may never start a turn of its own, and the run then reports a transport it never lost',
   )
 })
 

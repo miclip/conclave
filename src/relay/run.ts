@@ -1034,7 +1034,7 @@ export class RunHandle {
   /**
    * Ask the run to pause at its next advisor-turn boundary.
    *
-   * Not immediate, and cannot be: neither child CLI ingests input mid-turn (§5c), so the
+   * Not immediate, and cannot be: nothing is sent to a child mid-turn (§5c), so the
    * earliest safe point is after the turn in flight ends. Returns the pause once it is
    * reached, or `undefined` if the run finished first.
    */

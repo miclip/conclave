@@ -360,8 +360,8 @@ async function provoke(t: TestContext, reason: RunPause['reason']): Promise<Prov
     }
     case 'operator_requested': {
       // Slow turns, so the request lands while a turn is in flight and the loop honours it
-      // at the advisor-turn boundary — which is the only place it can, since neither child CLI
-      // ingests input mid-turn.
+      // at the advisor-turn boundary — which is the only place it can, since nothing is
+      // sent to a child mid-turn.
       advisor = new FakeRotationSession('advisor', 'codex', ['Do the first thing.', 'Do the second thing.', 'DONE'])
       impl = new FakeRotationSession('impl', 'claude', ['ack', 'Did the first thing.', 'Did the second thing.', 'NONE'])
       advisor.delayMs = 20
@@ -527,7 +527,7 @@ for (const reason of Object.keys(EXPECTED) as RunPause['reason'][]) {
 
 test('an advisor turn that ends badly scopes to the advisor, not to the implementer', async (t) => {
   // The one place the scope is not obvious. `turn_incomplete` is raised for either seat --
-  // `src/relay/relay.ts:8932` for the advisor, `:9786` for the implementer -- and a scope
+  // `src/relay/relay.ts:8941` for the advisor, `:9795` for the implementer -- and a scope
   // read off "the implementer" rather than off the seat would be silently wrong for half of
   // them, in a way no N=1 run with one implementer would ever reveal.
   const dir = repo(t)

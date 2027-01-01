@@ -87,7 +87,7 @@ test('the evidence line says what was measured, never what it means', async () =
   const busy = describeLiveness(reading([42.5], { pid: 2 }), 7)
   assert.match(busy, /still working/)
   assert.match(busy, /7 event\(s\) since the prompt/)
-  assert.match(busy, /neither CLI accepts/)
+  assert.match(busy, /can join it instead of starting one/)
 })
 
 /**

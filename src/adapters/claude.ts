@@ -31,7 +31,7 @@ import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendPr
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
 import { TurnVerdictTracker, type VerdictUpdate } from '../outcomes/tracker.ts'
-import type { Verdict } from '../contract/outcome.ts'
+import type { Provenance, Verdict } from '../contract/outcome.ts'
 
 import { DEFAULT_WATCHDOG_MS, TAIL_INTERVAL_MS, TurnWatchdog } from '../outcomes/watchdog.ts'
 import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
@@ -232,6 +232,8 @@ interface TurnState {
   tracker: TurnVerdictTracker
   /** Seq of the last `turn_end` emitted, so a revision can withdraw it by number. */
   endSeq: number | undefined
+  /** What `#withScreenTail` put on the standing ending, kept so replacing it does not lose it. */
+  screenTail?: Provenance | undefined
   assistantText: string | undefined
   /**
    * Which subagents this turn has started and not yet been told finished.
@@ -502,9 +504,10 @@ const SEND_ALREADY_SENDING =
 /**
  * A `send()` while a turn is still open.
  *
- * Neither CLI accepts input mid-turn, and a send that lands there does not queue -- it ends the
- * run (#117). The relay already waits (`#awaitSendable`), so this refuses a caller that did not,
- * rather than duplicating a guard that was working.
+ * A send made then can join the running turn, as Codex's does (#591), and cannot be relied on to
+ * start one of its own, which is what its caller waits for: #117 is runs that ended that way. The
+ * relay already waits (`#awaitSendable`), so this refuses a caller that did not, rather than
+ * duplicating a guard that was working.
  *
  * It is also what makes the watchdog's per-turn touch correct: exactly one turn is open at a
  * time, so activity belongs to the live turn and nowhere else.
@@ -517,7 +520,7 @@ const SEND_ALREADY_SENDING =
  * the child exiting.
  */
 const SEND_TURN_IN_FLIGHT =
-  'a turn is already open on this session; neither CLI accepts input mid-turn, so this send would be spliced into the running turn rather than queued'
+  'a turn is already open on this session; a message sent now can join the running turn instead of starting its own, so this send is refused'
 
 /**
  * How long the deadline's transcript re-check may take before it is abandoned.
@@ -1203,7 +1206,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
     this.#watchdog = new TurnWatchdog<TurnState>(
       opts.watchdogMs ?? DEFAULT_WATCHDOG_MS,
       (turn, update) => {
-        const applied = this.#withScreenTail(update)
+        const applied = this.#withScreenTail(turn, update)
         this.#apply(turn, applied, true)
         // Then ask the transcript whether the clock was right. Fire-and-forget on purpose: the
         // verdict is already out, and nothing downstream waits on this. See `#reconsiderDeadline`.
@@ -1513,7 +1516,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * Bounded and escape-stripped. The raw buffer is megabytes of cursor positioning, and the
    * useful part is the last few lines.
    */
-  #withScreenTail(update: VerdictUpdate | undefined): VerdictUpdate | undefined {
+  #withScreenTail(turn: TurnState, update: VerdictUpdate | undefined): VerdictUpdate | undefined {
     if (!update?.verdict) return update
     const screen = plainScreen(this.#pty?.output ?? '')
       .split('\n')
@@ -1522,13 +1525,14 @@ export class ClaudePtyHookAdapter implements AgentSession {
       .slice(-6)
       .join(' / ')
     if (!screen) return update
+    turn.screenTail = { source: 'transport', detail: `terminal showed: ${screen.slice(-400)}`, caveat: true }
     return {
       ...update,
       verdict: {
         ...update.verdict,
         provenance: [
           ...update.verdict.provenance,
-          { source: 'transport', detail: `terminal showed: ${screen.slice(-400)}`, caveat: true },
+          turn.screenTail,
         ],
       },
     }
@@ -1672,9 +1676,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * this process's conclusion about a turn; transport openness is a fact about the child, and the
    * watchdog is precisely the case where the two disagree. `timed_out` is synthesized from a
    * clock running out with nothing arriving -- it is not evidence that the child stopped, and the
-   * turn it describes may still be editing files. Sending there types a prompt into a composer
-   * that is not accepting input: not queued behind the turn, spliced into it, which is the
-   * failure #117 is about.
+   * turn it describes may still be editing files. A prompt sent there can join that turn
+   * instead of starting one, which is the failure #117 is about.
    *
    * Opened by `UserPromptSubmit` and closed only by one of these:
    *
@@ -1729,7 +1732,10 @@ export class ClaudePtyHookAdapter implements AgentSession {
   }
 
   /**
-   * Note that the child has stopped working on `key`, if that is the turn that was open.
+   * Stop holding the transport open for `key`, if that is the turn that was open.
+   *
+   * Every caller but one has seen the child stop. `cancel()` has only typed an ESC, which the child
+   * may have ignored: it closes the transport because nothing else may ever do so.
    *
    * Keyed rather than unconditional: a `Stop` carrying an earlier turn's key is a late signal
    * about a turn already accounted for, and reading it as the end of the turn in flight is how a
@@ -1876,6 +1882,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
         this.#order.push(String(key))
         // The child is now working on this. Nothing but an observed stop closes it again.
         this.#openTurnKey = String(key)
+        this.#openEnding = undefined
         this.#watchdog.arm(String(key), turn)
         // A turn is running: tail the transcript so its narration and tool use exist while
         // they are useful, not in a burst after it ends.
@@ -2046,6 +2053,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
         for (const t of this.#liveTurns()) {
           this.#apply(t, t.tracker.observeHook('SessionEnd', d.payload), true)
         }
+        this.#replaceOpenEnding()
         return
       }
     }
@@ -2139,6 +2147,20 @@ export class ClaudePtyHookAdapter implements AgentSession {
   }
 
   /**
+   * The turn whose standing `turn_end` was reported with the transport open.
+   *
+   * At most one, and forgotten when the next turn opens: that `turn_start` already says the child
+   * moved on, and replacing the old ending then would put a `turn_end` for another turn in front of
+   * whoever is waiting on this one.
+   */
+  #openEnding: TurnState | undefined
+
+  /** The transport has closed with no evidence about a turn. Replace an ending that said open. */
+  #replaceOpenEnding(): void {
+    if (this.#openEnding) this.#apply(this.#openEnding, undefined, true)
+  }
+
+  /**
    * Emit whatever a tracker update implies: a `revision` withdrawing the previous
    * `turn_end` when one is superseded, then the new terminal event.
    *
@@ -2152,7 +2174,25 @@ export class ClaudePtyHookAdapter implements AgentSession {
     /** Set by `Stop` alone: hold the `turn_end` for the closing message it announced (#447). */
     drain?: { closing: string | undefined },
   ): void {
-    if (!update) return
+    // Nothing new to claim. But an ending reported with the transport open is withdrawn once the
+    // transport closes, whatever the verdict (#592): `transportOpen` is its own claim, and a reader
+    // left holding it goes on refusing to send. A refused permission is settled while the transport
+    // is open, so it gets here whenever what closes it adds nothing to the verdict.
+    if (!update) {
+      if (this.#openEnding !== turn || this.#openTurnKey !== undefined) return
+      // Not when walking away: that close asserts nothing about the turns, its own kill included.
+      // Here and not in the callers, because the exit's transcript read arrives here too.
+      if (this.#closeMode === 'abandoned') return
+      const held = turn.tracker.verdict
+      if (!held) return
+      // What the terminal showed is on the ending and not in the tracker. See `#withScreenTail`.
+      const verdict = turn.screenTail
+        ? { ...held, provenance: [...held.provenance, turn.screenTail] }
+        : held
+      update = { verdict, supersedes: verdict }
+    }
+    // It described the ending it was put on, and no other.
+    if (turn.screenTail && !update.verdict?.provenance.includes(turn.screenTail)) turn.screenTail = undefined
 
     // An ending still being held was decided before this one, and a revision may only withdraw
     // a `turn_end` that consumers have been given.
@@ -2171,10 +2211,14 @@ export class ClaudePtyHookAdapter implements AgentSession {
         replaces: [turn.endSeq],
         provenance: [
           {
-            source: 'hook',
+            source: update.supersedes === update.verdict ? 'transport' : 'hook',
+            // Closed, and no more than that: `cancel()` closes it on an ESC the child may have
+            // ignored.
             detail:
-              `stronger evidence superseded ${update.supersedes.outcome}` +
-              (update.verdict ? ` with ${update.verdict.outcome}` : ' with no verdict'),
+              update.supersedes === update.verdict
+                ? `the transport is closed for the turn reported ${update.verdict.outcome}`
+                : `stronger evidence superseded ${update.supersedes.outcome}` +
+                  (update.verdict ? ` with ${update.verdict.outcome}` : ' with no verdict'),
           },
           ...(update.verdict?.provenance ?? []),
         ],
@@ -2183,6 +2227,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
         provisional: false,
       })
       turn.endSeq = undefined
+      if (this.#openEnding === turn) this.#openEnding = undefined
     }
 
     if (!update.verdict) return // withdrawn without replacement; the turn is open again
@@ -2193,17 +2238,19 @@ export class ClaudePtyHookAdapter implements AgentSession {
       type: 'turn_end',
       verdict: update.verdict,
       synthesized,
-      // Whether the CHILD was seen to stop, which no verdict answers. Read straight off the
+      // Whether the child may still be EXECUTING, which no verdict answers. Read straight off the
       // transport state rather than derived from the outcome: a deadline verdict leaves this
       // true, and the transcript re-check that follows it (`#reconsiderDeadline`) is what can
       // turn it false -- by proving the turn ended, which then emits a fresh `turn_end` with
-      // this absent. See `TurnEndEvent.transportOpen`.
+      // this absent. So does anything else that closes the transport; see `#openEnding`, and
+      // `TurnEndEvent.transportOpen`.
       ...(this.#openTurnKey === String(turn.key) ? { transportOpen: true } : {}),
       turnKey: turn.key,
       seq,
       at: Date.now(),
       provisional: false,
     }
+    if (end.transportOpen) this.#openEnding = turn
     const announce = (): void => {
       this.#stopTailing()
       this.#endedOver = { turn: turn.key, record: this.#view?.lastBuilt()?.turns.at(-1)?.key }
@@ -2446,6 +2493,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
         true,
       )
     }
+    this.#replaceOpenEnding()
 
     if (!this.#closed) {
       this.#emit({
@@ -3061,7 +3109,11 @@ export class ClaudePtyHookAdapter implements AgentSession {
     // never arrives -- the transport reopens here and nowhere else, so a seat the watchdog gave
     // up on can be recovered rather than being unsendable for the rest of the run.
     this.#closeTransport(undefined)
-    if (!turn) return undefined
+    if (!turn) {
+      // Settled already, by the deadline this cancellation is the way out of.
+      this.#replaceOpenEnding()
+      return undefined
+    }
     // Cancellation produces no signal from the child at all. Give the UI a moment to
     // settle, then conclude from our own record of having sent ESC -- which is why the
     // input queue's semantic action log is classification evidence, not a debug aid.
@@ -3214,6 +3266,9 @@ export class ClaudePtyHookAdapter implements AgentSession {
         for (const turn of this.#liveTurns()) {
           this.#apply(turn, turn.tracker.observeProcess({ alive: false, howEnded: exit.reason }), true)
         }
+        // The same exit, for a turn already settled by a deadline.
+        this.#closeTransport(undefined)
+        this.#replaceOpenEnding()
       } else if (mode === 'abandoned') {
         // We are walking away from the transport, not asserting anything about the turns.
         // Only turns with no verdict yet: abandonment asserts nothing about a turn whose

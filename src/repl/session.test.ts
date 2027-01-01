@@ -2065,7 +2065,7 @@ test('another timeout on the still-running turn is shown as the turn still runni
   // where the same words arrive reflowed and `timed_out` appears twice on one line.
   const note = superseded['pause'].superseded.note as string
   assert.match(note, /timed_out verdict .* was withdrawn/, 'the verdict the pause rested on, by name')
-  assert.match(note, /replaced with another timed_out/, 'and the replacement is named as another timeout')
+  assert.match(note, /replaced with another timed_out; the turn is still running/, 'and the replacement is named as another timeout')
   assert.doesNotMatch(note, /turn ended/, 'and a still-running turn is not described as ended')
 
   // PRESENTATION, at CONSOLE_COLUMNS: it is MARKED, not merely printed, and it must not say the
@@ -2076,6 +2076,8 @@ test('another timeout on the still-running turn is shown as the turn still runni
   assert.ok(replacement, `the supersession must carry the ~ marker:\n${text.slice(-1200)}`)
   assert.doesNotMatch(replacement, /turn ended/, 'another timeout on the still-running turn does not say the turn ended')
 
+  // `/continue` is refused while that turn is open, as it should be. It finishes, and then it is not.
+  impl.lateSignal()
   input.write('/continue\n')
   assert.equal(await afterRun, 0)
 })
@@ -5075,7 +5077,7 @@ test('a participant-scoped pause samples that seat and no other, at every reason
   assert.deepEqual(sampled(pauseFor({ reason: 'rotation_candidate', participant: 'implementer-2' })), ['implementer-2'])
   assert.deepEqual(sampled(pauseFor({ reason: 'implementer_unanswered', participant: 'implementer-2' })), ['implementer-2'])
   // The ADVISOR is a participant like any other, and its own bad turn pauses the run
-  // (src/relay/relay.ts:8932). A rank scan for implementers sampled the wrong child here too.
+  // (src/relay/relay.ts:8941). A rank scan for implementers sampled the wrong child here too.
   assert.deepEqual(
     sampled(pauseFor({ reason: 'turn_incomplete', participant: 'advisor' }, { participant: 'advisor', endSeq: 2 })),
     ['advisor'],
@@ -5084,7 +5086,7 @@ test('a participant-scoped pause samples that seat and no other, at every reason
 
 test('a conclave- or workstream-scoped pause samples nobody, with no fall back to rank', () => {
   // Both conclave-scoped reasons. Resuming an `advisor_escalated` pause sends to the ADVISOR
-  // (src/relay/relay.ts:9366), so measuring implementer children was never the question; and
+  // (src/relay/relay.ts:9375), so measuring implementer children was never the question; and
   // `operator_requested` is consumed at an advisor-turn boundary. At N=1 that boundary has no
   // turn in flight; at N>1 its evidence may count sibling turns still outstanding (#377), but
   // `/continue` does not send into those children -- the dispatcher only hands work to a free
@@ -5092,7 +5094,7 @@ test('a conclave- or workstream-scoped pause samples nobody, with no fall back t
   assert.deepEqual(sampled(pauseFor({ reason: 'advisor_escalated' })), [])
   assert.deepEqual(sampled(pauseFor({ reason: 'operator_requested' })), [])
   // Workstream scope, and the id deliberately COLLIDES with a seat id -- at N=1 the workstream
-  // is named after the seat carrying the instruction (src/relay/relay.ts:9533), which is exactly
+  // is named after the seat carrying the instruction (src/relay/relay.ts:9542), which is exactly
   // the coincidence a guard could read as "so sample that seat". A workstream is not a seat.
   assert.deepEqual(sampled(pauseFor({ reason: 'authority_conflict', workstream: 'implementer' })), [])
 })
@@ -5108,7 +5110,7 @@ test('a scope naming a seat that is gone samples nobody rather than falling back
 test('a rotation_candidate pause on one seat resumes while the OTHER seat is genuinely mid-turn', async (t) => {
   // The production shape of the N>1 case the rank scan got wrong, and the reason it has to be
   // this shape: `rotation_candidate` carries NO `verdictOf` -- that field is set at two halt
-  // sites, both turn_incomplete (src/relay/relay.ts:8938, src/relay/relay.ts:9790) -- so under
+  // sites, both turn_incomplete (src/relay/relay.ts:8947, src/relay/relay.ts:9799) -- so under
   // the old expression this pause fell through to the rank scan and sampled EVERY implementer.
   // A simpler `turn_incomplete` fixture cannot show that: it populates the field, takes the
   // named-seat branch, and passes against the code being replaced.
@@ -5191,7 +5193,7 @@ test('a rotation_candidate pause on one seat resumes while the OTHER seat is gen
     runLog,
     transcriptSettleMs: 1,
     // ARMS ROTATION, which is what makes degradation a pause instead of an ended run
-    // (src/relay/relay.ts:6310). A command that exits 0 immediately: what the checks DO is
+    // (src/relay/relay.ts:6319). A command that exits 0 immediately: what the checks DO is
     // not what this test is about, only that a replacement would have something to reproduce.
     checks: ['true'],
     registry: registryOf({

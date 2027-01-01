@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import type { AgentEvent } from '../contract/session.ts'
 import { tempDir } from '../testkit/tempDir.ts'
-import { CodexPtyHookAdapter } from './codex.ts'
+import { CodexPtyHookAdapter, type CodexAdapterOptions } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
 
 const { dir: RUN } = installFakeClis()
@@ -74,7 +74,7 @@ export async function until(what: string, holds: () => boolean, ms = 10_000): Pr
   }
 }
 
-export async function start(t: TestContext) {
+export async function start(t: TestContext, over: Partial<CodexAdapterOptions> = {}) {
   const session = await CodexPtyHookAdapter.start({
     cwd: RUN,
     role: 'implementer',
@@ -82,6 +82,7 @@ export async function start(t: TestContext) {
     readyTimeoutMs: 20_000,
     cancelEvidenceBudgetMs: 3_000,
     cancelEvidencePollMs: 50,
+    ...over,
   })
   const seen: AgentEvent[] = []
   const reading = (async () => {
@@ -106,5 +107,5 @@ export async function start(t: TestContext) {
   }
   const messages = (): string[] => seen.flatMap((e) => (e.type === 'message' ? [e.text] : []))
   const ended = (key: string): boolean => seen.some((e) => e.type === 'turn_end' && String(e.turnKey) === key)
-  return { session, seen, hook, messages, ended }
+  return { session, seen, hook, messages, ended, reading }
 }

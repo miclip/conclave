@@ -8,8 +8,8 @@
  * child's transcript had grown by a turn since the send. That is a weaker claim than it looks,
  * and in the condition the check exists for it is the wrong one.
  *
- * The condition is a prior turn that ended UNCERTAIN and is in fact still generating. Neither
- * CLI accepts input mid-turn, so the new prompt is swallowed -- and the turn already running
+ * The condition is a prior turn that ended UNCERTAIN and is in fact still generating. A
+ * prompt sent then may be swallowed -- and the turn already running
  * goes on writing to the transcript while that happens. A turn-count check sees the growth and
  * reports the send as landed: no repair is attempted, no hook ever arrives, and the run is told
  * the child accepted text it never saw.

@@ -176,6 +176,13 @@ an inference into a fact. Three statements that are easy to collapse are kept ap
 
 A watchdog therefore never returns `cancelled`. Silence supports only the first.
 
+**A revision means the claim changed.** Evidence keeps arriving after a turn has ended, and most of
+it agrees: closing a session reads the transcript record of every turn a hook already ended. That
+evidence goes into the verdict `snapshot()` returns, and so into the run report, but it withdraws
+nothing. An ending is withdrawn and replaced when its outcome, confidence or model refusal changes,
+or when it was reported with the transport still open and the transport has since closed. Closed
+means a send is allowed again. After a cancellation it does not mean the child confirmed stopping.
+
 **Never parse the screen.** Both CLIs render inline with cursor-addressed redraws, so
 accumulated stdout contains every intermediate frame with no way to tell which was final.
 Screen bytes prove a child is alive and help a human debug. Nothing else.

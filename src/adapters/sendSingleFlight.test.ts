@@ -9,9 +9,9 @@
  *     reports "no UserPromptSubmit hook after send" -- a hook failure -- for a prompt the child
  *     accepted normally. The diagnosis names the hooks and `--settle`, and both are healthy.
  *
- *   a send while a turn is still open   Neither CLI accepts input mid-turn. The text is typed
- *     into a composer that is not taking input, so it is not queued behind the turn; it is
- *     spliced into it or dropped, and #117 records that this ends the run.
+ *   a send while a turn is still open   The text can join the running turn, as Codex's
+ *     does (#591), and cannot be relied on to start one of its own. #117 records runs that ended
+ *     waiting for a turn that never started.
  *
  * Neither is reachable through the relay, which waits (`#awaitSendable`) -- and that is exactly
  * why they survived. `AgentSession` is a contract other callers hold too, the console among

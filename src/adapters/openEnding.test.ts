@@ -1,0 +1,194 @@
+/**
+ * An ending reported with the transport open is replaced when the transport closes (#592).
+ *
+ * `transportOpen` is what keeps a send out of a working child, and a reader learns that it no
+ * longer holds only from another event. The verdict beside it often does not change, so the
+ * tracker alone has nothing to report. Over both pty adapters, which each keep their own copy.
+ */
+
+import { strict as assert } from 'node:assert'
+import { appendFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import type { AgentEvent } from '../contract/session.ts'
+import { activeTurn } from '../outcomes/activeTurn.ts'
+import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { ClaudePtyHookAdapter } from './claude.ts'
+import { CodexPtyHookAdapter } from './codex.ts'
+import { event, MAIN, until } from './codexByHand.fixture.ts'
+import { installFakeClis } from './fakeCli.ts'
+
+containAdapterRunDirs()
+const { dir: RUN } = installFakeClis()
+delete process.env['ORCH_FAKE_TRANSCRIPT']
+// Leaves on `/quit`, as Codex does, rather than taking it as a prompt and opening a turn.
+process.env['ORCH_FAKE_HONOURS_QUIT'] = '1'
+
+const TURN = 'turn-1'
+
+type Agent = 'claude' | 'codex'
+
+/** `recorded` false: no hook names a transcript, so nothing can be read from one. */
+async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded = true } = {}) {
+  const transcript = join(tempDir(t, 'orch-open-ending'), 'transcript.jsonl')
+  // Codex names its turns in the rollout, so a read while this one runs finds it running.
+  writeFileSync(
+    transcript,
+    agent === 'codex'
+      ? event({ type: 'task_started', turn_id: TURN }) + event({ type: 'user_message', message: 'say it' })
+      : '',
+  )
+  const opts = { cwd: RUN, role: 'implementer', readyTimeoutMs: 20_000, watchdogMs: 600_000, idleMs } as const
+  const session = agent === 'claude'
+    ? await ClaudePtyHookAdapter.start(opts)
+    : await CodexPtyHookAdapter.start({ ...opts, cancelEvidenceBudgetMs: 5_000, cancelEvidencePollMs: 50 })
+  const seen: AgentEvent[] = []
+  const reading = (async () => {
+    for await (const e of session.events()) seen.push(e)
+  })()
+  t.after(async () => {
+    await session.close('abandoned')
+    await reading
+  })
+  let n = 0
+  const hook = (name: string, turnId = TURN, extra = {}): void => {
+    session.receiver.emit('delivery', {
+      deliveryId: `by-hand-${++n}`,
+      agent,
+      event: name,
+      sessionId: MAIN,
+      turnKey: turnId,
+      payload: { hook_event_name: name, session_id: MAIN, turn_id: turnId, prompt_id: turnId, ...(recorded ? { transcript_path: transcript } : {}), ...extra },
+      firedAt: Date.now() / 1000,
+      hookPid: 1,
+    })
+  }
+  /** Endings and withdrawals of the turn under test, in order. */
+  const endings = () => {
+    const ends = seen.filter((e) => e.type === 'turn_end' && String(e.turnKey) === TURN)
+    return seen.flatMap((e) => {
+      if (e.type === 'revision') return [`withdraws ${ends.findIndex((x) => e.replaces.includes(x.seq))}`]
+      return e.type === 'turn_end' && String(e.turnKey) === TURN
+        ? [`${e.verdict.outcome}${e.transportOpen ? ' open' : ''}`]
+        : []
+    })
+  }
+  const details = () =>
+    seen.flatMap((e) => (e.type === 'turn_end' ? [e.verdict.provenance.map((p) => p.detail)] : []))
+  hook('SessionStart')
+  hook('UserPromptSubmit', TURN, { prompt: 'say it' })
+  return { session, seen, reading, hook, endings, details, transcript }
+}
+
+/** A turn the silence clock has given up on, with the transport still open. */
+async function deadline(t: TestContext, agent: Agent, { asking = false, ...over }: { recorded?: boolean; asking?: boolean } = {}) {
+  const b = await boot(t, agent, { idleMs: 700, ...over })
+  if (asking) b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+  // Typed and not submitted, so Claude's terminal is showing something when the clock fires. Not
+  // Codex's, which quotes no terminal: its close would submit this with the `/quit` it types.
+  if (agent === 'claude') b.session.pty.write('x')
+  await until('the deadline', () => b.endings().length > 0)
+  assert.deepEqual(b.endings(), ['timed_out open'])
+  assert.ok(activeTurn(b.seen), 'precondition: a reader refuses to send')
+  return b
+}
+
+const REPLACED = ['timed_out open', 'withdraws 0', 'timed_out']
+
+for (const agent of ['claude', 'codex'] as const) {
+  test(`#592 ${agent}: a refused permission's ending is replaced once the turn is over`, async (t) => {
+    const { session, seen, hook, endings, transcript } = await boot(t, agent)
+    hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+    const refusing = session.decidePermission('deny')
+    await until('the refusal', () => endings().length > 0)
+    assert.deepEqual(endings(), ['permission_refused open'])
+
+    // What each CLI does next. Codex's record adds provenance; Claude's `Stop` adds nothing.
+    if (agent === 'claude') hook('Stop')
+    else {
+      appendFileSync(transcript, event({ type: 'turn_aborted', turn_id: TURN, reason: 'interrupted' }))
+    }
+    await until('the replacement', () => endings().length > 2)
+    await refusing
+    assert.deepEqual(endings(), ['permission_refused open', 'withdraws 0', 'permission_refused'])
+    assert.equal(activeTurn(seen), undefined, 'and a reader may send again')
+  })
+
+  test(`#592 ${agent}: cancelling a turn a deadline settled replaces its ending`, async (t) => {
+    const { session, seen, endings, details } = await deadline(t, agent)
+    await session.cancel()
+    await until('the replacement', () => endings().length > 2)
+    assert.deepEqual(endings(), REPLACED)
+    assert.equal(activeTurn(seen), undefined)
+    const [before, after] = details()
+    // Only the Claude adapter quotes the terminal on a deadline.
+    assert.equal(before!.some((d) => d.startsWith('terminal showed')), agent === 'claude')
+    assert.deepEqual(after, before, 'on the same evidence, which is what the relay keys an answer on')
+    // An ESC was typed, and nothing says the child heeded it.
+    const revision = seen.find((e) => e.type === 'revision')
+    assert.deepEqual(revision?.type === 'revision' && revision.provenance[0], {
+      source: 'transport',
+      detail: 'the transport is closed for the turn reported timed_out',
+    })
+
+    await session.close('graceful')
+    assert.deepEqual(endings(), REPLACED, 'once')
+  })
+
+  test(`#592 ${agent}: the session ending replaces it`, async (t) => {
+    const { hook, endings } = await deadline(t, agent)
+    hook('SessionEnd')
+    await until('the replacement', () => endings().length > 2)
+    assert.deepEqual(endings(), REPLACED)
+  })
+
+  for (const recorded of [true, false]) {
+    const which = recorded ? 'with a transcript' : 'with no transcript'
+    test(`#592 ${agent}: the child exiting by itself replaces it (${which})`, async (t) => {
+      const { session, reading, endings } = await deadline(t, agent, { recorded })
+      await session.pty.terminate()
+      await reading
+      assert.deepEqual(endings(), REPLACED)
+    })
+
+    test(`#592 ${agent}: an abandoned close claims nothing about it (${which})`, async (t) => {
+      const { session, reading, endings } = await deadline(t, agent, { recorded })
+      // The stream stays open until the child's exit has been dealt with, or what that emitted
+      // would be lost with nobody to read it.
+      const stop = session.receiver.stop.bind(session.receiver)
+      session.receiver.stop = async () => {
+        await new Promise((r) => setTimeout(r, 500))
+        await stop()
+      }
+      await session.close('abandoned')
+      await reading
+      assert.deepEqual(endings(), ['timed_out open'])
+    })
+  }
+
+  test(`#592 ${agent}: a graceful close replaces it`, async (t) => {
+    const { session, reading, endings } = await deadline(t, agent)
+    await session.close('graceful')
+    await reading
+    assert.deepEqual(endings(), REPLACED)
+  })
+
+  test(`#592 ${agent}: it is left alone once the next turn has opened`, async (t) => {
+    const { session, reading, hook, endings } = await deadline(t, agent)
+    hook('UserPromptSubmit', 'turn-2', { prompt: 'and then' })
+    hook('Stop', 'turn-2')
+    await session.close('graceful')
+    await reading
+    assert.deepEqual(endings(), ['timed_out open'])
+  })
+}
+
+test('#592 claude: what the terminal showed at a deadline is not repeated on a later ending', async (t) => {
+  // Asked before the deadline and refused after it, with the turn still open throughout.
+  const { session, hook, endings, details } = await deadline(t, 'claude', { asking: true })
+  await session.decidePermission('deny')
+  hook('Stop')
+  await until('the replacement', () => endings().length > 4)
+  assert.deepEqual(endings(), ['timed_out open', 'withdraws 0', 'permission_refused open', 'withdraws 1', 'permission_refused'])
+  assert.deepEqual(details().map((ds) => ds.some((d) => d.startsWith('terminal showed'))), [true, false, false])
+})

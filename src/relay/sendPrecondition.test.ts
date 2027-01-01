@@ -3,8 +3,8 @@
  *
  * Four runs died of this in one operator session, three of them mid-task, every one reported as
  * `transport_failed` — a sentence that sends the operator to look at the CLI and the provider,
- * neither of which had done anything wrong. The child was still working, neither CLI accepts
- * input mid-turn, so the send produced no `UserPromptSubmit` hook and the relay concluded it had
+ * neither of which had done anything wrong. The child was still working, the send did not
+ * start a turn of its own, so it produced no `UserPromptSubmit` hook and the relay concluded it had
  * lost the transport. The child was not killed either: it went on writing into the working tree
  * with nothing watching it.
  *

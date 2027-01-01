@@ -374,9 +374,9 @@ const DEFAULT_SALVAGE_MS = 90_000
  * sending to it at all (#117).
  *
  * Generous for the same reason the salvage window is, and then some: what is being bought is
- * not a better report but the run itself. Sending into a live turn does not queue the text --
- * neither CLI accepts input mid-turn -- it ends the run, so every second spent waiting here is
- * a second that costs nothing against an alternative that costs everything.
+ * not a better report but the run itself. Text sent into a live turn cannot be relied on to
+ * start one of its own, and a run waiting for that turn ends, so every second spent waiting here
+ * is a second that costs nothing against an alternative that costs everything.
  *
  * Bounded rather than unbounded because a child that never finishes must still end in a
  * decision. The bound is what makes the ending honest: at five minutes, "it is still working"
@@ -1889,6 +1889,9 @@ function incompleteSignature(
   // Stable enough to match a genuine repeat: these details are categorical sentences, not
   // timestamps or durations. Where one does carry a value -- a tool name, an abort reason -- a
   // change in it IS a different situation, and asking again is right.
+  //
+  // It is the provenance of the ENDING, as announced. Evidence that only adds to the same verdict
+  // afterwards is not announced (#592), so it neither voids an answer nor asks again.
   const why = provenance.map((x) => `${x.source}:${x.detail}`).join('|')
   return `${outcome}/${why}/${reading}`
 }
@@ -3131,8 +3134,9 @@ export class Relay {
     // it. A withdrawal with no replacement is also possible — the turn is simply open again
     // — which is why the note above stands on its own rather than waiting for this.
     if (e.type === 'turn_end') {
-      // `completed` means the Stop hook proved the turn ended. Another `timed_out` means the
-      // watchdog fired again on the same still-running turn. Those two are the only cases where
+      // `completed` means the Stop hook proved the turn ended. Another `timed_out` with the
+      // transport open means the same turn is still running; with it closed, a
+      // send is allowed again, and nothing said how the turn went. Those two are the only cases where
       // the operator must be told the running state explicitly; other outcomes are terminal
       // verdicts and use the neutral `formatVerdict()` wording instead.
       const outcome = e.verdict.outcome
@@ -3153,7 +3157,11 @@ export class Relay {
               `with completed; the turn ended, but the run is still paused until you decide`
           : outcome === 'timed_out'
             ? `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
-              `with another timed_out; the turn is still running, so the same decision faces you`
+              (e.transportOpen
+                ? `with another timed_out; the turn is still running, so the same decision faces you`
+                : // What a cancellation leaves too, so it may not say the child stopped (#592).
+                  `with another timed_out; the transport is now closed for that turn, which does not ` +
+                  `confirm the child stopped. The run is still paused, and the decision is still yours`)
             : refused
               ? `the ${pending.outcome} verdict this pause was raised on was withdrawn, and there is ` +
                 `no longer a choice to make here. ${this.#describeRefusal(refused)}`
@@ -4514,10 +4522,11 @@ export class Relay {
   /**
    * The precondition on a peer send: the target is not in the middle of a turn (#117).
    *
-   * `/continue` has refused to send into a live turn since #43, because continuing SENDS and
-   * neither CLI accepts input mid-turn. That guard covers the OPERATOR's send. This is the same
-   * refusal for the relay's own, which is the one that was ending runs: four in a single
-   * operator session, three of them mid-task, every one of them reported as `transport_failed`.
+   * `/continue` has refused to send into a live turn since #43, because continuing SENDS and the
+   * message can join that turn rather than start one. That guard covers the OPERATOR's send. This
+   * is the same refusal for the relay's own, which is the one that was ending runs: four in a
+   * single operator session, three of them mid-task, every one of them reported as
+   * `transport_failed`.
    *
    * Read off the TARGET's own event stream, via `activeTurn` -- the same predicate the console's
    * `/continue` guard now uses, so the two cannot answer this question differently again.
@@ -4763,9 +4772,9 @@ export class Relay {
 
   async #exchangeTurn(p: RelayParticipant, text: string, budget?: TurnBudget): Promise<TurnResult> {
     // Nothing is sent to a participant that is still working. First, because a send that lands
-    // mid-turn is not queued -- it ends the run (#117) -- and second, because everything below
-    // this line is bookkeeping for a turn that is about to start, and a turn that will never be
-    // sent must not be counted as one.
+    // mid-turn may never start a turn, which has ended runs (#117) -- and second, because
+    // everything below this line is bookkeeping for a turn that is about to start, and a turn that
+    // will never be sent must not be counted as one.
     await this.#awaitSendable(p)
     // Counted here, where a turn actually starts, so the ceiling measures work done rather
     // than advisor turns entered -- one advisor turn can drive one turn or several.
@@ -7577,7 +7586,7 @@ export class Relay {
    *   the rule forbids cannot be typed by mistake.
    *
    *   THE TURN BOUNDARY IS WAITED FOR. `#awaitSendable` is the same precondition every peer
-   *   send goes through and exists because a send landing mid-turn ends the run (#117). A
+   *   send goes through and exists because a send landing mid-turn can end the run (#117). A
    *   slash command typed into a live turn is the same hazard wearing a different hat.
    *
    *   UNENVELOPED. `envelope()` prefixes a rank header, which is right for something a

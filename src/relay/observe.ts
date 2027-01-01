@@ -18,7 +18,7 @@
  * nothing at all for the whole of it.
  *
  * OBSERVATION IS NOT INTERVENTION. See the brief, "Streaming to the human, and the
- * intervention gap": neither child CLI ingests input mid-turn, so seeing a turn as it
+ * intervention gap": nothing is sent to a child mid-turn, so seeing a turn as it
  * happens does not mean a reaction to it can land while it is still happening. A human
  * message written against activity seen here is still delivered at the next turn boundary,
  * where it reads as context for the NEXT action. Anchoring such a message to the point it
@@ -61,8 +61,8 @@ export type RunReason =
    * A participant was still mid-turn when the relay had something to send it, and stayed that
    * way for the whole precondition window (#117).
    *
-   * Emphatically NOT `transport_failed`, which is the ending this replaces. Neither CLI
-   * accepts input mid-turn, so a peer send issued against a live turn produced
+   * Emphatically NOT `transport_failed`, which is the ending this replaces. A peer
+   * send issued against a live turn did not start one of its own, and that produced
    * `no UserPromptSubmit hook after send` -- a sentence that sends the operator to the
    * provider and the CLI, when nothing about either was wrong. The distinction is the whole
    * point of the reason: this says the run stopped because a child was busy and stayed busy,

@@ -192,6 +192,143 @@ test('codex turns do not leave a phantom, and reports align with their prompts',
   )
 })
 
+// Both shapes Codex has written. The flat records name no turn; the wrapped ones carry its id.
+const MESSAGE_SHAPES = {
+  'flat, unkeyed': {
+    prompt: (_turn: string, message: string) => ({ type: 'event_msg', payload: { type: 'user_message', message } }),
+    answer: (_turn: string, message: string) => ({ type: 'event_msg', payload: { type: 'agent_message', message } }),
+  },
+  'wrapped, keyed': {
+    prompt: (turn: string, text: string) => ({
+      type: 'event_msg',
+      payload: { type: 'item_completed', turn_id: turn, item: { type: 'UserMessage', content: [{ type: 'text', text }] } },
+    }),
+    answer: (turn: string, text: string) => ({
+      type: 'event_msg',
+      payload: { type: 'item_completed', turn_id: turn, item: { type: 'AgentMessage', content: [{ type: 'Text', text }] } },
+    }),
+  },
+}
+
+const started = (turn_id: string) => ({ type: 'event_msg', payload: { type: 'task_started', turn_id } })
+const completed = (turn_id: string, last_agent_message: string | null) => ({
+  type: 'event_msg',
+  payload: { type: 'task_complete', turn_id, last_agent_message },
+})
+
+for (const [shape, { prompt, answer }] of Object.entries(MESSAGE_SHAPES)) {
+  test(`#591 a second prompt inside a turn belongs to that turn, and shifts no later one (${shape})`, () => {
+    const { turns } = parseCodex([
+      started('A'),
+      prompt('A', 'one'),
+      prompt('A', 'two'),
+      answer('A', 'answer A'),
+      completed('A', 'answer A'),
+      started('B'),
+      prompt('B', 'three'),
+      answer('B', 'answer B'),
+      completed('B', 'answer B'),
+    ])
+
+    // Compared whole, so a failure shows every turn.
+    assert.deepEqual(
+      turns.map((t) => ({
+        key: String(t.key),
+        prompt: t.prompt,
+        text: t.assistantText,
+        report: t.report,
+        state: t.state,
+      })),
+      [
+        { key: 'A', prompt: 'one\n\ntwo', text: 'answer A', report: 'answer A', state: 'completed' },
+        { key: 'B', prompt: 'three', text: 'answer B', report: 'answer B', state: 'completed' },
+      ],
+    )
+  })
+}
+
+/** What each turn was asked and how it stands, which is all the cases below are about. */
+const asked = (records: Record<string, any>[]) =>
+  parseCodex(records).turns.map((t) => [String(t.key), t.prompt, t.state])
+
+for (const [shape, { prompt }] of Object.entries(MESSAGE_SHAPES)) {
+  test(`#591 the same prompt twice in one turn is kept twice (${shape})`, () => {
+    assert.deepEqual(asked([started('A'), prompt('A', 'go on'), prompt('A', 'go on')]), [
+      ['A', 'go on\n\ngo on', 'in_progress'],
+    ])
+  })
+
+  test(`#591 prompts written before their turn starts are that turn's (${shape})`, () => {
+    assert.deepEqual(
+      asked([prompt('A', 'one'), prompt('A', 'two'), started('A'), prompt('A', 'three'), completed('A', null)]),
+      [['A', 'one\n\ntwo\n\nthree', 'completed']],
+    )
+  })
+
+  for (const [ending, end] of [
+    ['completed', completed('A', null)],
+    ['cancelled', { type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 'A', reason: 'interrupted' } }],
+  ] as const) {
+    for (const first of ['one', undefined]) {
+      const which = `a ${ending} turn with ${first === undefined ? 'no prompt' : 'a prompt'}`
+      test(`#591 a prompt written after ${which} is the next turn's (${shape})`, () => {
+        assert.deepEqual(
+          asked([started('A'), ...(first ? [prompt('A', first)] : []), end, prompt('B', 'two'), started('B')]),
+          [
+            ['A', first ?? '', ending],
+            ['B', 'two', 'in_progress'],
+          ],
+        )
+      })
+    }
+  }
+}
+
+for (const [shape, { prompt }] of Object.entries(MESSAGE_SHAPES)) {
+  test(`#591 a prompt naming no turn, after a completed one, waits for the next start to name it (${shape})`, () => {
+    assert.deepEqual(asked([started('A'), completed('A', null), prompt('', 'two')]), [
+      ['A', '', 'completed'],
+      ['codex-pending-1', 'two', 'in_progress'],
+    ])
+  })
+}
+
+test('#591 a turn first named by its prompt is the open one from there', () => {
+  const { prompt, answer } = MESSAGE_SHAPES['wrapped, keyed']
+  const { turns } = parseCodex([started('A'), completed('A', null), prompt('B', 'two'), answer('B', 'answer B')])
+  assert.deepEqual(turns.map((t) => [String(t.key), t.assistantText]), [['A', undefined], ['B', 'answer B']])
+})
+
+test('#591 a wrapped prompt with an empty id before any start waits for one, as an unkeyed one does', () => {
+  const { prompt } = MESSAGE_SHAPES['wrapped, keyed']
+  assert.deepEqual(asked([prompt('', 'one'), started('A')]), [['A', 'one', 'in_progress']])
+})
+
+test('#591 a wrapped prompt with an empty id joins the open turn, as an unkeyed one does', () => {
+  const { prompt } = MESSAGE_SHAPES['wrapped, keyed']
+  assert.deepEqual(asked([started('A'), prompt('A', 'one'), prompt('', 'two')]), [['A', 'one\n\ntwo', 'in_progress']])
+})
+
+test('#591 a wrapped prompt goes to the turn it names, not the one that is open', () => {
+  const { prompt, answer } = MESSAGE_SHAPES['wrapped, keyed']
+  // A turn not started yet: the open one must not take it, and its own start must find it.
+  assert.deepEqual(asked([started('A'), prompt('A', 'one'), prompt('B', 'two'), started('B'), completed('B', null)]), [
+    ['A', 'one', 'in_progress'],
+    ['B', 'two', 'completed'],
+  ])
+
+  // An earlier turn, running or over. Neither reopens it, and the open turn stays the open one:
+  // what is said next is still B's.
+  for (const over of [[], [completed('A', null)]]) {
+    const records = [started('A'), prompt('A', 'one'), ...over, started('B'), prompt('B', 'two'), prompt('A', 'late'), answer('B', 'answer B')]
+    assert.deepEqual(asked(records), [
+      ['A', 'one\n\nlate', over.length ? 'completed' : 'in_progress'],
+      ['B', 'two', 'in_progress'],
+    ])
+    assert.deepEqual(parseCodex(records).turns.map((t) => t.assistantText), [undefined, 'answer B'])
+  }
+})
+
 test('a task_complete carrying an error is not a completion (#35)', () => {
   // Observed live: Codex returned `usage_limit_exceeded` -- the workspace was out of credits
   // -- and the record still said `task_complete`, because the turn's machinery completed.

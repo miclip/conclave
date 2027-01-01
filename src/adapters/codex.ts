@@ -78,7 +78,10 @@ interface PendingPrompt {
 
 interface TurnState {
   key: TurnKey
+  /** What the turn was opened with, which is what its `turn_start` said. */
   prompt: string
+  /** Every prompt a hook has delivered for it, that one first. See `UserPromptSubmit`. */
+  prompts: string[]
   startedAt: number
   tracker: TurnVerdictTracker
   /** Seq of the last `turn_end` emitted, so a revision can withdraw it by number. */
@@ -229,9 +232,10 @@ const SEND_ALREADY_SENDING =
 /**
  * A `send()` while a turn is still open.
  *
- * Neither CLI accepts input mid-turn, and a send that lands there does not queue -- it ends the
- * run (#117). The relay already waits (`#awaitSendable`), so this refuses a caller that did not,
- * rather than duplicating a guard that was working.
+ * A send made then can join the running turn, as Codex's does (#591), and cannot be relied on to
+ * start one of its own, which is what its caller waits for: #117 is runs that ended that way. The
+ * relay already waits (`#awaitSendable`), so this refuses a caller that did not, rather than
+ * duplicating a guard that was working.
  *
  * It is also what makes the watchdog's per-turn touch correct: exactly one turn is open at a
  * time, so activity belongs to the live turn and nowhere else.
@@ -287,7 +291,7 @@ const LOCATE_TRANSCRIPT_MS = 1_000
 const RECOVERY_POLL_MS = 50
 
 const SEND_TURN_IN_FLIGHT =
-  'a turn is already open on this session; neither CLI accepts input mid-turn, so this send would be spliced into the running turn rather than queued'
+  'a turn is already open on this session; a message sent now can join the running turn instead of starting its own, so this send is refused'
 
 /**
  * How long the deadline's transcript re-check may take before it is abandoned.
@@ -836,19 +840,29 @@ export class CodexPtyHookAdapter implements AgentSession {
 
       case 'UserPromptSubmit': {
         const key = turnKey(String(d.turnKey ?? `unkeyed-${this.#order.length}`))
-        // THE SAME PROMPT DELIVERED TWICE IS ONE PROMPT. The same rule as the Claude adapter's
-        // (#300, #302), for the same reason: the key is the CLI's own `turn_id`, minted once per
-        // submission, so a second hook carrying a known key and the text it was opened with is
-        // the same hook again, not a new turn. Below, this case builds a fresh `TurnState` and
-        // overwrites the open one, so a redelivery would discard the turn's accumulated tools
-        // and re-arm the watchdog as well as emitting a second `turn_start`.
+        const prompt = String(d.payload['prompt'] ?? '')
+        // A KNOWN KEY IS A TURN ALREADY OPENED, and never a new one. Building a fresh `TurnState`
+        // for it would discard the turn's tools, restart its clocks, list it twice in `#order` and
+        // announce a second `turn_start`. It arrives here two ways:
         //
-        // No instance has been observed on Codex -- its hooks are registered once, through the
-        // project sidecar -- so this is the invariant stated, not a measurement. Exact on the
-        // text, so a different prompt under a known key still falls through and is reported.
+        //   the same text again   the same hook redelivered, as on the Claude adapter (#300, #302).
+        //                         Not seen on Codex, whose hooks are registered once.
+        //   different text        a message typed while the turn was working. Codex takes it into
+        //                         that turn, under its `turn_id`. Seen on 0.180.0 (#591).
+        //
+        // The second is not announced: `turn_start` keeps the prompt the turn opened with, which
+        // is what the relay matches a command on. The rollout has both, and so does `snapshot()`.
         const known = this.#turns.get(String(key))
-        if (known && known.prompt === String(d.payload['prompt'] ?? '')) {
+        if (known) {
           if (known.endSeq === undefined) known.tracker.observeHook('UserPromptSubmit', d.payload)
+          if (known.prompts.includes(prompt)) return
+          known.prompts.push(prompt)
+          // It may be ours: a raw command, or the send behind one, that landed in the turn an
+          // earlier command had opened. Only while the turn is open. Nothing typed since it closed
+          // can have joined it, so a hook this late says nothing about the send now waiting.
+          if (this.#openTurnKey === String(key)) {
+            this.#answerPendingSend(key, prompt, this.#takeRawEcho(prompt, String(d.payload['transcript_path'] ?? '')))
+          }
           return
         }
         // The previous turn's ending goes out first, and its `#stopTailing` with it: announced
@@ -858,7 +872,8 @@ export class CodexPtyHookAdapter implements AgentSession {
         tracker.observeHook('UserPromptSubmit', d.payload)
         const turn: TurnState = {
           key,
-          prompt: String(d.payload['prompt'] ?? ''),
+          prompt,
+          prompts: [prompt],
           startedAt: Date.now(),
           tracker,
           endSeq: undefined,
@@ -880,6 +895,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         // The child is now working on this. Nothing but an observed stop closes it again.
         this.#pendingBudget = undefined
         this.#openTurnKey = String(key)
+        this.#openEnding = undefined
         this.#watchdog.arm(String(key), turn)
         // A turn is running: tail the transcript so its narration and tool use exist while
         // they are useful, not in a burst after it ends.
@@ -905,31 +921,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           provisional: false,
           ...(unsolicited ? { unsolicited: true } : {}),
         })
-        // #174: the hook echoes back the prompt the child ACTUALLY took. Comparing it to what
-        // was sent is the one end-to-end check of the transport that does not itself depend on
-        // the pty, the tty queue or the composer behaving. The turn above is already open and
-        // already recorded against the text the child took -- that is what it is working on,
-        // and pretending otherwise would put a lie in the transcript. Only the SEND is refused.
-        //
-        // An unsolicited hook has no pending send and is not a mismatch: the child is allowed
-        // to start turns nobody here asked for, and always was.
-        // #216: the raw echo was taken UNCONDITIONALLY above, before the pending claim was read,
-        // exactly as on the Claude adapter (#207). A command's echo is its own turn whether or not
-        // a send happens to be in flight behind it, and leaving the entry because nothing was
-        // pending would let it suppress a later prompt that genuinely was corrupt.
-        if (pending && !rawEcho) {
-          const corrupted = describePromptMismatch(pending.prompt, turn.prompt)
-          if (!corrupted) {
-            this.#pendingPrompt = undefined
-            pending.resolve(key)
-          } else {
-            // The claim is NOT released here, and that is the point of releasing it in exactly
-            // one place instead: `send()` may cancel this turn and type the message once more,
-            // and the slot is what stops a second caller from sending into the gap while that
-            // is happening. `send()` gives it back on every path out, including this one.
-            pending.reject(new CorruptedPromptError(corrupted, String(key)))
-          }
-        }
+        this.#answerPendingSend(key, turn.prompt, rawEcho)
         return
       }
 
@@ -1002,7 +994,42 @@ export class CodexPtyHookAdapter implements AgentSession {
         for (const t of this.#liveTurns()) {
           this.#apply(t, t.tracker.observeHook('SessionEnd', d.payload), true)
         }
+        this.#replaceOpenEnding()
         return
+      }
+    }
+  }
+
+  /**
+   * Settle the send waiting on a hook, now that one has said what the child took.
+   *
+   * #174: the hook echoes back the prompt the child ACTUALLY took. Comparing it to what
+   * was sent is the one end-to-end check of the transport that does not itself depend on
+   * the pty, the tty queue or the composer behaving. The turn is already open and
+   * already recorded against the text the child took -- that is what it is working on,
+   * and pretending otherwise would put a lie in the transcript. Only the SEND is refused.
+   *
+   * An unsolicited hook has no pending send and is not a mismatch: the child is allowed
+   * to start turns nobody here asked for, and always was.
+   *
+   * #216: callers take the raw echo UNCONDITIONALLY, before the pending claim was read,
+   * exactly as on the Claude adapter (#207). A command's echo is its own turn whether or not
+   * a send happens to be in flight behind it, and leaving the entry because nothing was
+   * pending would let it suppress a later prompt that genuinely was corrupt.
+   */
+  #answerPendingSend(key: TurnKey, prompt: string, rawEcho: boolean): void {
+    const pending = this.#pendingPrompt
+    if (pending && !rawEcho) {
+      const corrupted = describePromptMismatch(pending.prompt, prompt)
+      if (!corrupted) {
+        this.#pendingPrompt = undefined
+        pending.resolve(key)
+      } else {
+        // The claim is NOT released here, and that is the point of releasing it in exactly
+        // one place instead: `send()` may cancel this turn and type the message once more,
+        // and the slot is what stops a second caller from sending into the gap while that
+        // is happening. `send()` gives it back on every path out, including this one.
+        pending.reject(new CorruptedPromptError(corrupted, String(key)))
       }
     }
   }
@@ -1095,9 +1122,8 @@ export class CodexPtyHookAdapter implements AgentSession {
    * this process's conclusion about a turn; transport openness is a fact about the child, and the
    * watchdog is precisely the case where the two disagree. `timed_out` is synthesized from a
    * clock running out with nothing arriving -- it is not evidence that the child stopped, and the
-   * turn it describes may still be editing files. Sending there types a prompt into a composer
-   * that is not accepting input: not queued behind the turn, spliced into it, which is the
-   * failure #117 is about.
+   * turn it describes may still be editing files. A prompt sent there can join that turn
+   * instead of starting one, which is the failure #117 is about.
    *
    * Opened by `UserPromptSubmit` and closed only by one of these:
    *
@@ -1138,7 +1164,10 @@ export class CodexPtyHookAdapter implements AgentSession {
   }
 
   /**
-   * Note that the child has stopped working on `key`, if that is the turn that was open.
+   * Stop holding the transport open for `key`, if that is the turn that was open.
+   *
+   * Every caller but one has seen the child stop. `cancel()` has only typed an ESC, which the child
+   * may have ignored: it closes the transport because nothing else may ever do so.
    *
    * Keyed rather than unconditional: a `Stop` carrying an earlier turn's key is a late signal
    * about a turn already accounted for, and reading it as the end of the turn in flight is how a
@@ -1161,6 +1190,20 @@ export class CodexPtyHookAdapter implements AgentSession {
     return this.#liveTurns().at(-1) ?? this.#allTurns().at(-1)
   }
 
+  /**
+   * The turn whose standing `turn_end` was reported with the transport open.
+   *
+   * At most one, and forgotten when the next turn opens: that `turn_start` already says the child
+   * moved on, and replacing the old ending then would put a `turn_end` for another turn in front of
+   * whoever is waiting on this one.
+   */
+  #openEnding: TurnState | undefined
+
+  /** The transport has closed with no evidence about a turn. Replace an ending that said open. */
+  #replaceOpenEnding(): void {
+    if (this.#openEnding) this.#apply(this.#openEnding, undefined, true)
+  }
+
   #apply(
     turn: TurnState,
     update: VerdictUpdate | undefined,
@@ -1168,7 +1211,19 @@ export class CodexPtyHookAdapter implements AgentSession {
     /** Set by `Stop` alone: hold the `turn_end` for the closing message it announced (#447). */
     drain?: { closing: string | undefined },
   ): void {
-    if (!update) return
+    // Nothing new to claim. But an ending reported with the transport open is withdrawn once the
+    // transport closes, whatever the verdict (#592): `transportOpen` is its own claim, and a reader
+    // left holding it goes on refusing to send. A refused permission is settled while the transport
+    // is open, so it gets here whenever what closes it adds nothing to the verdict.
+    if (!update) {
+      if (this.#openEnding !== turn || this.#openTurnKey !== undefined) return
+      // Not when walking away: that close asserts nothing about the turns, its own kill included.
+      // Here and not in the callers, because the exit's transcript read arrives here too.
+      if (this.#closeMode === 'abandoned') return
+      const verdict = turn.tracker.verdict
+      if (!verdict) return
+      update = { verdict, supersedes: verdict }
+    }
 
     // An ending still being held was decided before this one, and a revision may only withdraw
     // a `turn_end` that consumers have been given.
@@ -1187,10 +1242,14 @@ export class CodexPtyHookAdapter implements AgentSession {
         replaces: [turn.endSeq],
         provenance: [
           {
-            source: 'transcript',
+            source: update.supersedes === update.verdict ? 'transport' : 'transcript',
+            // Closed, and no more than that: `cancel()` closes it on an ESC the child may have
+            // ignored.
             detail:
-              `stronger evidence superseded ${update.supersedes.outcome}` +
-              (update.verdict ? ` with ${update.verdict.outcome}` : ' with no verdict'),
+              update.supersedes === update.verdict
+                ? `the transport is closed for the turn reported ${update.verdict.outcome}`
+                : `stronger evidence superseded ${update.supersedes.outcome}` +
+                  (update.verdict ? ` with ${update.verdict.outcome}` : ' with no verdict'),
           },
           ...(update.verdict?.provenance ?? []),
         ],
@@ -1199,6 +1258,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         provisional: false,
       })
       turn.endSeq = undefined
+      if (this.#openEnding === turn) this.#openEnding = undefined
     }
 
     if (!update.verdict) return
@@ -1209,17 +1269,19 @@ export class CodexPtyHookAdapter implements AgentSession {
       type: 'turn_end',
       verdict: update.verdict,
       synthesized,
-      // Whether the CHILD was seen to stop, which no verdict answers. Read straight off the
+      // Whether the child may still be EXECUTING, which no verdict answers. Read straight off the
       // transport state rather than derived from the outcome: a deadline verdict leaves this
       // true, and the transcript re-check that follows it (`#reconsiderDeadline`) is what can
       // turn it false -- by proving the turn ended, which then emits a fresh `turn_end` with
-      // this absent. See `TurnEndEvent.transportOpen`.
+      // this absent. So does anything else that closes the transport; see `#openEnding`, and
+      // `TurnEndEvent.transportOpen`.
       ...(this.#openTurnKey === String(turn.key) ? { transportOpen: true } : {}),
       turnKey: turn.key,
       seq,
       at: Date.now(),
       provisional: false,
     }
+    if (end.transportOpen) this.#openEnding = turn
     const announce = (): void => {
       // Not when another turn is open: a review can be read as over after the next prompt was
       // taken, and that turn still needs its tail (#586).
@@ -1479,6 +1541,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         true,
       )
     }
+    this.#replaceOpenEnding()
 
     if (!this.#closed) {
       this.#emit({
@@ -1799,7 +1862,11 @@ export class CodexPtyHookAdapter implements AgentSession {
     // not stopped -- nothing here can stop it -- so it lands and commits in its own time, and
     // what it found is banked for the next reader rather than thrown away.
     this.#view?.abandonReads()
-    if (!turn) return undefined
+    if (!turn) {
+      // Settled already, by the deadline this cancellation is the way out of.
+      this.#replaceOpenEnding()
+      return undefined
+    }
     this.#apply(turn, turn.tracker.observeOrchestrator({ sentCancel: true }), true)
     // The child writes turn_aborted asynchronously, so poll rather than reconcile once.
     // Until it lands the verdict rests on our own ESC record (`assumed`); once it does,
@@ -2010,7 +2077,11 @@ export class CodexPtyHookAdapter implements AgentSession {
       const verdict = turn.tracker.verdict
       const merged: TurnRecord = {
         key: turn.key,
-        prompt: turn.prompt || record?.prompt || '',
+        // The rollout's first: it is the child's own account of every prompt the turn was given,
+        // in order and repeats included (#591). `turn.prompt` is only the one that opened it, and
+        // stands in until the rollout has any. `turn.prompts` is for recognising a redelivered
+        // hook and drops repeats, so it is not an account of the turn.
+        prompt: record?.prompt || turn.prompt,
         state: verdict?.outcome ?? record?.state ?? 'in_progress',
         toolCalls: record?.toolCalls ?? [],
       }
@@ -2128,9 +2199,9 @@ export class CodexPtyHookAdapter implements AgentSession {
         // constructs, not a claim about any shipped version. What changed is that the argument
         // no longer rests on a fact about the current binary.
         //
-        // NOT while a turn is in flight, because neither CLI accepts input mid-turn: the command
-        // would be spliced into the turn rather than executed, which is #117 arriving during
-        // cleanup. A seat still working is killed as it always was.
+        // NOT while a turn is in flight, because the command could join that turn as text rather
+        // than be executed, which is #117 arriving during cleanup. A seat still working is killed
+        // as it always was.
         await this.#quitPolitely()
         const exit = await this.#pty.terminate()
         // Anything still live at this point had no verdict from the transcript, and the child is
@@ -2152,6 +2223,9 @@ export class CodexPtyHookAdapter implements AgentSession {
         for (const turn of this.#liveTurns()) {
           this.#apply(turn, turn.tracker.observeProcess({ alive: false, howEnded: exit.reason }), true)
         }
+        // The same exit, for a turn already settled by a deadline.
+        this.#closeTransport(undefined)
+        this.#replaceOpenEnding()
       } else if (mode === 'abandoned') {
         // Through the tracker, never around it. Emitting a verdict the tracker does not
         // hold is precisely what made events() and snapshot() disagree here.

@@ -14,6 +14,11 @@
  * different arrival orders reach an identical final evidence set, and therefore an
  * identical final verdict and provenance. Only the intermediate events differ, which is
  * exactly what a revision is for.
+ *
+ * Two things change separately: what is CLAIMED about a turn, and the evidence for it. `verdict`
+ * always holds the newest of both. An update is returned only for the claim (#592), because that
+ * is what withdraws an ending a consumer has already acted on. So a stream's `turn_end` carries
+ * the evidence as it was when the claim was first made, and `snapshot()` carries all of it.
  */
 
 import type { Verdict } from '../contract/outcome.ts'
@@ -33,14 +38,19 @@ export interface VerdictUpdate {
   supersedes?: Verdict | undefined
 }
 
-function sameVerdict(a: Verdict, b: Verdict): boolean {
+/**
+ * Whether two verdicts claim the same thing, whatever each rests on.
+ *
+ * Not provenance. Closing a session reads `task_complete` for every turn its `Stop` had already
+ * ended, and comparing provenance turned each into a withdrawn and re-issued ending (#592). The
+ * refusal IS part of the claim: it is what the relay offers the operator a decision on (#563).
+ */
+function sameClaim(a: Verdict, b: Verdict): boolean {
   return (
     a.outcome === b.outcome &&
     a.confidence === b.confidence &&
     a.modelRefusal?.code === b.modelRefusal?.code &&
-    a.modelRefusal?.subreason === b.modelRefusal?.subreason &&
-    a.provenance.length === b.provenance.length &&
-    a.provenance.every((p, i) => p.detail === b.provenance[i]!.detail)
+    a.modelRefusal?.subreason === b.modelRefusal?.subreason
   )
 }
 
@@ -56,6 +66,7 @@ export class TurnVerdictTracker {
     return this.#evidence
   }
 
+  /** The standing verdict, on everything observed so far -- including what no update was sent for. */
   get verdict(): Verdict | undefined {
     return this.#verdict
   }
@@ -103,15 +114,7 @@ export class TurnVerdictTracker {
       return { supersedes: previous }
     }
 
-    const next: Verdict = {
-      outcome: got.outcome!,
-      confidence: got.confidence!,
-      provenance: got.provenance!,
-      ...(got.modelRefusal ? { modelRefusal: got.modelRefusal } : {}),
-    }
-    if (previous && sameVerdict(previous, next)) return undefined
-    this.#verdict = next
-    return previous ? { verdict: next, supersedes: previous } : { verdict: next }
+    return this.#hold(got)
   }
 
   observeProcess(patch: Partial<Evidence['process']>): VerdictUpdate | undefined {
@@ -170,21 +173,20 @@ export class TurnVerdictTracker {
     const got = classify(this.#evidence)
     if (got.state === 'in_progress') return undefined
 
+    return this.#hold(got)
+  }
+
+  /** Keep the newest verdict always, and report it only when it claims something new. */
+  #hold(got: Partial<Verdict>): VerdictUpdate | undefined {
+    const previous = this.#verdict
     const next: Verdict = {
       outcome: got.outcome!,
       confidence: got.confidence!,
       provenance: got.provenance!,
       ...(got.modelRefusal ? { modelRefusal: got.modelRefusal } : {}),
     }
-
-    if (!this.#verdict) {
-      this.#verdict = next
-      return { verdict: next }
-    }
-    if (sameVerdict(this.#verdict, next)) return undefined
-
-    const supersedes = this.#verdict
     this.#verdict = next
-    return { verdict: next, supersedes }
+    if (!previous) return { verdict: next }
+    return sameClaim(previous, next) ? undefined : { verdict: next, supersedes: previous }
   }
 }

@@ -197,7 +197,7 @@ test('claude: a deadline on a turn the transcript shows FINISHED is superseded b
 test('claude: a deadline on a turn the transcript shows IN PROGRESS stands, and refuses a send', async (t) => {
   // The other population, and #117's whole subject. The child is mid-work: narration and a tool
   // call on the record, no `stop_reason`. Nothing has observed it stop, so nothing may be typed
-  // at it -- neither CLI accepts input mid-turn, and what lands there is spliced into the turn.
+  // at it: what lands there can join the turn instead of starting one.
   const transcript = scratch(t, 'working.jsonl')
   writeFileSync(transcript, [userRecord('hang please'), workingRecord('still working on it')].join('\n') + '\n')
   const session = await sessionOver(transcript)
