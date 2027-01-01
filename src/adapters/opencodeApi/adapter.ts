@@ -19,18 +19,23 @@
  * correlate wrongly.
  */
 
+import { randomBytes } from 'node:crypto'
+import type { Verdict } from '../../contract/outcome.ts'
 import type { AgentEvent, AgentSession, CloseMode, Guarantees, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnKey } from '../../contract/session.ts'
 import { guaranteesFor, turnKey } from '../../contract/session.ts'
 import { DEFAULT_WATCHDOG_MS, TurnWatchdog } from '../../outcomes/watchdog.ts'
 import { TurnVerdictTracker } from '../../outcomes/tracker.ts'
 import { AsyncQueue } from '../asyncQueue.ts'
-import { OpenCodeClient, OpenCodeApiError } from './client.ts'
+import { OpenCodeClient, OpenCodeApiError, wasRefused } from './client.ts'
 import { startOpenCodeServer, type StartedServer } from './server.ts'
-import { isSeatLiveness, isTurnBoundary, sessionError, sessionOf, translate } from './translate.ts'
+import type { ServerEvent } from './sse.ts'
+import { isAbortError, isSeatLiveness, isTurnBoundary, messageOf, sessionError, sessionOf, translate } from './translate.ts'
 
 interface TurnState {
   key: TurnKey
   prompt: string
+  /** The id its prompt was posted under, which every reply to it quotes as `parentID`. */
+  messageId: string
   startedAt: number
   /**
    * Last time the child produced anything, which is what separates a quiet turn from a stopped
@@ -39,8 +44,23 @@ interface TurnState {
   lastActivityAt?: number
   /** Owns this turn's verdict, so a deadline grades it the way every other adapter's does. */
   tracker: TurnVerdictTracker
-  /** Set when this adapter asked for the turn to stop, so the verdict can say who ended it. */
-  cancelled: boolean
+  /**
+   * How asking for the turn to stop has gone (#597).
+   *
+   * `sent` alone does not make a turn cancelled: the server may reject the abort. `standing` is
+   * set once one was answered, or was not and so may have worked.
+   */
+  abort: { sent: boolean; pending: number; standing: boolean; reported: boolean }
+  /** The session went idle while an abort was unanswered. Graded when the answer is known. */
+  idleHeld: boolean
+  /**
+   * Set when this was sent while an earlier turn's last events could still arrive. See `#leftovers`.
+   *
+   *   unseen    the server has not shown this prompt. Everything else is taken to be the old turn's
+   *   seen      it has, which says nothing of an idle: one names no prompt, so it is not believed
+   *   finished  the reply to this prompt is complete, so an idle now is this turn's
+   */
+  guarded?: 'unseen' | 'seen' | 'finished' | undefined
   /** Whether the child produced anything at all, which is what separates quiet from silent. */
   spoke: boolean
   /**
@@ -49,15 +69,20 @@ interface TurnState {
    * Held on the turn rather than ending it on the spot. `session.error` is followed by
    * `session.idle`, so the ordinary boundary still closes the turn; what this changes is the
    * verdict that boundary produces. Ending on the error itself was the alternative and is
-   * rejected on evidence: only one error has ever been captured, and if a server can report a
-   * failure it then recovers from, ending here would truncate a working turn on the strength of
-   * a guess. If no idle follows, the silence clock reaches it, which is what that clock is for.
+   * rejected: every error captured was followed by an idle, and if a server can report a failure it
+   * then recovers from, ending here would truncate a working turn. If no idle follows, the silence clock reaches it, which is what that clock is for.
    */
   failure?: string | undefined
   /** Streamed text not yet emitted as a message (#219). */
   pending?: string | undefined
   flushTimer?: ReturnType<typeof setTimeout> | undefined
-  ended: boolean
+  /** The ending last reported and not withdrawn. */
+  ending?: { seq: number; verdict: Verdict; transportOpen: boolean } | undefined
+  /**
+   * The server is no longer working on this turn. Not the same as having an ending: a deadline
+   * reports one for a turn that may go on running (#597).
+   */
+  closed: boolean
 }
 
 /**
@@ -68,6 +93,24 @@ interface TurnState {
  * a few hundred messages instead of 46,289.
  */
 const FLUSH_MS = 250
+
+/**
+ * How long `cancel()` waits for the server to answer an abort (#597).
+ *
+ * A busy 1.18.27 server answered in 57 to 312 ms, and in 2.5 s once while it was stalled on
+ * something else. This is over nine times the slowest of those and clears the stall. Giving up early costs
+ * little: the turn stays open, another abort can be sent, and a late idle still ends it.
+ */
+export const CANCEL_ANSWER_MS = 3_000
+
+/**
+ * A message id in the server's own form, which sorts by time: 48 bits of `ms * 4096 + n` in hex,
+ * then 14 characters. It requires the `msg` prefix and answers 400 without it.
+ */
+function newMessageId(): string {
+  const time = (BigInt(Date.now()) * 4096n) & 0xffff_ffff_ffffn
+  return `msg_${time.toString(16).padStart(12, '0')}${randomBytes(7).toString('hex')}`
+}
 
 export interface OpenCodeApiAdapterOptions {
   cwd: string
@@ -129,6 +172,19 @@ export class OpenCodeApiAdapter implements AgentSession {
   #client: OpenCodeClient
   #events = new AsyncQueue<AgentEvent>()
   #turns: TurnState[] = []
+  /** Which turn a message belongs to, for prompts and the replies that name them as parent. */
+  #messages = new Map<string, TurnState>()
+  /**
+   * The last turn may not have sent its last event (#597).
+   *
+   * An abort's second `session.idle` was recorded 1 ms and 49 ms after the next prompt was posted,
+   * and neither idle nor error says which prompt it is about. So a turn sent after one is guarded:
+   * see `TurnState.guarded`. Set after an abort, and after a failure, whose error is repeated after
+   * the idle. Cleared when a turn completes, and not when a prompt is merely refused.
+   */
+  #leftovers = false
+  /** The event stream is gone, so nothing sent now would ever be heard to end. */
+  #deaf = false
   #seq = 0
   #closed = false
   #abort = new AbortController()
@@ -190,18 +246,8 @@ export class OpenCodeApiAdapter implements AgentSession {
     this.#watchdog = new TurnWatchdog<TurnState>(
       watchdogMs ?? DEFAULT_WATCHDOG_MS,
       (turn, update) => {
-        if (!update?.verdict || turn.ended) return
-        turn.ended = true
-        this.#emit({
-          type: 'turn_end',
-          turnKey: turn.key,
-          seq: ++this.#seq,
-          at: Date.now(),
-          provisional: false,
-          verdict: update.verdict,
-          // Nothing from the child said this. The clock did.
-          synthesized: true,
-        })
+        // OPEN: a clock ran out here, and nothing stopped there. The server goes on with the turn.
+        if (update?.verdict) this.#settle(turn, update.verdict, { open: true, synthesized: true })
       },
       idleMs,
     )
@@ -254,7 +300,10 @@ export class OpenCodeApiAdapter implements AgentSession {
   async #follow(): Promise<void> {
     try {
       for await (const e of this.#client.events(this.#abort.signal)) {
+        const mine = sessionOf(e) === this.sessionId
+        if (mine) this.#trackMessage(e)
         const open = this.#openTurn()
+        if (mine && open && this.#isLeftover(e, open)) continue
         const mapped = translate(e, {
           sessionId: this.sessionId,
           ...(open ? { openTurnKey: String(open.key) } : {}),
@@ -284,15 +333,15 @@ export class OpenCodeApiAdapter implements AgentSession {
         // `translate` returns; liveness is a wider set, and conflating them let a turn spent
         // inside one long tool call look silent to a clock whose whole job is telling those
         // apart. Touched without emitting: nothing here is worth putting in front of a reader.
-        if (open && isSeatLiveness(e) && sessionOf(e) === this.sessionId) {
+        if (open && isSeatLiveness(e) && mine) {
           open.lastActivityAt = Date.now()
           this.#watchdog.touch(String(open.key))
         }
         // RECORDED BEFORE THE BOUNDARY IS CHECKED, because the two arrive together and in this
-        // order. A failure noticed after `#endTurn` had already graded the turn would be a note
+        // order. A failure noticed after `#idle` had already graded the turn would be a note
         // attached to a verdict that has stopped being true.
         const failure = sessionError(e)
-        if (failure !== undefined && sessionOf(e) === this.sessionId) {
+        if (failure !== undefined && mine) {
           // The operator hears it as well as the verdict. A run whose seat is misconfigured --
           // a disabled model, an expired key -- is a run someone can fix while it is happening,
           // but only if the reason reaches them rather than only the run report.
@@ -306,14 +355,10 @@ export class OpenCodeApiAdapter implements AgentSession {
             at: Date.now(),
             provisional: false,
           })
-          if (open) open.failure = failure
+          if (open && isAbortError(e) && open.abort.sent) open.abort.reported = true
+          else if (open) open.failure = failure
         }
-        if (isTurnBoundary(e) && open && sessionOf(e) === this.sessionId) {
-          // FLUSHED BEFORE THE ENDING, or a turn's last words arrive after its own `turn_end`
-          // and a reader sees the verdict before the sentence it was reached on.
-          this.#flush(open)
-          this.#endTurn(open)
-        }
+        if (isTurnBoundary(e) && open && mine) this.#idle(open)
       }
     } catch (e) {
       if (this.#closed) return
@@ -329,13 +374,46 @@ export class OpenCodeApiAdapter implements AgentSession {
         provisional: false,
       })
     }
-    // The stream is gone. Any turn still open is unresolved, and says so.
+    // The stream is gone. Any turn still open is unresolved, and says so. OPEN, because the server
+    // may be working on it yet. One already reported keeps its ending: this says nothing new of it.
+    if (this.#closed) return
+    this.#deaf = true
     const open = this.#openTurn()
-    if (open && !this.#closed) this.#endTurn(open, 'transport_lost')
+    if (open && !open.ending) {
+      this.#settle(open, lost('the event stream ended while this turn was open'), { open: true, synthesized: true })
+    }
   }
 
+  /** The turn the server may still be working on, whatever has been reported about it. */
   #openTurn(): TurnState | undefined {
-    return this.#turns.find((t) => !t.ended)
+    return this.#turns.find((t) => !t.closed)
+  }
+
+  /** Learn whose message this is, and how far the server has got with a guarded turn's prompt. */
+  #trackMessage(e: ServerEvent): void {
+    const message = messageOf(e)
+    const turn = message && this.#messages.get(message.parentId ?? message.id)
+    if (!turn) return
+    this.#messages.set(message.id, turn)
+    if (!turn.guarded) return
+    if (turn.guarded === 'unseen') turn.guarded = 'seen'
+    const { finished } = message
+    // A step that called tools is not the end of the reply.
+    if (!finished || (finished.finish === 'tool-calls' && !finished.error)) return
+    turn.guarded = 'finished'
+    // The reply's own account of itself outranks an error that may have been the last turn's.
+    if (finished.aborted && turn.abort.sent) turn.abort.reported = true
+    else turn.failure = finished.error
+  }
+
+  /** Whether this is an earlier turn's, arriving after `open` was sent. See `#leftovers`. */
+  #isLeftover(e: ServerEvent, open: TurnState): boolean {
+    if (open.guarded === 'unseen') return true
+    // Nobody has asked for this one to stop.
+    if (open.guarded && isAbortError(e) && !open.abort.sent) return true
+    const message = messageOf(e)
+    const owner = message && this.#messages.get(message.id)
+    return owner !== undefined && owner !== open
   }
 
   #emit(e: AgentEvent): void {
@@ -389,12 +467,20 @@ export class OpenCodeApiAdapter implements AgentSession {
     })
   }
 
-  #endTurn(turn: TurnState, forced?: 'transport_lost'): void {
-    if (turn.ended) return
-    turn.ended = true
-    // Every path out of a turn passes through here, which is why the disarm belongs here rather
-    // than beside each caller: a clock left armed on a settled turn fires a second verdict for it.
-    this.#watchdog.disarm(String(turn.key))
+  /** The server says the session stopped working. */
+  #idle(turn: TurnState): void {
+    // Not believed while it may be an earlier turn's, unless something of this turn's says it is
+    // over: its reply, an error, or its own abort. An error is enough because a prompt that fails
+    // at once never gets a reply. What this cannot see is a turn that stops after a tool step with
+    // neither. That one is left to its deadline, and `cancel()` frees the seat.
+    if (turn.guarded && turn.guarded !== 'finished' && turn.failure === undefined && !turn.abort.reported) return
+    // An abort is out and nothing yet says it is what ended this. The turn may have finished by
+    // itself and the abort be rejected, so `cancel()` grades it when it has its answer.
+    if (turn.abort.pending > 0 && !turn.abort.reported) {
+      turn.idleHeld = true
+      return
+    }
+    const cancelled = turn.abort.standing || turn.abort.reported
     // A REPORTED FAILURE OUTRANKS THE BOUNDARY (#224). `session.idle` says the session stopped
     // working, which is true of a turn that failed as much as of one that succeeded, and reading
     // it as `completed` put `proven` -- the strongest grade the ladder has -- on a 401.
@@ -403,47 +489,102 @@ export class OpenCodeApiAdapter implements AgentSession {
     // none and inventing one here would put a value in run reports that nothing else grades.
     // Its definition is "there is evidence the turn ended, but not why"; the why is not lost, it
     // is in the provenance, where the server's own words are quoted rather than summarised.
-    const outcome = forced ?? (turn.cancelled ? 'cancelled' : turn.failure ? 'unknown_abnormal_end' : 'completed')
+    const outcome = cancelled ? 'cancelled' : turn.failure ? 'unknown_abnormal_end' : 'completed'
+    this.#leftovers = cancelled || turn.failure !== undefined
+    this.#settle(
+      turn,
+      {
+        outcome,
+        // PROVEN for the ordinary case: `session.idle` is the server saying the session stopped
+        // working, which is a statement about this turn rather than an inference from a process
+        // going away. PROVEN for a reported failure too, and that is not a contradiction:
+        // confidence is how sure we are of the OUTCOME, and a server that names its own error is
+        // the most direct evidence available that the turn did not do the work.
+        confidence: 'proven',
+        provenance: [
+          ...(cancelled ? [{ source: 'orchestrator' as const, detail: 'sent an abort' }] : []),
+          { source: 'hook', detail: !cancelled && turn.failure ? `session.error: ${turn.failure}` : 'session.idle' },
+        ],
+      },
+      { open: false, synthesized: false },
+    )
+  }
+
+  /**
+   * Report how a turn ended, withdrawing what was reported before if that claimed something else.
+   *
+   * The pty adapters' contract (#592). `transportOpen` is part of the claim, because a reader left
+   * holding it goes on refusing to send; provenance is not, and more of it is not announced.
+   */
+  #settle(turn: TurnState, verdict: Verdict, { open, synthesized }: { open: boolean; synthesized: boolean }): void {
+    if (turn.closed) return
+    const before = turn.ending
+    const same = before?.verdict.outcome === verdict.outcome && before.verdict.confidence === verdict.confidence
+
+    // FLUSHED BEFORE THE ENDING, or a turn's last words arrive after its own `turn_end` and a
+    // reader sees the verdict before the sentence it was reached on.
+    this.#flush(turn)
+    // A clock left armed on a settled turn fires a second verdict for it.
+    this.#watchdog.forget(String(turn.key))
+    if (before) {
+      this.#emit({
+        type: 'revision',
+        reason: 'late_signal',
+        replaces: [before.seq],
+        provenance: [
+          {
+            source: 'transport',
+            detail: same
+              ? `the transport is closed for the turn reported ${verdict.outcome}`
+              : `stronger evidence superseded ${before.verdict.outcome} with ${verdict.outcome}`,
+          },
+          ...verdict.provenance,
+        ],
+        seq: ++this.#seq,
+        at: Date.now(),
+        provisional: false,
+      })
+    }
+    const seq = ++this.#seq
+    turn.ending = { seq, verdict, transportOpen: open }
+    turn.closed = !open
     this.#emit({
       type: 'turn_end',
       turnKey: turn.key,
-      seq: ++this.#seq,
+      seq,
       at: Date.now(),
       provisional: false,
-      // PROVEN for the ordinary case: `session.idle` is the server saying the session stopped
-      // working, which is a statement about this turn rather than an inference from a process
-      // going away. `transport_lost` is uncertain by construction -- the turn may well have
-      // finished after we stopped listening.
-      verdict: {
-        outcome,
-        // PROVEN for a reported failure too, and that is not a contradiction: confidence is how
-        // sure we are of the OUTCOME, and a server that names its own error is the most direct
-        // evidence available that the turn did not do the work.
-        confidence: forced ? 'uncertain' : 'proven',
-        provenance: [
-          forced
-            ? { source: 'transport', detail: 'the event stream ended while this turn was open' }
-            : turn.failure
-              ? { source: 'hook', detail: `session.error: ${turn.failure}` }
-              : { source: 'hook', detail: 'session.idle' },
-        ],
-      },
-      synthesized: forced !== undefined,
+      verdict,
+      synthesized,
+      ...(open ? { transportOpen: true } : {}),
     })
   }
 
   async send(message: string, _provenance: SendProvenance, budget?: TurnBudget): Promise<TurnKey> {
     if (this.#state !== 'running') throw new Error(`session is ${this.#state}; it is not accepting work`)
     const open = this.#openTurn()
-    // The same refusal the pty adapters make. A second prompt into a session already working is
-    // not queued by the server, and pretending it opened a turn would attribute the first turn's
-    // events to the second.
+    // The same refusal the pty adapters make. The server would not: it answers 204 to a prompt for
+    // a session already working, and folds it into the same busy period, where one idle ends both
+    // and nothing says whose work it was (#597).
+    if (this.#deaf) {
+      throw new Error(
+        `the event stream from the server has ended, so this session cannot hear a turn finish` +
+          `${open ? ', and the earlier turn may still be running on the server' : ''}; close() it`,
+      )
+    }
+    if (open?.ending) {
+      throw new Error(
+        `the earlier turn was reported ${open.ending.verdict.outcome} but may still be running on the server, ` +
+          `so nothing was sent; cancel() it, or close() the session`,
+      )
+    }
     if (open) throw new Error('a turn is already in flight on this session')
 
     const key = turnKey(`${this.sessionId}-turn-${this.#turns.length}`)
     const turn: TurnState = {
       key,
       prompt: message,
+      messageId: newMessageId(),
       startedAt: Date.now(),
       tracker: new TurnVerdictTracker({
         agent: this.agent,
@@ -451,13 +592,16 @@ export class OpenCodeApiAdapter implements AgentSession {
         // The budget that will actually fire (#193).
         watchdogSeconds: (budget?.absoluteMs ?? this.#watchdogMs ?? DEFAULT_WATCHDOG_MS) / 1000,
       }),
-      cancelled: false,
+      abort: { sent: false, pending: 0, standing: false, reported: false },
+      idleHeld: false,
+      ...(this.#leftovers ? { guarded: 'unseen' as const } : {}),
       spoke: false,
-      ended: false,
+      closed: false,
       // This turn's own absolute budget, when one was asked for (#193).
       ...(budget === undefined ? {} : { absoluteMs: budget.absoluteMs }),
     }
     this.#turns.push(turn)
+    this.#messages.set(turn.messageId, turn)
     // Announced BEFORE the POST, so a prompt the server refuses still has a turn to attach the
     // failure to rather than an error belonging to nothing.
     this.#emit({ type: 'turn_start', prompt: message, turnKey: key, seq: ++this.#seq, at: turn.startedAt, provisional: false })
@@ -466,9 +610,14 @@ export class OpenCodeApiAdapter implements AgentSession {
     // hearing back is the one the clock exists to cover.
     this.#watchdog.arm(String(key), turn)
     try {
-      await this.#client.promptAsync(this.sessionId, message, this.#model)
+      await this.#client.promptAsync(this.sessionId, message, this.#model, turn.messageId)
     } catch (e) {
-      this.#endTurn(turn, 'transport_lost')
+      // A refusal is the server saying the prompt never ran. Anything else, and it may be running:
+      // the prompt can have arrived and only the answer been lost.
+      const refused = wasRefused(e)
+      if (refused || !turn.ending) {
+        this.#settle(turn, lost(e instanceof Error ? e.message : String(e)), { open: !refused, synthesized: true })
+      }
       throw e
     }
     return key
@@ -480,13 +629,74 @@ export class OpenCodeApiAdapter implements AgentSession {
     await this.#client.command(this.sessionId, text)
   }
 
+  /**
+   * Ask the server to stop the turn. Nothing is killed, and the session survives it.
+   *
+   * Returns within `CANCEL_ANSWER_MS`, and reports only what was learned (#597):
+   *
+   *   confirmed   the turn is `cancelled`, and the session can be used again
+   *   rejected    by an HTTP error or a `false`. Throws, and the turn is as it was: if it finishes,
+   *               it is `completed`
+   *   no answer   or none that says. The turn stays open, since the abort may have been lost or may
+   *               have worked. Calling this again sends another. The server is not stopped for it:
+   *               that would throw away the session's context over one lost answer, and `close()` is
+   *               the caller's to decide
+   */
   async cancel(): Promise<TurnKey | undefined> {
     const turn = this.#openTurn()
     if (!turn) return undefined
-    turn.cancelled = true
-    // Nothing is killed. The server stops the turn and the session survives it, which is what
-    // makes cancellation attributable here rather than inferred from a signal.
-    await this.#client.abort(this.sessionId)
+    turn.abort.sent = true
+    turn.abort.pending += 1
+    let failed: unknown
+    let rejected = false
+    try {
+      rejected = !(await this.#client.abort(this.sessionId, CANCEL_ANSWER_MS))
+      if (rejected) failed = new Error('the server answered that it did not abort the turn')
+    } catch (e) {
+      failed = e
+      rejected = wasRefused(e)
+    }
+    turn.abort.pending -= 1
+    // Settled while this waited, by the server's own account of the abort.
+    if (turn.closed) return turn.key
+
+    if (!rejected) turn.abort.standing = true
+    if (turn.idleHeld) {
+      // Held again by `#idle` if another abort is still out.
+      turn.idleHeld = false
+      this.#idle(turn)
+    }
+    if (rejected) throw failed
+    if (turn.closed) return turn.key
+
+    if (failed === undefined) {
+      // The answer comes after the work has stopped: in every recording the session's idle was
+      // already on the stream.
+      this.#leftovers = true
+      this.#settle(
+        turn,
+        { outcome: 'cancelled', confidence: 'proven', provenance: [{ source: 'transport', detail: 'the server answered the abort' }] },
+        { open: false, synthesized: false },
+      )
+      return turn.key
+    }
+    const unanswered = `the abort was not confirmed (${failed instanceof Error ? failed.message : String(failed)}); the turn may still be running on the server`
+    this.#emit({ type: 'error', message: unanswered, fatal: false, seq: ++this.#seq, at: Date.now(), provisional: false })
+    // A turn already reported keeps that ending: nothing was learned that would withdraw it.
+    if (!turn.ending) {
+      this.#settle(
+        turn,
+        {
+          outcome: 'cancelled',
+          confidence: 'assumed',
+          provenance: [
+            { source: 'orchestrator', detail: 'sent an abort' },
+            { source: 'transport', detail: unanswered, caveat: true },
+          ],
+        },
+        { open: true, synthesized: true },
+      )
+    }
     return turn.key
   }
 
@@ -534,7 +744,8 @@ export class OpenCodeApiAdapter implements AgentSession {
       turns: this.#turns.map((t) => ({
         key: t.key,
         prompt: t.prompt,
-        state: t.ended ? ('completed' as const) : ('in_progress' as const),
+        state: t.ending?.verdict.outcome ?? ('in_progress' as const),
+        ...(t.ending ? { confidence: t.ending.verdict.confidence, provenance: t.ending.verdict.provenance } : {}),
         toolCalls: [],
       })),
     }
@@ -556,7 +767,20 @@ export class OpenCodeApiAdapter implements AgentSession {
     // The follow loop is awaited before the server goes, so a `session.idle` already on the wire
     // is read rather than lost to the teardown that was about to happen anyway.
     await Promise.race([this.#following, new Promise((r) => setTimeout(r, 2_000).unref?.())])
-    if (mode !== 'abandoned') await this.#server.stop()
+    if (mode !== 'abandoned') {
+      await this.#server.stop()
+      // The server is gone, so a turn reported while it might still be running is not any more.
+      // Same verdict: this says nothing of how it went. An abandoned close claims nothing.
+      const open = this.#openTurn()
+      if (open?.ending) this.#settle(open, open.ending.verdict, { open: false, synthesized: true })
+    }
     this.#events.close()
   }
 }
+
+/** A turn nothing will be heard about. Uncertain by construction: it may well have finished. */
+const lost = (detail: string): Verdict => ({
+  outcome: 'transport_lost',
+  confidence: 'uncertain',
+  provenance: [{ source: 'transport', detail }],
+})

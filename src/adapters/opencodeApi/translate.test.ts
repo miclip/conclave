@@ -13,7 +13,7 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
 import type { ServerEvent } from './sse.ts'
-import { isTransportLiveness, isTurnBoundary, sessionError, sessionOf, textDelta, translate } from './translate.ts'
+import { isAbortError, isTransportLiveness, isTurnBoundary, sessionError, sessionOf, textDelta, translate } from './translate.ts'
 
 const ctx = (over: Partial<Parameters<typeof translate>[1]> = {}) => ({
   sessionId: 'ses_ours',
@@ -135,4 +135,11 @@ test('#224 nothing but a session.error is read as one', () => {
   for (const type of ['session.idle', 'message.part.delta', 'server.heartbeat', 'session.status']) {
     assert.equal(sessionError({ id: 'e', type, properties: { sessionID: 'ses_x' } }), undefined, type)
   }
+})
+
+test('#597 only a session error named for an abort is one', () => {
+  const error = { name: 'MessageAbortedError', data: { message: 'Aborted' } }
+  assert.equal(isAbortError({ type: 'session.error', properties: { error } }), true)
+  assert.equal(isAbortError({ type: 'session.error', properties: { error: { name: 'APIError' } } }), false)
+  assert.equal(isAbortError({ type: 'session.updated', properties: { error } }), false)
 })

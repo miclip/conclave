@@ -100,12 +100,70 @@ export function isSeatLiveness(e: ServerEvent): boolean {
 /**
  * Whether this event means the seat finished the turn it was given.
  *
- * `session.idle` is the one observed terminal signal: it arrived once, last, after the deltas.
- * It says the SESSION is idle rather than "this turn succeeded", which is why the adapter
- * grades the outcome from what it saw rather than treating this as a verdict.
+ * `session.idle` is the one observed terminal signal. It says the SESSION is idle rather than
+ * "this turn succeeded", which is why the adapter grades the outcome from what it saw rather than
+ * treating this as a verdict.
+ *
+ * It names no message, and there is not always one per prompt (#597, probed on 1.18.27). Two
+ * prompts in one busy period share one. An abort sends one and usually a second, which can arrive
+ * after the next prompt has been posted.
  */
 export function isTurnBoundary(e: ServerEvent): boolean {
   return e.type === 'session.idle'
+}
+
+export interface MessageRef {
+  id: string
+  /** The prompt this replies to, when it is a reply. */
+  parentId?: string | undefined
+  /**
+   * Set once it is complete: how it ended, in the server's word, or what went wrong.
+   *
+   * `tool-calls` is a step, with another message to follow. Anything else is the last of a reply.
+   */
+  finished?: { finish?: string | undefined; error?: string | undefined; aborted: boolean } | undefined
+}
+
+/**
+ * The message an event is about.
+ *
+ * Only `message.updated` carries `parentID`. Parts and deltas name just the message, and
+ * `session.*` events name neither.
+ */
+export function messageOf(e: ServerEvent): MessageRef | undefined {
+  const p = e.properties ?? {}
+  if (e.type !== 'message.updated') {
+    const id = str(p['messageID']) ?? str(rec(p['part'])['messageID'])
+    return id === undefined ? undefined : { id }
+  }
+  const info = rec(p['info'])
+  const id = str(info['id'])
+  if (id === undefined) return undefined
+  const error = info['error']
+  return {
+    id,
+    parentId: str(info['parentID']),
+    ...(typeof rec(info['time'])['completed'] === 'number'
+      ? {
+          finished: {
+            finish: str(info['finish']),
+            error: error === undefined || error === null ? undefined : describeError(error),
+            aborted: rec(error)['name'] === ABORTED,
+          },
+        }
+      : {}),
+  }
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+const rec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {})
+
+/** What 1.18.27 calls the error of a turn that was aborted, on the session and on the message. */
+const ABORTED = 'MessageAbortedError'
+
+/** Whether this is a turn being reported as aborted. */
+export function isAbortError(e: ServerEvent): boolean {
+  return e.type === 'session.error' && rec((e.properties ?? {})['error'])['name'] === ABORTED
 }
 
 /**
@@ -122,19 +180,23 @@ export function isTurnBoundary(e: ServerEvent): boolean {
  *                    "statusCode":401,"isRetryable":false}}}
  *     session.idle
  *
- * The shape is read defensively because only that one error has been seen: any of the three
- * fields may be missing on a failure of a different kind, and a translator that threw or
- * returned nothing when a field was absent would restore the silence this exists to end. The
- * fallback is the event's own JSON -- unhelpful to read, but never a lie about what happened.
+ * Two others have been seen since, `UnknownError` and `MessageAbortedError`, both with a message
+ * and no status. The shape is still read defensively: a translator that threw or returned nothing
+ * for a field it did not find would restore the silence this exists to end. The fallback is the
+ * event's own JSON -- unhelpful to read, but never a lie about what happened.
  */
 export function sessionError(e: ServerEvent): string | undefined {
   if (e.type !== 'session.error') return undefined
   const err = (e.properties ?? {})['error']
   if (typeof err !== 'object' || err === null) return `session.error: ${JSON.stringify(e.properties ?? {})}`
-  const rec = err as Record<string, unknown>
-  const data = typeof rec['data'] === 'object' && rec['data'] !== null ? (rec['data'] as Record<string, unknown>) : {}
-  const name = typeof rec['name'] === 'string' ? rec['name'] : 'error'
-  const message = typeof data['message'] === 'string' ? data['message'] : undefined
+  return describeError(err)
+}
+
+/** An error as the server reports it, on a session or on a message. */
+function describeError(err: unknown): string {
+  const data = rec(rec(err)['data'])
+  const name = str(rec(err)['name']) ?? 'error'
+  const message = str(data['message'])
   const status = typeof data['statusCode'] === 'number' ? data['statusCode'] : undefined
   if (message === undefined) return `session.error: ${name}: ${JSON.stringify(err)}`
   return status === undefined ? `${name}: ${message}` : `${name}: ${message} (${status})`

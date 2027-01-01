@@ -26,12 +26,14 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { AsyncQueue } from '../adapters/asyncQueue.ts'
+import { OpenCodeApiAdapter } from '../adapters/opencodeApi/adapter.ts'
+import { fakeOpenCode } from '../adapters/opencodeApi/fakeServer.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import type { ChildLiveness } from '../outcomes/liveness.ts'
 import type {
@@ -289,7 +291,7 @@ class TurnSession implements AgentSession {
   }
 }
 
-function registryWith(sessions: Record<string, TurnSession>): AgentRegistry {
+function registryWith(sessions: Record<string, AgentSession>): AgentRegistry {
   const r = new AgentRegistry()
   for (const [agent, session] of Object.entries(sessions)) {
     r.register({
@@ -374,7 +376,7 @@ const IMPL_REPLIES = ['ack', 'Did the work.', 'Did that too.', 'NONE']
 
 async function twoParty(
   repo: string,
-  impl: TurnSession,
+  impl: AgentSession,
   advisor: TurnSession,
   opts: { sendPreconditionMs?: number; liveness?: (pid: number) => Promise<ChildLiveness> } = {},
 ): Promise<Relay> {
@@ -727,6 +729,61 @@ test('a turn the watchdog timed out is still a live turn, so the next dispatch n
       notes.some((t) => /timed_out/.test(t)),
       `the note must name the deadline as the reason the turn reads as open:\n${notes.join('\n')}`,
     )
+  } finally {
+    await relay.stop()
+  }
+})
+
+test('#597 a real OpenCode seat whose abort is never answered ends the run peer_busy, and its server is stopped', async (t) => {
+  // The adapter leaves that turn open on purpose, so this path is all that bounds the seat.
+  const fake = fakeOpenCode()
+  const port = await fake.port
+  // Ignores SIGTERM, as servers of 1.18.27 were seen to.
+  const script = `process.on('SIGTERM', () => {}); console.log('listening on http://127.0.0.1:${port}'); setInterval(() => {}, 1000)`
+  let server: ChildProcess | undefined
+  t.after(async () => {
+    server?.kill('SIGKILL')
+    await fake.close()
+  })
+  const impl = await OpenCodeApiAdapter.start({
+    cwd: '/tmp',
+    role: 'implementer',
+    idleMs: 300,
+    spawnFn: () => (server = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })),
+  })
+  const exited = new Promise<NodeJS.Signals | null>((r) => server!.once('exit', (_code, signal) => r(signal)))
+  let prompts = 0
+  fake.hooks.onPost = (route, res) => {
+    if (route === 'abort') return true
+    if (route !== 'prompt_async') return false
+    res.writeHead(204).end()
+    // Answers its briefing, and then nothing it is asked.
+    if (++prompts === 1) {
+      const sessionID = impl.sessionId
+      fake.push({ type: 'message.part.delta', properties: { sessionID, delta: 'ack' } })
+      fake.push({ type: 'session.idle', properties: { sessionID } })
+    }
+    return true
+  }
+  const advisor = new TurnSession('advisor', 'advisor-1', [...ADVISOR_REPLIES])
+  const relay = await twoParty(tempRepo(t), impl, advisor, { sendPreconditionMs: 400 })
+  try {
+    const run = relay.start('Keep the work moving.')
+    const pause = await run.untilPause()
+    assert.match(pause?.detail ?? 'no pause', /timed_out/, 'precondition: the deadline stopped the run')
+
+    const from = Date.now()
+    await run.continue()
+    const outcome = await run.result()
+    const took = Date.now() - from
+
+    assert.equal(outcome.reason, 'peer_busy', JSON.stringify(outcome))
+    assert.equal(prompts, 2, 'nothing was sent into the open turn')
+    assert.equal(fake.posted.filter((p) => p.endsWith('/abort')).length, 1, 'it was asked to stop')
+    assert.equal(impl.state, 'terminated', 'and closed when it did not answer')
+    assert.equal(await exited, 'SIGKILL', 'which really stops the server')
+    // 400 ms of waiting, the cancel's 3 s, and a close of 2 s for the server to leave by itself.
+    assert.ok(took < 9_000, `took ${took} ms`)
   } finally {
     await relay.stop()
   }

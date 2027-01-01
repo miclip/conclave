@@ -9,7 +9,7 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { OpenCodeApiError, OpenCodeClient } from './client.ts'
+import { OpenCodeApiError, OpenCodeClient, wasRefused } from './client.ts'
 
 interface Call {
   url: string
@@ -95,14 +95,14 @@ test('a command is a POST, not something typed at a composer', async () => {
 test('a session id with a slash in it cannot escape its route', async () => {
   // Ids come from the server, but a route built by concatenation is one bad id from addressing
   // a different endpoint entirely.
-  const { calls, fetch } = stub(() => ({ status: 200 }))
-  await client(fetch).abort('ses/../danger')
+  const { calls, fetch } = stub(() => ({ status: 200, body: 'true' }))
+  await client(fetch).abort('ses/../danger', 1_000)
   assert.equal(calls[0]?.url, 'http://127.0.0.1:4599/session/ses%2F..%2Fdanger/abort')
 })
 
 test('a base URL with a trailing slash does not produce a doubled one', async () => {
-  const { calls, fetch } = stub(() => ({ status: 200 }))
-  await client(fetch).abort('ses_a')
+  const { calls, fetch } = stub(() => ({ status: 200, body: 'true' }))
+  await client(fetch).abort('ses_a', 1_000)
 
   // ASSERTED POSITIVELY, and that is the fix rather than a tidy-up. This read
   // `assert.ok(!calls[0]?.url.includes('//session'))`, which passes when NO request was made at
@@ -124,16 +124,16 @@ test('the password travels when there is one, and nothing invented when there is
   // `opencode:<password>` answers 200; `anything:<password>`, `x:<password>` and an empty
   // username all answer 401. This was `Bearer` first, which 401s -- and the error was invisible
   // on 1.18.15, which did not enforce the password at all and answered regardless.
-  const withPw = stub(() => ({ status: 200 }))
-  await client(withPw.fetch, 's3cret').abort('ses_a')
+  const withPw = stub(() => ({ status: 200, body: 'true' }))
+  await client(withPw.fetch, 's3cret').abort('ses_a', 1_000)
   assert.equal(
     withPw.calls[0]?.headers['authorization'],
     `Basic ${Buffer.from('opencode:s3cret').toString('base64')}`,
     'the scheme and the username are both part of what the server checks',
   )
 
-  const without = stub(() => ({ status: 200 }))
-  await client(without.fetch).abort('ses_a')
+  const without = stub(() => ({ status: 200, body: 'true' }))
+  await client(without.fetch).abort('ses_a', 1_000)
   assert.equal(without.calls[0]?.headers['authorization'], undefined)
 })
 
@@ -168,8 +168,26 @@ test('a created session with no id is refused rather than used', async () => {
 })
 
 test('an empty 200 body is success, not a parse failure', async () => {
-  // `abort` and `command` answer with nothing. Treating that as malformed would fail every
-  // successful call to them.
+  // `prompt_async` answers 204 with nothing. Treating that as malformed would fail every
+  // successful call to it.
   const { fetch } = stub(() => ({ status: 200, body: '' }))
-  await client(fetch).abort('ses_a')
+  await client(fetch).promptAsync('ses_a', 'go')
+})
+
+test('#597 only `true` from an abort is a confirmation', async () => {
+  const answering = (body: string) => client(stub(() => ({ status: 200, body })).fetch).abort('ses_a', 1_000)
+  assert.equal(await answering('true'), true)
+  assert.equal(await answering('false'), false)
+  for (const body of ['', 'null', '{}', 'stopped']) {
+    await assert.rejects(() => answering(body), (e: unknown) => !wasRefused(e), `${JSON.stringify(body)} says neither`)
+  }
+})
+
+test('#597 an answer cut off while being read is not an answer', async () => {
+  // Any route: a 200 whose body broke used to read as an empty one, which is success.
+  const fetch = (async () =>
+    new Response(new ReadableStream({ start: (c) => c.error(new Error('terminated')) }), { status: 200 })) as unknown as typeof globalThis.fetch
+  for (const call of [() => client(fetch).abort('ses_a', 1_000), () => client(fetch).promptAsync('ses_a', 'go')]) {
+    await assert.rejects(call, (e: unknown) => e instanceof OpenCodeApiError && e.kind === 'unreachable')
+  }
 })
