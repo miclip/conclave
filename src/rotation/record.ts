@@ -23,7 +23,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
+import { describeStalled, describeUncontained, endingOf, MAX_CHECK_BUFFER, type CheckEnding } from '../process/checkEnding.ts'
 import { runInGroup } from '../process/groupRunner.ts'
 
 /**
@@ -245,6 +245,8 @@ function describeEnding(e: CheckEnding | undefined): string {
       return `was stopped for printing more than ${e.limitBytes} bytes`
     case 'not_launched':
       return `could not be launched (${e.message})`
+    case 'runner_stalled':
+      return describeStalled(e)
     case 'not_contained':
       return `${describeEnding(e.ended)} but ${describeUncontained(e)}`
   }

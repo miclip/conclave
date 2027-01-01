@@ -380,7 +380,8 @@ the run, and it is per command rather than a total, so adding a second check doe
 the first. An unusable value is refused at launch, because `0` would mean no limit at all and
 anything else would surface only once there was work waiting to be verified. The limit is printed
 at launch whether or not it was set, because the run that needs the flag is the one whose
-operator did not know there was a limit.
+operator did not know there was a limit. The process that enforces the limit is bounded as well,
+so a check whose runner stalls ends `runner_stalled` instead of holding the run (#587).
 
 Three more flags exist for reproducing a fault rather than for ordinary use. `--settle` widens
 how long a turn's transcript is given to catch up with the hook that ended it, and `--salvage`

@@ -217,6 +217,21 @@ const NOT_EXITS = [
   { name: 'a launch failure', check: ended({ kind: 'not_launched', message: 'ENOENT' }, null), says: 'could not be launched (ENOENT)' },
   { name: 'an output overflow', check: ended({ kind: 'output_overflow', limitBytes: 9 }, null), says: 'was stopped for printing more than 9 bytes' },
   {
+    name: 'a runner that stalled before the check started',
+    check: ended({ kind: 'runner_stalled', phase: 'startup', limitMs: 9 }, null),
+    says: 'has no result because its runner stalled: it did not report within 9 ms that the check had started, and was killed',
+  },
+  {
+    name: 'a runner that stalled after the check started',
+    check: ended({ kind: 'runner_stalled', phase: 'check', limitMs: 9 }, null),
+    says: 'has no result because its runner stalled: it did not report within 9 ms of the check starting how it ended, and was killed',
+  },
+  {
+    name: 'a runner that died before naming its group',
+    check: ended({ kind: 'not_contained', ended: { kind: 'signalled', signal: 'SIGKILL' }, survivors: [], verifyError: 'no name' }, null),
+    says: 'was killed by SIGKILL but could not confirm that its process group ended (no name)',
+  },
+  {
     name: 'a pass that was not contained',
     check: ended({ kind: 'not_contained', ended: { kind: 'exited', code: 0 }, pgid: 7, survivors: [8, 9] }, 0),
     says: 'exited 0 but left process group 7 running after SIGKILL (surviving pids: 8, 9)',
