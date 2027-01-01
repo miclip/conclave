@@ -275,6 +275,21 @@ function onComposerSubmit(handler) {
 `
 
 /**
+ * What Codex's boot waits for (#601): its composer, with the cursor in it. The box as 0.180.0 draws
+ * it, without its footer. JavaScript source, for a stand-in that has an `agent`; Claude's boot
+ * waits for a hook instead, and its composer is drawn by `COMPOSER_JS` at the first keystroke.
+ */
+export const CODEX_BOOT_JS = `
+function drawCodexComposer() {
+  if (agent !== 'codex') return
+  const rule = '\\u2500'.repeat(process.stdout.columns || 80)
+  process.stdout.write(
+    '\\x1b[?25l\\x1b[2J\\x1b[H' + rule + '\\r\\n\\u203a \\x1b[2mAsk Codex to do anything\\x1b[22m\\r\\n' + rule + '\\x1b[2;3H\\x1b[?25h'
+  )
+}
+`
+
+/**
  * Stands in for `claude` / `codex` on PATH. Extensionless and shebanged, so Node runs it
  * as CJS -- `require` works in it and `import` does not, which is why the few things it needs
  * from the standard library are required rather than imported. The header used to claim it used
@@ -361,17 +376,22 @@ function post(event, extra) {
 // InputQueue.submit() frames its payloads with. COMPOSER_JS implements the other half.
 //
 // ORCH_FAKE_LATE_MARKER: a child that reports SessionStart but has NOT negotiated an interactive
-// terminal (#511). Set to "never", it writes no marker at all and stays alive. Set to a number of
-// milliseconds, it writes the marker that long after starting, so a test can put the negotiation
-// after boot's deadline and ask whether the seat recovers. Any other value is treated as "never"
+// terminal (#511), and on Codex has drawn no composer either. Set to "never", it writes no marker
+// at all and stays alive. Set to a number of milliseconds, it writes the marker that long after
+// starting, so a test can put the negotiation after boot's deadline and ask whether the seat recovers. Any other value is treated as "never"
 // rather than guessed at.
 const lateMarker = process.env.ORCH_FAKE_LATE_MARKER
 if (lateMarker === undefined || lateMarker === '') {
   process.stdout.write('\\x1b[?2004h')
+  drawCodexComposer()
 } else if (Number(lateMarker) > 0) {
-  setTimeout(function () { process.stdout.write('\\x1b[?2004h') }, Number(lateMarker))
+  setTimeout(function () {
+    process.stdout.write('\\x1b[?2004h')
+    drawCodexComposer()
+  }, Number(lateMarker))
 }
 ${COMPOSER_JS}
+${CODEX_BOOT_JS}
 let turns = 0
 // ORCH_FAKE_DEFER_SLASH: a slash command's prompt hook that lands LATE -- after the next real
 // prompt has been typed (#207). Observed in the live run that first issued one: the command was

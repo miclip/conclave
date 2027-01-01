@@ -407,7 +407,7 @@ Commands:
                                    lost -- because the alternative is ending the run holding
                                    no account of work already on disk.
                                    --ready-timeout SECONDS is how long a seat may take to
-                                   report SessionStart before the adapter gives up. Default 60.
+                                   report SessionStart, or Codex to show its composer. Default 60.
                                    Raise it on a cold CI runner: a freshly installed CLI comes
                                    up in onboarding and the first hook is well past a minute
                                    --turn-timeout SECONDS bounds one turn, and what that

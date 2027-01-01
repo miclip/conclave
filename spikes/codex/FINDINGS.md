@@ -90,6 +90,11 @@ Timing across two runs: interactive at 2.5s and 3.7s, with input accepted 3ms an
 later respectively. So for Codex, readiness and input-acceptance are effectively the same
 moment, and both are determined by the TUI negotiating raw mode — not by any hook.
 
+*Since superseded (#601, 0.180.0, 2027-01-01):* raw mode is necessary and not sufficient. A
+signed-out Codex negotiates it and then waits on a sign-in choice that Enter takes. The adapter
+now waits for the composer to hold the cursor; the screens are in
+`spikes/pty/fixtures/codex-0.180.0-startup.json`.
+
 This is a hard divergence from Claude Code, where `SessionStart` fires at boot and
 *blocks* the first turn until it returns. The two adapters cannot share a readiness
 strategy.
@@ -144,7 +149,7 @@ All five hooks share `session_id`, `transcript_path`, `cwd`, `hook_event_name`, 
 | permission discriminator | `PermissionRequest` | `PermissionRequest` |
 | deny vs cancel in transcript | both invisible | both `turn_aborted reason=interrupted` |
 | correlation key | `prompt_id` | `turn_id` |
-| readiness | `SessionStart` at boot, blocks first turn | no hook; TUI raw-mode negotiation |
+| readiness | `SessionStart` at boot, blocks first turn | no hook; TUI raw-mode negotiation (see 6 for 0.180.0) |
 | `SessionEnd` on SIGTERM | fires, `reason=other` | not observed |
 | transcript after SIGKILL/TERM | truncated but present | present, no terminal record |
 

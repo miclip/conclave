@@ -7,8 +7,8 @@
  * spike's architecture deliberately does not come with it.
  *
  * This module moves BYTES and owns process lifetime. It does not know what any of those
- * bytes mean -- screen content is used only to prove a child is alive and interactive,
- * never for semantics or turn boundaries.
+ * bytes mean -- what is matched here only proves a child is alive and negotiated a terminal,
+ * never semantics or turn boundaries.
  */
 
 import { EventEmitter } from 'node:events'
@@ -96,6 +96,7 @@ export interface PtyProcessEvents {
 export class PtyProcess extends EventEmitter<PtyProcessEvents> {
   #pty: any
   #buffer = ''
+  #lastOutputAt = Date.now()
   #alive = true
   #exit: ExitInfo | undefined
   #requestedReason: ExitReason | undefined
@@ -111,6 +112,7 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
     this.#rows = rows
     pty.onData((chunk: string) => {
       this.#buffer += chunk
+      this.#lastOutputAt = Date.now()
       for (const [name, seq] of Object.entries(TUI_MARKERS)) {
         if (this.#markers.has(name)) continue
         if (typeof seq === 'string' ? chunk.includes(seq) : seq.test(chunk)) this.#markers.add(name)
@@ -158,6 +160,11 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
 
   get output(): string {
     return this.#buffer
+  }
+
+  /** When the child last wrote anything, or when it was spawned if it has not. */
+  get lastOutputAt(): number {
+    return this.#lastOutputAt
   }
 
   /** The terminal size the child was given, and last resized to. */
@@ -218,7 +225,31 @@ export class PtyProcess extends EventEmitter<PtyProcessEvents> {
     })
   }
 
-  /** Resolves once the child has emitted nothing for `quietMs`. Spike-grade only. */
+  /**
+   * Resolves at the child's next output or its exit, or after `ms`. Ask only of a live child.
+   *
+   * The time running out is reported one turn of the event loop later, after any output that is
+   * already waiting to be read: when this process has been held up, timers run before reads do.
+   */
+  waitForActivity(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.off('data', done)
+        this.off('exit', done)
+        resolve()
+      }
+      const timer = setTimeout(() => setImmediate(done), ms)
+      this.on('data', done)
+      this.on('exit', done)
+    })
+  }
+
+  /**
+   * Resolves once the child has emitted nothing for `quietMs`. Spike-grade only: it samples the
+   * buffer once per `quietMs`, so the answer can come nearly two intervals after the last output,
+   * and overrun `maxWaitMs` by one. A caller with a deadline wants `lastOutputAt`.
+   */
   async waitQuiet(quietMs: number, maxWaitMs: number): Promise<boolean> {
     const deadline = Date.now() + maxWaitMs
     let lastLength = -1

@@ -633,7 +633,7 @@ export interface RelayOptions {
    */
   turnWatchdogMs?: number
   /**
-   * How long a seat may take to report SessionStart before the adapter gives up (#271).
+   * How long a seat may take to report SessionStart, or Codex to show its composer (#271, #601).
    *
    * Absent means the adapter's own default, sixty seconds on both pty adapters. That default
    * was unreachable from anywhere until this existed: the failure message said "raise
