@@ -35,7 +35,7 @@
  */
 
 import type { Outcome } from '../contract/outcome.ts'
-import type { TurnEndEvent } from '../contract/session.ts'
+import type { TurnEndEvent, TurnRecord } from '../contract/session.ts'
 import type { RoleId } from '../registry/roles.ts'
 import { fencedLines } from './fences.ts'
 
@@ -152,6 +152,8 @@ export interface Task {
    * dispatch to avoid wasting an implementer turn on a repeat.
    */
   readonly reconstructed?: boolean
+  /** Set instead when the instruction was read whole, but from a turn with no closing statement (#612). */
+  readonly narration?: TurnRecord['narrationOnly']
 }
 
 /**

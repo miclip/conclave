@@ -820,11 +820,12 @@ test('#597 a real OpenCode seat whose abort is never answered ends the run peer_
 
     assert.equal(outcome.reason, 'peer_busy', JSON.stringify(outcome))
     assert.equal(prompts, 2, 'nothing was sent into the open turn')
-    assert.equal(fake.posted.filter((p) => p.endsWith('/abort')).length, 1, 'it was asked to stop')
+    assert.equal(fake.posted.filter((p) => p.endsWith('/abort')).length, 2, 'it was asked to stop, by the cancel and then by the close')
     assert.equal(impl.state, 'terminated', 'and closed when it did not answer')
     assert.equal(await exited, 'SIGKILL', 'which really stops the server')
-    // 400 ms of waiting, the cancel's 3 s, and a close of 2 s for the server to leave by itself.
-    assert.ok(took < 9_000, `took ${took} ms`)
+    // It ends, where it once could not. 7.4 s of this is deliberate waiting, each part of which
+    // `adapter.test.ts` pins on a controlled clock, so this leaves room for a slow machine.
+    assert.ok(took < 30_000, `took ${took} ms`)
   } finally {
     await relay.stop()
   }

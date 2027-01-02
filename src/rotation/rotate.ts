@@ -256,15 +256,14 @@ export type RotationResult =
    *
    * Because the disposal is genuinely unknown, and nothing downstream can find out.
    *
-   * All four adapters -- `claude`, `codex`, `kimi`, `opencode` -- assign `#state = 'terminated'`
-   * as the LAST statement of `close()`'s `try`, after the pty is terminated, the receiver
-   * stopped, and, on `kimi`, the run directory removed. Established by reading them rather than
-   * assumed. Two things follow, and only the first is about the state:
+   * `claude`, `codex` and `kimi` assign `#state = 'terminated'` as the LAST statement of
+   * `close()`'s `try`, after the pty is terminated, the receiver stopped, and, on `kimi`, the run
+   * directory removed. Established by reading them rather than assumed. Two things follow, and only the first is about the state:
    *
-   *   - the observable state after a rejecting close is whatever it was on entry, which on this
-   *     path is `rotating`. `terminated` is not reachable on any adapter in this tree today: the
-   *     only statement past the assignment is the `finally` that ends the event queue, and
-   *     `AsyncQueue.close()` cannot throw.
+   *   - the observable state after one of their closes rejects is whatever it was on entry, which
+   *     on this path is `rotating`: the only statement past the assignment is the `finally` that
+   *     ends the event queue, and `AsyncQueue.close()` cannot throw. `opencode` assigns it FIRST,
+   *     and rejects when its server could not be killed (#607), so there it is `terminated`.
    *
    *   - the PHYSICAL disposal is unknowable either way, and that is the part `oldState` cannot
    *     help with. Every step before the assignment can reject AFTER doing its work --
@@ -298,11 +297,10 @@ export type RotationResult =
       /**
        * The original's state as read AFTER the failed close, not as it was assumed to be.
        *
-       * `rotating` on every adapter in this tree: they record `terminated` last, so a close that
+       * `rotating` on the pty adapters: they record `terminated` last, so a close that
        * rejects has not reached it, and the session is left sitting in a transaction it will
-       * never leave. `terminated` would mean an adapter recorded the state before its teardown
-       * finished -- none does, and the contract does not forbid one, so the field carries the
-       * value rather than asserting it away.
+       * never leave. `terminated` on OpenCode, which records it before its teardown. The field
+       * carries the value because the contract allows either.
        *
        * Read rather than inferred, and evidence of how far `close()` got rather than of what
        * survived it. Neither value says whether a child is still running.
@@ -677,15 +675,14 @@ export async function rotate(opts: {
      * It was covered by the acceptance handler, which did the only thing that handler knows how
      * to do. Both of its outcomes were wrong, and differently wrong:
      *
-     *   close rejects mid-teardown -- the shape today's adapters actually produce, since all
-     *   four assign `#state = 'terminated'` as the last statement of the `try`. The state never
+     *   close rejects mid-teardown -- the shape the pty adapters actually produce, since they
+     *   assign `#state = 'terminated'` as the last statement of the `try`. The state never
      *   left `rotating`, `unquiesce()` accepts that, and the rollback SUCCEEDS. The result says
      *   `rolled_back` with the original `restored` and reading `running`, over a transport that
      *   has just been disposed of, and the replacement that proved itself is closed as
      *   abandoned. Both seats gone and the caller told one of them is working.
      *
-     *   close rejects with the state already `terminated` -- not reachable on any adapter in
-     *   this tree, and handled anyway because it is a legal `AgentSession`: `rollback()` calls
+     *   close rejects with the state already `terminated` -- OpenCode's shape: `rollback()` calls
      *   `unquiesce()`, the state machine refuses it, and the throw is raised from inside the
      *   catch block, so it escapes `rotate()` rather than becoming a result. The caller gets an
      *   exception for a transfer that succeeded, and the rollback has already abandoned the

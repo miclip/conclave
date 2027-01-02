@@ -201,7 +201,7 @@ export const CITED: Record<string, string> = {
   // though the rest of docs/** is frozen design record.
   'src/adapters/claude.ts:3168-3181': 'containedFallback: true,',
   'src/adapters/codex.ts:2103-2117': 'containedFallback: true,',
-  'src/rotation/rotate.ts:484':
+  'src/rotation/rotate.ts:482':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
   'src/relay/relay.ts:6153': 'async #considerRotation(',
   'src/relay/relay.ts:6377-6381':
@@ -249,7 +249,7 @@ export const CITED: Record<string, string> = {
   'src/adapters/kimi.ts:763': 'compactionGeneration: 0,',
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
-  'src/rotation/rotate.ts:412': 'export async function rotate(',
+  'src/rotation/rotate.ts:410': 'export async function rotate(',
   'src/adapters/claude.ts:2509': "#state: SessionState = 'running'",
   'src/adapters/codex.ts:1613': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:80': 'compactionGeneration: CompactionGeneration',
@@ -300,7 +300,7 @@ export const CITED: Record<string, string> = {
   'src/relay/seatRotation.test.ts:252': 'assert.deepEqual(one.transitions, [])',
   // `rotation_pending`: declared, entered only by `#rotating`, restored after, and asserted from
   // inside the transaction.
-  'src/relay/dispatch.ts:278': "| 'rotation_pending'",
+  'src/relay/dispatch.ts:280': "| 'rotation_pending'",
   'src/relay/relay.ts:10537': "if (exec) exec.state = 'rotation_pending'",
   'src/relay/relay.ts:10541': 'if (exec && was !== undefined) exec.state = was',
   'src/relay/seatRotation.test.ts:373': "assert.deepEqual(during, { state: 'rotation_pending', graded: true })",

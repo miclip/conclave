@@ -34,7 +34,15 @@ test('#609 consecutive deltas of one part are one run, so a long reply is not to
   for (let i = 0; i < HELD_RUNS * 2; i++) parts.add(part('a'), '.')
   assert.equal(parts.overfull, false)
   parts.announce(part('a'), 'text')
-  assert.deepEqual(parts.take(ours), [{ kind: 'text', part: 'msg_1 a', text: '.'.repeat(HELD_RUNS * 2) }])
+  assert.deepEqual(parts.take(ours), [{ kind: 'text', message: 'msg_1', part: 'msg_1 a', text: '.'.repeat(HELD_RUNS * 2), whole: false }])
+})
+
+test('#612 a part held too long is not too much once the server’s own text for it is short', () => {
+  const parts = new StreamedParts()
+  parts.add(part('a'), '.'.repeat(HELD_CHARS + 1))
+  assert.equal(parts.overfull, true)
+  parts.finish(part('a'), 'short')
+  assert.equal(parts.overfull, false)
 })
 
 test('#609 only what is still held counts towards the limit', () => {

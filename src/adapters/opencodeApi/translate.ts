@@ -202,6 +202,13 @@ export function partOf(e: ServerEvent): { messageId: string; partId: string; typ
   return { messageId, partId, type: str(part['type']) }
 }
 
+/** The whole of a text part, when this event closes it. Empty when what it streamed was withdrawn. */
+export function finalText(e: ServerEvent): string | undefined {
+  if (e.type !== 'message.part.updated') return undefined
+  const part = rec(rec(e.properties)['part'])
+  return part['type'] === 'text' && typeof rec(part['time'])['end'] === 'number' ? str(part['text']) : undefined
+}
+
 /** What the deltas of a part of this type are. Only `text` is the seat speaking (#609). */
 export function meaningOf(partType: string | undefined): 'text' | 'reasoning' | 'neither' | 'unknown' {
   if (partType === undefined) return 'unknown'

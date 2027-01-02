@@ -12,9 +12,9 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { partCloses } from './fakeServer.ts'
+import { partCloses, partOpens } from './fakeServer.ts'
 import type { ServerEvent } from './sse.ts'
-import { isAbortError, isTransportLiveness, isTurnBoundary, sessionError, meaningOf, partOf, sessionOf, textDelta } from './translate.ts'
+import { finalText, isAbortError, isTransportLiveness, isTurnBoundary, sessionError, meaningOf, partOf, sessionOf, textDelta } from './translate.ts'
 
 const delta = (text: string, sessionID = 'ses_ours'): ServerEvent => ({
   type: 'message.part.delta',
@@ -42,6 +42,15 @@ test('#609 an update says what type its part is, and is not itself something sai
   assert.deepEqual(partOf(update), { messageId: 'msg_1', partId: 'prt_1', type: 'reasoning' })
   assert.equal(textDelta(update), undefined, 'its text repeats the deltas')
   assert.equal(partOf({ type: 'message.part.updated', properties: { part: { type: 'tool' } } }), undefined, 'one that names no part identifies none')
+})
+
+test('#612 only a text part that has been closed has a final text, and it may be empty', () => {
+  const place = { sessionID: 'ses_1', messageID: 'msg_1', partID: 'prt_1' }
+  const of = (e: unknown): string | undefined => finalText(e as ServerEvent)
+  assert.equal(of(partCloses(place, 'text', 'Done.')), 'Done.')
+  assert.equal(of(partCloses(place, 'text', '')), '')
+  assert.equal(of(partCloses(place, 'reasoning', 'Hm.')), undefined)
+  assert.equal(of(partOpens(place, 'text')), undefined)
 })
 
 test('#609 only a text part is the seat speaking, and a part nobody has announced is not one yet', () => {

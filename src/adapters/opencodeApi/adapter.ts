@@ -24,16 +24,16 @@
 
 import { randomBytes } from 'node:crypto'
 import type { Verdict } from '../../contract/outcome.ts'
-import type { AgentEvent, AgentSession, CloseMode, Guarantees, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnKey } from '../../contract/session.ts'
+import type { AgentEvent, AgentSession, CloseMode, Guarantees, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnKey, TurnRecord } from '../../contract/session.ts'
 import { guaranteesFor, turnKey } from '../../contract/session.ts'
 import { DEFAULT_WATCHDOG_MS, TurnWatchdog } from '../../outcomes/watchdog.ts'
 import { TurnVerdictTracker } from '../../outcomes/tracker.ts'
 import { AsyncQueue } from '../asyncQueue.ts'
 import { OpenCodeClient, OpenCodeApiError, wasRefused } from './client.ts'
-import { StreamedParts, type Said } from './parts.ts'
-import { startOpenCodeServer, type StartedServer } from './server.ts'
+import { keyOf, StreamedParts, type PartRef, type Said } from './parts.ts'
+import { SERVER_READY_MS, startOpenCodeServer, stoppedAfter, type StartedServer } from './server.ts'
 import type { ServerEvent } from './sse.ts'
-import { isAbortError, isSeatLiveness, isTurnBoundary, messageOf, partOf, sessionError, sessionOf, textDelta } from './translate.ts'
+import { finalText, isAbortError, isSeatLiveness, isTurnBoundary, messageOf, partOf, sessionError, sessionOf, textDelta } from './translate.ts'
 
 /**
  * What is being said, by a turn or by a command run with no turn open (#215, #609).
@@ -50,12 +50,22 @@ interface Output {
   flushTimer?: ReturnType<typeof setTimeout> | undefined
   /** When reasoning was last reported (#609). */
   thoughtAt?: number | undefined
+  /**
+   * All it has said, by part, in the order the parts began (#612).
+   *
+   * Kept apart from `pending`, which is cut wherever a flush happens to fall. A turn's only: a
+   * command's output is in no snapshot.
+   */
+  said?: Map<string, { message: string; text: string; whole: boolean; withdrawn?: boolean }> | undefined
+  /** Some of what it streamed was thrown away unidentified, so what is in `said` may not be all. */
+  lost?: boolean | undefined
   /** Said once a turn or a command, however much could not be identified (#609). */
   warned?: boolean | undefined
 }
 
 interface TurnState extends Output {
   key: TurnKey
+  said: NonNullable<Output['said']>
   prompt: string
   /** The id its prompt was posted under, which every reply to it quotes as `parentID`. */
   messageId: string
@@ -134,6 +144,14 @@ const THINKING_MS = 5_000
 export const CANCEL_ANSWER_MS = 3_000
 
 /**
+ * How long `close()` spends, in all, on getting the turn stopped and the event stream ended.
+ *
+ * 1.18.27 answered an abort in 9 to 513 ms, or, when the server was stuck, not at all. The
+ * server then has `STOP_GRACE_MS` to leave, so a close takes at most about four seconds.
+ */
+export const CLOSE_WAIT_MS = 2_000
+
+/**
  * A message id in the server's own form, which sorts by time: 48 bits of `ms * 4096 + n` in hex,
  * then 14 characters. It requires the `msg` prefix and answers 400 without it.
  */
@@ -190,6 +208,13 @@ export interface OpenCodeApiAdapterOptions {
    * boundary) impossible to produce on demand.
    */
   spawnFn?: Parameters<typeof startOpenCodeServer>[0]['spawnFn']
+  /** How long the server has to start listening, and then again to create the session. */
+  readyMs?: number | undefined
+  /**
+   * Calls the start off: it rejects with the signal's reason once the server it spawned is
+   * stopped. Of no effect after `start` has returned. The seat is then the caller's to `close()`.
+   */
+  signal?: AbortSignal | undefined
 }
 
 export class OpenCodeApiAdapter implements AgentSession {
@@ -223,8 +248,19 @@ export class OpenCodeApiAdapter implements AgentSession {
   /** The event stream is gone, so nothing sent now would ever be heard to end. */
   #deaf = false
   #seq = 0
+  /** Set as soon as `close()` is called. */
   #closed = false
+  #closing: Promise<void> | undefined
+  /**
+   * No turn's ending is reported or recorded any more: from the start of an abandoned close, and
+   * from the end of a graceful one. What `snapshot()` says then stays what `events()` said.
+   */
+  #claimsNothing = false
+  /** Called when the turn open at `close()` is seen to stop. */
+  #turnStopped: () => void = () => {}
   #abort = new AbortController()
+  /** Ends a prompt, command or cancel still unanswered once the session has closed. */
+  #requests = new AbortController()
   #following: Promise<void>
   /**
    * The clock this adapter DECLARED and did not arm (#220).
@@ -296,27 +332,32 @@ export class OpenCodeApiAdapter implements AgentSession {
       cwd: opts.cwd,
       ...(opts.command ? { command: opts.command } : {}),
       ...(opts.spawnFn ? { spawnFn: opts.spawnFn } : {}),
+      readyMs: opts.readyMs,
+      signal: opts.signal,
     })
-    const client = new OpenCodeClient({ baseUrl: server.baseUrl, password: server.password })
-    let sessionId: string
+    // From here the server is this call's to stop, whatever goes wrong: being called off, a server
+    // that refuses a session or gets stuck and never answers, or an adapter that cannot be built.
+    // Nobody else knows there is one until this returns.
     try {
-      sessionId = await client.createSession()
+      const client = new OpenCodeClient({ baseUrl: server.baseUrl, password: server.password })
+      const bound = AbortSignal.timeout(opts.readyMs ?? SERVER_READY_MS)
+      const sessionId = await client.createSession(opts.signal ? AbortSignal.any([bound, opts.signal]) : bound)
+      // It may have been called off since the answer came. Nothing can come between this and the
+      // return, and after that the caller has a seat to close.
+      opts.signal?.throwIfAborted()
+      return new OpenCodeApiAdapter(
+        server,
+        client,
+        sessionId,
+        opts.watchdogMs,
+        opts.idleMs,
+        opts.model,
+        opts.ignoredArgs,
+        opts.extraNotices,
+      )
     } catch (e) {
-      // The server started and would not give us a session. Stopping it here rather than leaving
-      // an orphan listening on a port nobody will ever connect to again.
-      await server.stop()
-      throw e
+      throw await stoppedAfter(opts.signal?.aborted ? opts.signal.reason : e, server.stop)
     }
-    return new OpenCodeApiAdapter(
-      server,
-      client,
-      sessionId,
-      opts.watchdogMs,
-      opts.idleMs,
-      opts.model,
-      opts.ignoredArgs,
-      opts.extraNotices,
-    )
   }
 
   get state(): SessionState {
@@ -381,10 +422,12 @@ export class OpenCodeApiAdapter implements AgentSession {
         // attached to a verdict that has stopped being true.
         const failure = sessionError(e)
         if (failure !== undefined && mine) {
+          const asked = open !== undefined && open.abort.sent && isAbortError(e)
           // The operator hears it as well as the verdict. A run whose seat is misconfigured --
           // a disabled model, an expired key -- is a run someone can fix while it is happening,
-          // but only if the reason reaches them rather than only the run report.
-          this.#emit({
+          // but only if the reason reaches them rather than only the run report. Not news when it
+          // is `close()` that asked for it.
+          if (!(asked && this.#closed)) this.#emit({
             type: 'error',
             message: failure,
             // NOT FATAL. The stream is healthy and the seat can take another prompt; it is this
@@ -394,7 +437,7 @@ export class OpenCodeApiAdapter implements AgentSession {
             at: Date.now(),
             provisional: false,
           })
-          if (open && isAbortError(e) && open.abort.sent) open.abort.reported = true
+          if (asked) open.abort.reported = true
           else if (open) open.failure = failure
         }
         if (isTurnBoundary(e) && mine) {
@@ -475,14 +518,40 @@ export class OpenCodeApiAdapter implements AgentSession {
       const part = partOf(e)
       if (part?.type === undefined) return
       this.#parts.announce(part, part.type)
+      const whole = finalText(e)
+      if (whole !== undefined) this.#finishPart(part, whole, output)
     } else return
     this.#say(output, this.#parts.take(this.#isOurs(output)))
+    if (this.#parts.overfull) this.#giveUp(output)
+  }
+
+  /**
+   * The server's own account of a part it has finished outranks the sum of its deltas (#612).
+   *
+   * Only where there are deltas, said or held: the prompt is a text part too, and nothing streamed
+   * it (#609). What was already shown stays shown. This is about what the snapshot will say.
+   */
+  #finishPart(part: PartRef, text: string, output: Output): void {
+    const spoken = (this.#messages.get(part.messageId) ?? output).said?.get(keyOf(part))
+    if (!spoken) {
+      this.#parts.finish(part, text)
+      return
+    }
+    spoken.withdrawn = text.trim() === '' && (spoken.withdrawn || spoken.text.trim() !== '')
+    spoken.text = text
+    spoken.whole = true
   }
 
   #say(output: Output, said: Said[]): void {
     for (const s of said) {
-      if (s.kind === 'text') this.#buffer(output, s.text, s.part)
-      else this.#think(output)
+      if (s.kind === 'reasoning') {
+        this.#think(output)
+        continue
+      }
+      this.#buffer(output, s.text, s.part)
+      const part = output.said?.get(s.part)
+      if (!part) output.said?.set(s.part, { message: s.message, text: s.text, whole: s.whole })
+      else if (!part.whole) part.text += s.text
     }
   }
 
@@ -497,7 +566,10 @@ export class OpenCodeApiAdapter implements AgentSession {
   /** Stop waiting to learn what is held: drop what is unknown, saying so, and say the rest. */
   #giveUp(output: Output): void {
     const { said, lost } = this.#parts.giveUp(this.#isOurs(output))
-    if (lost) this.#warnWithheld(output)
+    if (lost) {
+      output.lost = true
+      this.#warnWithheld(output)
+    }
     this.#say(output, said)
   }
 
@@ -614,6 +686,7 @@ export class OpenCodeApiAdapter implements AgentSession {
     // at once never gets a reply. What this cannot see is a turn that stops after a tool step with
     // neither. That one is left to its deadline, and `cancel()` frees the seat.
     if (turn.guarded && turn.guarded !== 'finished' && turn.failure === undefined && !turn.abort.reported) return
+    this.#turnStopped()
     // An abort is out and nothing yet says it is what ended this. The turn may have finished by
     // itself and the abort be rejected, so `cancel()` grades it when it has its answer.
     if (turn.abort.pending > 0 && !turn.abort.reported) {
@@ -621,6 +694,11 @@ export class OpenCodeApiAdapter implements AgentSession {
       return
     }
     const cancelled = turn.abort.standing || turn.abort.reported
+    // Stopping a turn to close the session is no reason to forget it had already timed out.
+    if (this.#closed && cancelled && turn.ending && turn.ending.verdict.outcome !== 'cancelled') {
+      this.#settle(turn, turn.ending.verdict, { open: false, synthesized: true })
+      return
+    }
     // A REPORTED FAILURE OUTRANKS THE BOUNDARY (#224). `session.idle` says the session stopped
     // working, which is true of a turn that failed as much as of one that succeeded, and reading
     // it as `completed` put `proven` -- the strongest grade the ladder has -- on a 401.
@@ -657,7 +735,8 @@ export class OpenCodeApiAdapter implements AgentSession {
    * holding it goes on refusing to send; provenance is not, and more of it is not announced.
    */
   #settle(turn: TurnState, verdict: Verdict, { open, synthesized }: { open: boolean; synthesized: boolean }): void {
-    if (turn.closed) return
+    if (!open) this.#turnStopped()
+    if (turn.closed || this.#claimsNothing) return
     const before = turn.ending
     const same = before?.verdict.outcome === verdict.outcome && before.verdict.confidence === verdict.confidence
 
@@ -732,6 +811,7 @@ export class OpenCodeApiAdapter implements AgentSession {
     const key = turnKey(`${this.sessionId}-turn-${this.#turns.length}`)
     const turn: TurnState = {
       key,
+      said: new Map(),
       prompt: message,
       messageId: newMessageId(),
       startedAt: Date.now(),
@@ -759,7 +839,7 @@ export class OpenCodeApiAdapter implements AgentSession {
     // hearing back is the one the clock exists to cover.
     this.#watchdog.arm(String(key), turn)
     try {
-      await this.#client.promptAsync(this.sessionId, message, this.#model, turn.messageId)
+      await this.#client.promptAsync(this.sessionId, message, this.#model, turn.messageId, this.#requests.signal)
     } catch (e) {
       // A refusal is the server saying the prompt never ran. Anything else, and it may be running:
       // the prompt can have arrived and only the answer been lost.
@@ -775,7 +855,7 @@ export class OpenCodeApiAdapter implements AgentSession {
   /** A slash command is a POST here, not a keystroke: `/session/{id}/command` (#215). */
   async submitRaw(text: string, _detail?: string): Promise<void> {
     if (this.#state !== 'running') throw new Error(`session is ${this.#state}; it is not accepting input`)
-    await this.#client.command(this.sessionId, text)
+    await this.#client.command(this.sessionId, text, '', this.#requests.signal)
   }
 
   /**
@@ -794,27 +874,9 @@ export class OpenCodeApiAdapter implements AgentSession {
   async cancel(): Promise<TurnKey | undefined> {
     const turn = this.#openTurn()
     if (!turn) return undefined
-    turn.abort.sent = true
-    turn.abort.pending += 1
-    let failed: unknown
-    let rejected = false
-    try {
-      rejected = !(await this.#client.abort(this.sessionId, CANCEL_ANSWER_MS))
-      if (rejected) failed = new Error('the server answered that it did not abort the turn')
-    } catch (e) {
-      failed = e
-      rejected = wasRefused(e)
-    }
-    turn.abort.pending -= 1
+    const { overtaken, rejected, failed } = await this.#abortTurn(turn, CANCEL_ANSWER_MS)
     // Settled while this waited, by the server's own account of the abort.
-    if (turn.closed) return turn.key
-
-    if (!rejected) turn.abort.standing = true
-    if (turn.idleHeld) {
-      // Held again by `#idle` if another abort is still out.
-      turn.idleHeld = false
-      this.#idle(turn)
-    }
+    if (overtaken) return turn.key
     if (rejected) throw failed
     if (turn.closed) return turn.key
 
@@ -849,6 +911,32 @@ export class OpenCodeApiAdapter implements AgentSession {
     return turn.key
   }
 
+  /** Ask for the turn to stop, and grade an idle that was waiting to hear how that went. */
+  async #abortTurn(turn: TurnState, withinMs: number): Promise<{ overtaken: boolean; rejected: boolean; failed?: unknown }> {
+    turn.abort.sent = true
+    turn.abort.pending += 1
+    let failed: unknown
+    let rejected = false
+    try {
+      // Its port may be another program's by now.
+      if (this.#server.hasExited()) throw new Error('the server has exited')
+      rejected = !(await this.#client.abort(this.sessionId, withinMs, this.#requests.signal))
+      if (rejected) failed = new Error('the server answered that it did not abort the turn')
+    } catch (e) {
+      failed = e
+      rejected = wasRefused(e)
+    }
+    turn.abort.pending -= 1
+    if (turn.closed) return { overtaken: true, rejected, failed }
+    if (!rejected) turn.abort.standing = true
+    if (turn.idleHeld) {
+      // Held again by `#idle` if another abort is still out.
+      turn.idleHeld = false
+      this.#idle(turn)
+    }
+    return { overtaken: false, rejected, failed }
+  }
+
   async quiesce(): Promise<void> {
     if (this.#state === 'quiesced') return
     if (this.#state !== 'running') throw new Error(`cannot quiesce from ${this.#state}`)
@@ -857,7 +945,8 @@ export class OpenCodeApiAdapter implements AgentSession {
 
   async unquiesce(): Promise<void> {
     if (this.#state === 'running') return
-    if (this.#state !== 'quiesced') throw new Error(`cannot unquiesce from ${this.#state}`)
+    // From `rotating` too, which is where a rollback finds it.
+    if (this.#state !== 'quiesced' && this.#state !== 'rotating') throw new Error(`cannot unquiesce from ${this.#state}`)
     this.#state = 'running'
   }
 
@@ -895,6 +984,7 @@ export class OpenCodeApiAdapter implements AgentSession {
         prompt: t.prompt,
         state: t.ending?.verdict.outcome ?? ('in_progress' as const),
         ...(t.ending ? { confidence: t.ending.verdict.confidence, provenance: t.ending.verdict.provenance } : {}),
+        ...whatWasSaid(t),
         toolCalls: [],
       })),
     }
@@ -907,25 +997,92 @@ export class OpenCodeApiAdapter implements AgentSession {
     throw new Error('opencode-api: fork is not implemented (the /session/{id}/fork route exists but is unverified)')
   }
 
-  async close(mode: CloseMode = 'graceful'): Promise<void> {
-    if (this.#closed) return
+  /**
+   * Stop the turn, then the server, in at most about `CLOSE_WAIT_MS` + `STOP_GRACE_MS`.
+   *
+   * Both modes do both. They differ in what is SAID: an abandoned close claims nothing about how
+   * the turn went, not even that it was stopped. It is not a reason to leave the server running,
+   * which is how this read until #607, and how the pty adapters read before they were fixed.
+   *
+   * Every caller shares the first call's close, and its mode.
+   *
+   * WHAT THIS CANNOT PROMISE is that nothing the seat started is left. OpenCode is asked to stop
+   * its own tool, and a server that is stuck never does (#629). A tool that detached itself, as a
+   * dev server put in the background does, is no longer OpenCode's to stop. Neither is looked for.
+   */
+  close(mode: CloseMode = 'graceful'): Promise<void> {
+    return (this.#closing ??= this.#close(mode))
+  }
+
+  async #close(mode: CloseMode): Promise<void> {
     this.#closed = true
+    this.#claimsNothing = mode === 'abandoned'
     this.#state = 'terminated'
     this.#watchdog.disarmAll()
-    this.#abort.abort()
-    // The follow loop is awaited before the server goes, so a `session.idle` already on the wire
-    // is read rather than lost to the teardown that was about to happen anyway.
-    await Promise.race([this.#following, new Promise((r) => setTimeout(r, 2_000).unref?.())])
-    // Either way nothing more will be heard, and this claims nothing about how the turn went.
-    this.#finishOutput(this.#openTurn() ?? this.#outside)
-    if (mode !== 'abandoned') {
-      await this.#server.stop()
-      // The server is gone, so a turn reported while it might still be running is not any more.
-      // Same verdict: this says nothing of how it went. An abandoned close claims nothing.
-      const open = this.#openTurn()
-      if (open?.ending) this.#settle(open, open.ending.verdict, { open: false, synthesized: true })
+    try {
+      await this.#windDown()
+      // Either way nothing more will be heard, and this claims nothing about how the turn went.
+      this.#finishOutput(this.#openTurn() ?? this.#outside)
+    } finally {
+      try {
+        await this.#server.stop()
+        // The server is gone, so a turn reported while it might still be running is not any more.
+        // Same verdict: this says nothing of how it went.
+        const open = this.#openTurn()
+        if (open?.ending) this.#settle(open, open.ending.verdict, { open: false, synthesized: true })
+      } finally {
+        this.#claimsNothing = true
+        this.#requests.abort()
+        this.#events.close()
+      }
     }
-    this.#events.close()
+  }
+
+  /** Get the open turn stopped and the event stream ended, or give up after `CLOSE_WAIT_MS`. */
+  async #windDown(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bound = new Promise<void>((r) => (timer = setTimeout(r, CLOSE_WAIT_MS)))
+    const turn = this.#openTurn()
+    if (turn) await Promise.race([bound, this.#stopTurn(turn)])
+    this.#abort.abort()
+    await Promise.race([bound, this.#following])
+    clearTimeout(timer)
+  }
+
+  /**
+   * Ask for the turn to stop, and wait until it has (#629).
+   *
+   * For the answer AND the idle. The first idle was recorded up to 14 ms before the tool was
+   * gone, and the answer always after it. An idle will not come if the server did not do as
+   * asked, or if the stream that would carry it has ended.
+   */
+  async #stopTurn(turn: TurnState): Promise<void> {
+    const stopped = new Promise<void>((r) => (this.#turnStopped = r))
+    const { failed } = await this.#abortTurn(turn, CLOSE_WAIT_MS)
+    if (failed === undefined) await Promise.race([stopped, this.#following])
+  }
+}
+
+/**
+ * A turn's text for its snapshot: all of it, and its closing statement if it has one (#612).
+ *
+ * The closing statement is the last message that said anything, as it is for the other seats, whose
+ * last may also be a tool call and nothing else. Only a turn that COMPLETED has one. What an
+ * unfinished turn said last is where it got to, and the last message of one whose output was
+ * partly withheld may be the part that is missing.
+ */
+function whatWasSaid(turn: TurnState): Pick<TurnRecord, 'assistantText' | 'report' | 'narrationOnly' | 'textWithdrawn'> {
+  const parts = [...turn.said.values()].filter((p) => p.text.trim() !== '')
+  const last = parts.at(-1)
+  // Shown as it streamed, and then taken back: a reader with only the stream would think it stood.
+  if (!last) return [...turn.said.values()].some((p) => p.withdrawn) ? { textWithdrawn: true } : {}
+  const completed = turn.ending?.verdict.outcome === 'completed'
+  const text = (of: typeof parts): string => of.map((p) => p.text).join('\n\n')
+  return {
+    assistantText: text(parts),
+    ...(completed && !turn.lost
+      ? { report: text(parts.filter((p) => p.message === last.message)) }
+      : { narrationOnly: completed ? 'withheld' : 'unfinished' }),
   }
 }
 
