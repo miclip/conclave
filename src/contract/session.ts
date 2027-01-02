@@ -352,7 +352,7 @@ export type UnnumberedEvent = WithoutSeq<AgentEvent>
  * rather than evidence for one. None of the four distinguishes a child that is working from one
  * that has never said a word, and each can be emitted while the child is hung.
  */
-export function isChildOutput(e: AgentEvent | UnnumberedEvent): boolean {
+export function isChildOutput(e: AgentEvent): boolean {
   if (e.replay) return false
   switch (e.type) {
     case 'message':
