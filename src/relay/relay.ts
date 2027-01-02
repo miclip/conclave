@@ -1824,6 +1824,10 @@ make sense to you.`
  * the work, so it is left to the participant -- an orchestrator that mandated subagents
  * would be making that call with less information than the model has.
  *
+ * Waiting for them IS mandated, and here rather than only in `IMPLEMENTER_BRIEFING`, because an
+ * advisor's or a reviewer's turn ends early in the same way (#619). Claude Code 2.1.358 in a
+ * terminal offers no blocking call, so "wait on its output" is the form a seat there can follow.
+ *
  * The worktree rule is not a preference. Two writers in one checkout is the exact failure
  * this session is built to detect rather than cause: `sessionLock` refuses to stage while
  * participants are live, and restricted-message attribution reads `git status` to decide
@@ -1836,6 +1840,11 @@ const SUBAGENT_BRIEFING = `You can spawn subagents, and should when work genuine
 independent research, reviewing several files at once, exploring parts of the codebase that
 do not depend on each other. You decide when it is worth it; nobody is asking you to use
 them for their own sake.
+
+Wait for the subagents you start before you end your turn, and use what they found in that same
+turn. Some CLIs run them in the background, so your turn can end before they answer, and an
+answer that comes after that is not part of your reply. If yours cannot block on a subagent,
+wait on its output instead.
 
 A subagent is YOURS. It is not the other participant in this session. "The implementer" and
 "the advisor" name two peers with their own sessions and their own context, reachable only

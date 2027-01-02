@@ -11,9 +11,9 @@
  * there.
  */
 import { strict as assert } from 'node:assert'
-import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 
+import { ABSENT_LITERAL_CANARY, installedBundle } from '../registry/installedBundle.ts'
 import { AUTH_PASSTHROUGH, isParentAgentVar, sanitizedCopy } from './childenv.ts'
 
 test('#268 a credential survives sanitising and the session marker still does not', () => {
@@ -55,7 +55,7 @@ test('#268 the allowlist is exact, so it cannot widen into the prefix it sits in
   assert.equal(isParentAgentVar('CLAUDE_CODE_CHILD_SESSION'), true)
 })
 
-test('#268 every allowlisted name is one the installed CLI actually reads', () => {
+test('#268 every allowlisted name is one the installed CLI actually reads', (t) => {
   // The house rule about claims made of another program: check it against the binary rather
   // than restating it. An allowlist is a hole in a security boundary, so a name that nothing
   // reads is a hole kept open for nobody.
@@ -63,20 +63,14 @@ test('#268 every allowlisted name is one the installed CLI actually reads', () =
   // Skipped rather than failed where the binary cannot be read -- a CI runner without the CLI
   // installed must not turn this into a red suite, and saying so is better than a test that
   // quietly asserts nothing.
-  let bundle: string
-  try {
-    const bin = execFileSync('sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).trim()
-    if (!bin) return
-    bundle = execFileSync('sh', ['-c', `strings -a "$(readlink -f ${bin} || echo ${bin})" 2>/dev/null || true`], {
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-    })
-  } catch {
+  const found = installedBundle('claude')
+  if ('why' in found) {
+    t.skip(found.why)
     return
   }
-  if (bundle.length === 0) return
-
+  t.diagnostic(`checked against ${found.at} (${found.bytes.byteLength}B)`)
+  assert.equal(found.bytes.includes(ABSENT_LITERAL_CANARY), false, 'the search matches anything, so it proves nothing')
   for (const name of AUTH_PASSTHROUGH) {
-    assert.ok(bundle.includes(name), `${name} is allowlisted but the installed CLI never mentions it`)
+    assert.ok(found.bytes.includes(name), `${name} is allowlisted but ${found.at} never mentions it`)
   }
 })

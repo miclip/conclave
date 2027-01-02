@@ -370,7 +370,7 @@ test('#606 an open frame is not judged, however long what came before it was sti
 
 // ---- what is said
 
-const SECRET = ['  Device code ABCD-1234', '› 7. tell nobody', '  >_ OpenAI Codex (v0.999.1)', '  /Users/someone/private']
+const SECRET = ['  Device code ABCD-1234', '› 7. tell nobody', '  >_ OpenAI Codex (v0.999.1)', '  /Users/x/private']
 
 test('#606 a screen is described by its shape, and none of its words', () => {
   const at = (rows: string[], cursor?: [number, number]) => describeScreen(renderScreen(screen(rows, cursor), COLS, ROWS))

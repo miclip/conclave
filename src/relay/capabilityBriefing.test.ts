@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
+import { defaultRegistry } from '../registry/builtin.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS, type CommandPolicy, type GradedClaim, type InstructionCapabilities } from '../registry/types.ts'
 import { CAPABILITY_DESCRIPTORS } from '../registry/instructionBriefing.ts'
@@ -158,6 +159,73 @@ test('a seat whose agent declares reaches the advisor with its claims', async (t
   assert.ok(!opening.includes(say('boundedIteration')), 'and only what was declared')
 })
 
+test('#619 each built-in is offered all it declares except detaching its session', async (t) => {
+  // Over the SHIPPED declarations. A seat that detached itself would leave the relay watching a
+  // process that no longer does the work, so that one claim is kept and not offered. Written out per
+  // agent rather than computed, so a second row going missing fails here by name.
+  const offered: Record<string, string[]> = {
+    claude: ['subagents', 'backgroundTasks', 'autonomousLoop'],
+    codex: ['subagents', 'backgroundTasks', 'autonomousLoop'],
+    opencode: ['subagents', 'backgroundTasks', 'asyncPromptSubmission', 'boundedIteration'],
+    kimi: ['subagents', 'backgroundTasks', 'boundedIteration', 'autonomousLoop'],
+  }
+  const claude = defaultRegistry().get('claude').instructionCapabilities
+  assert.equal(claude?.sessionBackgrounding?.supported, true, 'the claim about the CLI is kept')
+  for (const [agent, keys] of Object.entries(offered)) {
+    const lead = new FakeRotationSession('lead', 'advisor-cli', ['DONE'])
+    const opening = await openingPrompt(
+      t,
+      {
+        'advisor-cli': { sessions: [lead] },
+        [agent]: {
+          declares: defaultRegistry().get(agent).instructionCapabilities,
+          sessions: [new FakeRotationSession('impl', agent, [])],
+        },
+      },
+      {
+        lead: { id: 'advisor', agent: 'advisor-cli', role: 'advisor' },
+        implementer: { id: 'implementer', agent, role: 'implementer' },
+        maxAdvisorTurns: 1,
+      },
+      lead,
+    )
+    const seen = CAPABILITY_DESCRIPTORS.filter((d) => opening.includes(d.instruction)).map((d) => d.key)
+    assert.deepEqual(seen, keys, `what the advisor is offered on a ${agent} seat`)
+    assert.doesNotMatch(opening, /whole-session backgrounding|detach the WHOLE SESSION/, agent)
+  }
+})
+
+test('#619 every participant told it can spawn subagents is told to wait for them', async (t) => {
+  // The implementer's own rule about running work never reached the advisor or the reviewer, whose
+  // turns end early in the same way. It is asserted on what each was SENT, not on the constant.
+  const sessions = {
+    advisor: new FakeRotationSession('lead', 'codex', ['DONE']),
+    implementer: new FakeRotationSession('impl', 'claude', []),
+    reviewer: new FakeRotationSession('rev', 'kimi', []),
+  }
+  await openingPrompt(
+    t,
+    {
+      codex: { sessions: [sessions.advisor] },
+      claude: { sessions: [sessions.implementer] },
+      kimi: { sessions: [sessions.reviewer] },
+    },
+    {
+      lead: { id: 'advisor', agent: 'codex', role: 'advisor' },
+      implementer: { id: 'implementer', agent: 'claude', role: 'implementer' },
+      reviewer: { id: 'reviewer', agent: 'kimi', role: 'reviewer' },
+      maxAdvisorTurns: 1,
+    },
+    sessions.advisor,
+  )
+  for (const [id, session] of Object.entries(sessions)) {
+    const briefing = session.received[0] ?? ''
+    assert.match(briefing, /You can spawn subagents/, `${id} is briefed on subagents`)
+    assert.match(briefing, /Wait for the subagents you start before you end your turn/, `${id} is told to wait`)
+    assert.match(briefing, /your turn can end before they answer/, `${id} is told why`)
+  }
+})
+
 test('a run whose agents declare nothing supported is byte-identical to one before the field', async (t) => {
   // Three ways to claim nothing, against a definition carrying no declaration at all. All four
   // openings must be the same STRING -- not merely free of a marker, because a block that
@@ -285,7 +353,7 @@ test('the advisor’s and the reviewer’s own declarations never reach the bloc
     t,
     {
       // Only the advisor's agent declares this one, and only the reviewer's declares the other.
-      codex: { declares: { sessionBackgrounding: claim() }, sessions: [lead] },
+      codex: { declares: { boundedIteration: claim() }, sessions: [lead] },
       kimi: {
         declares: { asyncPromptSubmission: claim() },
         sessions: [new FakeRotationSession('rev', 'kimi', [])],
@@ -304,7 +372,7 @@ test('the advisor’s and the reviewer’s own declarations never reach the bloc
     lead,
   )
   assert.ok(opening.includes(say('subagents')), 'the writing seat is described')
-  assert.ok(!opening.includes(say('sessionBackgrounding')), 'the advisor’s own agent is not')
+  assert.ok(!opening.includes(say('boundedIteration')), 'the advisor’s own agent is not')
   assert.ok(!opening.includes(say('asyncPromptSubmission')), 'nor the reviewer’s')
   assert.ok(!opening.includes('SEAT reviewer'), 'and the reviewer is not named as an instructable seat')
 })
