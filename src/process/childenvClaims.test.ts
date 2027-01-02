@@ -41,6 +41,13 @@ test('#238 the variable childenv strips is still one Claude Code reads', () => {
   }
 })
 
+test('#617 the directory variable childenv passes on is still one Claude Code reads', () => {
+  const bundle = installedBundle('claude')
+  if ('why' in bundle) return
+  assert.equal(bundle.bytes.includes(ABSENT_LITERAL_CANARY), false, 'the canary must be absent')
+  assert.ok(bundle.bytes.includes('CLAUDE_CONFIG_DIR'), `CLAUDE_CONFIG_DIR no longer appears in ${bundle.at}`)
+})
+
 test('#238 every transcript-killing var is one the stripper actually strips', () => {
   // The list is only worth anything if `isParentAgentVar` agrees with it. A name added here
   // that no prefix matches would be documented as destructive and passed straight through.

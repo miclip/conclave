@@ -12,9 +12,9 @@
 
 import { strict as assert } from 'node:assert'
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { claudeDirs } from '../deployment/claudeConfigDir.ts'
 import { classify, evidence, emptyTranscriptState } from './classify.ts'
 import type { Evidence, TranscriptState } from './classify.ts'
 import { TurnVerdictTracker } from './tracker.ts'
@@ -23,7 +23,7 @@ import type { Outcome } from '../contract/outcome.ts'
 const ROOT = join(import.meta.dirname, '..', '..')
 const JOURNAL = join(ROOT, 'spikes', 'hooks', 'journal', 'hook-journal.ndjson')
 const RESULTS = join(ROOT, 'spikes', 'hooks', 'results.ndjson')
-const CLAUDE_PROJECTS = join(homedir(), '.claude', 'projects')
+const CLAUDE_PROJECTS = join(claudeDirs().configDir, 'projects')
 
 function readNdjson(path: string): Record<string, any>[] {
   if (!existsSync(path)) return []

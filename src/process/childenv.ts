@@ -27,6 +27,7 @@
  * that reaches for process.env behind the caller's back.
  */
 
+import { anchorClaudeConfigDir } from '../deployment/claudeConfigDir.ts'
 import { anchorCodexHome } from '../deployment/codexHome.ts'
 
 export const PARENT_AGENT_PREFIXES = [
@@ -82,23 +83,23 @@ export const AUTH_PASSTHROUGH = new Set([
 ])
 
 /**
- * Where the operator keeps an agent's configuration, which a child must be told (#602).
+ * Where the operator keeps an agent's configuration, which a child must be told (#602, #617).
  *
  * `CODEX_HOME` is a choice and not a session marker. Stripped with the rest of the `CODEX` prefix, it
  * left every Codex seat on `~/.codex` whatever the operator had set. Passed on, a seat uses the
- * chosen directory's login, config, hooks and trust.
+ * chosen directory's login, config, hooks and trust. `CLAUDE_CONFIG_DIR` is the same thing for Claude.
  *
- * Every child built here receives it, Claude and Kimi seats included. They do not read it, and a
- * `codex` or a nested conclave started from one of those seats needs it to mean the same directory.
+ * Every child built here receives both, whichever agent it is. A seat that does not read one may still
+ * start the program that does, or a nested conclave, and it has to mean the same directory there.
  *
  * A relative value is made absolute in the child's copy, because the child may run elsewhere and
- * Codex would resolve it there. Under the CLI it already is, and this changes nothing; a caller that
- * never went through `main` gets the directory `codexHome` resolves for that caller.
+ * the agent would resolve it there. Under the CLI it already is, and this changes nothing; a caller
+ * that never went through `main` gets the directory `codexHome` or `claudeDirs` resolves for it.
  *
  * Exact names only, for the reason given above, and separate from `AUTH_PASSTHROUGH` because that
- * list is checked against the Claude binary, which never mentions this one.
+ * list is credentials, and is checked against the Claude binary, which never mentions `CODEX_HOME`.
  */
-export const DIRECTORY_PASSTHROUGH = new Set(['CODEX_HOME'])
+export const DIRECTORY_PASSTHROUGH = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR'])
 
 /** Not agent markers, but they change how a TUI renders or whether it colours output. */
 export const TERMINAL_NOISE = new Set([
@@ -144,7 +145,7 @@ export const KNOWN_PARENT_AGENT_VARS = [
 export const TRANSCRIPT_KILLING_VARS = ['CLAUDE_CODE_CHILD_SESSION'] as const
 
 const ALLOWLIST_EXACT = new Set([
-  'PATH', 'HOME', 'CODEX_HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ',
+  'PATH', 'HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ',
   'LANG', 'LC_ALL', 'LC_CTYPE',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
@@ -158,7 +159,7 @@ export type Env = Record<string, string>
 
 export function isParentAgentVar(name: string): boolean {
   // BEFORE the prefixes, or the test below would drop a credential on its way past (#268), or the
-  // operator's choice of directory (#602).
+  // operator's choice of directory (#602, #617).
   if (AUTH_PASSTHROUGH.has(name) || DIRECTORY_PASSTHROUGH.has(name)) return false
   return PARENT_AGENT_PREFIXES.some((p) => name.startsWith(p)) || PARENT_AGENT_EXACT.has(name)
 }
@@ -221,6 +222,7 @@ export function sanitizedCopy(source: Env = process.env as Env, opts: BuildOptio
   }
   Object.assign(out, terminalDefaults(rows, cols), extra ?? {})
   anchorCodexHome(out)
+  anchorClaudeConfigDir(out, process.cwd(), extra?.['CLAUDE_CONFIG_DIR'] === undefined ? source : undefined)
   return assertClean(out)
 }
 
@@ -234,5 +236,6 @@ export function allowlistEnv(source: Env = process.env as Env, opts: BuildOption
   }
   Object.assign(out, terminalDefaults(rows, cols), extra ?? {})
   anchorCodexHome(out)
+  anchorClaudeConfigDir(out, process.cwd(), extra?.['CLAUDE_CONFIG_DIR'] === undefined ? source : undefined)
   return assertClean(out)
 }

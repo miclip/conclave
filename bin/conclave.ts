@@ -86,6 +86,7 @@ import { version } from '../src/version.ts'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { anchorClaudeConfigDir, claudeDirs } from '../src/deployment/claudeConfigDir.ts'
 import { anchorCodexHome, codexConfigLabel } from '../src/deployment/codexHome.ts'
 import { seedCodexTrust } from '../src/deployment/codexHookTrust.ts'
 import { defaultRegistry } from '../src/registry/builtin.ts'
@@ -293,7 +294,8 @@ Commands:
                                    The operator skill: how to start a run, read it without
                                    scraping the console, answer a pause, and act on how it
                                    ended. Bare, it says where the skill is; "install" copies
-                                   it into ~/.claude/skills. Never installed for you.
+                                   it into skills/ in CLAUDE_CONFIG_DIR, or in ~/.claude
+                                   without it. Never installed for you.
   mutations      [begin <path> [--note "..."] | end <path> | restore <path>]
                                    Track files that are deliberately broken for mutation
                                    testing, so a crash between breaking one and restoring
@@ -1342,8 +1344,9 @@ export interface MainOverrides {
 }
 
 export async function main(argv: string[], overrides: MainOverrides = {}): Promise<number> {
-  // First, while the working directory is still the one the operator typed this in (#602).
+  // First, while the working directory is still the one the operator typed this in (#602, #617).
   anchorCodexHome()
+  anchorClaudeConfigDir()
 
   const [command, sub, ...rest] = argv
 
@@ -1785,7 +1788,8 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       console.error(`conclave: no skill bundled at ${source}`)
       return 1
     }
-    const dest = join(process.env.HOME ?? '', '.claude', 'skills', 'conclave')
+    // Where Claude will look for it, which is not always ~/.claude (#617).
+    const dest = join(claudeDirs().configDir, 'skills', 'conclave')
     if (sub !== 'install') {
       console.log(`conclave: the operator skill is at ${source}`)
       console.log(`  conclave skill install    copy it to ${dest}`)
