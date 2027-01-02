@@ -78,14 +78,30 @@ function onComposerSubmit(handler) {
   // The frame the first submission draws -- the empty composer it left -- is held as the exact
   // bytes, and written when the next bare ESC ARRIVES, before anything here handles it. So it is
   // a frame from before the ESC was handled that lands after the ESC was written, on every run
-  // rather than on a loaded one. Nothing is drawn after it, so no frame ever shows the restore.
+  // rather than on a loaded one. Nothing is drawn after it, so no frame ever shows the restore --
+  // unless ORCH_FAKE_DRAW_DELAY_MS is set too. Then only that first frame is held, and the delayed
+  // restore and everything after it are drawn: late output from a child that is otherwise well (#649).
+  //
+  // ORCH_FAKE_TEAR_SUBMIT_FRAME: that late frame also stops short of the sequence that shows the
+  // cursor, which leaves a whole box that cannot be proven empty. The rest is never written: the
+  // next frame repaints from a cleared screen, so it would change nothing.
   // The bytes are also written to <path> at the release, so a test can tell that it happened.
+  //
+  // ORCH_FAKE_TIMES=<path>: when this child did each step of a cancelled send, one JSON record
+  // per line (#649). A frame is logged once it is written, so the held frame above is logged at
+  // its release and a frame never drawn is not logged at all.
+  function did(what) {
+    if (!process.env.ORCH_FAKE_TIMES) return
+    require('node:fs').appendFileSync(process.env.ORCH_FAKE_TIMES, JSON.stringify({ what: what, at: Date.now() }) + '\\n')
+  }
   let heldFrame = null
   let frameReleased = false
   function releaseHeldFrame(data) {
     if (heldFrame === null || frameReleased || !/\\x1b(?!\\[)/.test(data)) return
     frameReleased = true
+    if (process.env.ORCH_FAKE_TEAR_SUBMIT_FRAME) heldFrame = heldFrame.slice(0, -'\\x1b[?25h'.length)
     process.stdout.write(heldFrame)
+    did('submit frame')
     require('node:fs').writeFileSync(process.env.ORCH_FAKE_LATE_SUBMIT_FRAME, heldFrame)
   }
   //
@@ -94,7 +110,7 @@ function onComposerSubmit(handler) {
   // composer on screen. With ORCH_FAKE_CTRL_C_INERT the screen then reads empty after the Ctrl+C
   // on a frame drawn before it, while the composer still holds the restored prompt (#571).
   let boxBelow = false
-  function draw(asEmpty) {
+  function draw(asEmpty, what) {
     if (process.env.ORCH_FAKE_NO_SCREEN) return
     if (process.env.ORCH_FAKE_STALE_BOX && composer !== '') {
       process.stdout.write(
@@ -103,13 +119,16 @@ function onComposerSubmit(handler) {
           : frame(true) + '\\x1b[6;1H' + frame(false).replace('\\x1b[2J\\x1b[H', '')
       )
       boxBelow = true
+      if (what) did(what)
       return
     }
     if (process.env.ORCH_FAKE_LATE_SUBMIT_FRAME) {
-      if (heldFrame === null) heldFrame = frame(asEmpty)
-      return
+      const first = heldFrame === null
+      if (first) heldFrame = frame(asEmpty)
+      if (first || !process.env.ORCH_FAKE_DRAW_DELAY_MS) return
     }
     process.stdout.write(frame(asEmpty))
+    if (what) did(what)
   }
   function frame(asEmpty) {
     const shown = asEmpty ? '' : composer
@@ -198,6 +217,7 @@ function onComposerSubmit(handler) {
           cursor = composer.length
           lastSubmitted = ''
         }
+        did('esc')
         // ORCH_FAKE_INTERRUPT_TRANSCRIPT: record the interruption the way Claude Code does --
         // in the TRANSCRIPT, as a user message, and with no hook of any kind (#225). That
         // combination is the whole point: a child that is silent on every hook conclave listens
@@ -207,8 +227,8 @@ function onComposerSubmit(handler) {
         // but the screen still shows the frame from before the ESC until that long after it.
         // The stale picture #560's retry must not read as the composer's state.
         const drawDelay = Number(process.env.ORCH_FAKE_DRAW_DELAY_MS || 0)
-        if (drawDelay > 0) setTimeout(draw, drawDelay)
-        else draw()
+        if (drawDelay > 0) setTimeout(draw, drawDelay, false, 'frame after esc')
+        else draw(false, 'frame after esc')
         // ORCH_FAKE_FLICKER_MS: that long after the ESC, a screen that starts redrawing every
         // 50 ms and never stops, each frame showing an EMPTY composer while the composer holds
         // the restored prompt. Before it starts the screen is quiet, so a reader that remembered
@@ -268,6 +288,7 @@ function onComposerSubmit(handler) {
           composer = ''
           cursor = 0
         }
+        did('ctrl+c')
       } else {
         const prompt = composer
         composer = ''
@@ -275,7 +296,13 @@ function onComposerSubmit(handler) {
         lastSubmitted = prompt
         handler(prompt)
       }
-      draw()
+      // ORCH_FAKE_SUBMIT_DRAW_DELAY_MS: a submit's frame is written that long after its hook is
+      // posted, so an ESC sent on the hook gets there first. Drawn empty, as the submit left it,
+      // whatever the ESC has put back in the composer since.
+      const entered = k === '\\r' || k === '\\n'
+      const submitDelay = Number(process.env.ORCH_FAKE_SUBMIT_DRAW_DELAY_MS || 0)
+      if (entered && submitDelay > 0) setTimeout(draw, submitDelay, true, 'submit frame')
+      else draw(false, entered ? 'submit frame' : undefined)
     }
   }
   process.stdin.on('data', function (d) {

@@ -26,6 +26,8 @@ import { CLAUDE_INTERRUPTIONS, parseClaude } from '../transcript/parse.ts'
 import { ABSENT_LITERAL_CANARY, installedBundle } from '../registry/installedBundle.ts'
 import { ClaudePtyHookAdapter, readComposer } from './claude.ts'
 import { installFakeClis } from './fakeCli.ts'
+import { PtyProcess } from '../process/pty.ts'
+import { sendOutcome } from '../testkit/sendOutcome.ts'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 
 // Same reasoning as `promptFidelity.test.ts`: the adapter booted here makes a run directory
@@ -234,8 +236,9 @@ test('#571 a child whose composer reads EMPTY after the ESC is refused, not retr
   // restored nothing: typing would have been safe. But its one empty frame is the same picture as
   // the submit's own frame arriving late, and nothing on the screen tells the two apart.
   const error = await corruptedSend('records, restores nothing')
-  assert.ok(error, 'an empty first frame must not authorise the re-send')
-  assert.match(error.message, /first composer frame after the ESC was empty/)
+  assert.ok(error, 'an empty frame must not authorise the re-send')
+  assert.match(error.message, /cancelled prompt was not seen back in the composer 4000 ms after the child confirmed the turn ended/)
+  assert.match(error.message, /the last reading was an empty composer/)
   const prompts = readFileSync(TRANSCRIPT, 'utf8').split('\n').filter((line) => line !== '')
   assert.equal(prompts.length, 2, 'the cancelled attempt and the interruption, and nothing typed after them')
 })
@@ -279,58 +282,117 @@ test('#560 a cancelled prompt the child RESTORES to its composer is not sent twi
   //
   // #444 is NOT evidence of this. Its retry was refused rather than typed, and its first
   // accepted prompt was already oversized. It exercises the related recovery path only.
-  const message = ['the first line of an instruction', '', 'and a last line, mangled exactly once'].join('\n')
-  const knobs = {
-    ORCH_FAKE_LOSE: 'tail:9',
-    ORCH_FAKE_LOSE_TURNS: '1',
-    ORCH_FAKE_WRITE_TRANSCRIPT: '1',
-    ORCH_FAKE_INTERRUPT_TRANSCRIPT: '1',
-    ORCH_FAKE_RESTORE_ON_ESC: '1',
-  }
-  writeFileSync(TRANSCRIPT, '')
-  Object.assign(process.env, knobs)
-  let session: ClaudePtyHookAdapter | undefined
-  try {
-    session = await ClaudePtyHookAdapter.start({
-      cwd: RUN,
-      role: 'implementer' as const,
-      readyTimeoutMs: 20_000,
-      promptRecoveryMs: 6_000,
-    })
-    const outcome = await session.send(message, { kind: 'orchestrator' }).then(
-      (key) => ({ key: String(key), error: undefined }),
-      (e: Error) => ({ key: undefined, error: e.message }),
-    )
-
-    // The child's own transcript, which holds what its composer submitted. Checked before the
-    // outcome because it names the defect, where the outcome only says the retry was spent.
-    const records = readFileSync(TRANSCRIPT, 'utf8')
-      .split('\n')
-      .filter((line) => line !== '')
-      .map(textOf)
-    assert.deepEqual(
-      records,
-      [message, '[Request interrupted by user]', message],
-      'the cancelled attempt, the interruption, then exactly ONE copy of the message',
-    )
-    assert.equal(outcome.error, undefined, `the retry should have resolved: ${outcome.error ?? ''}`)
-    assert.equal(outcome.key, 'fake-turn-2', 'and with the turn that took the whole message')
-  } finally {
-    for (const name of Object.keys(knobs)) delete process.env[name]
-    await session?.close()
-  }
+  const sent = await restoredComposerSend({})
+  // The child's own transcript, which holds what its composer submitted. Checked before the
+  // outcome because it names the defect, where the outcome only says the retry was spent.
+  assertRecords(
+    sent,
+    [sent.message, '[Request interrupted by user]', sent.message],
+    'the cancelled attempt, the interruption, then exactly ONE copy of the message',
+  )
+  assert.equal(sent.error, undefined, `the retry should have resolved: ${sent.error ?? ''}`)
+  assert.equal(sent.key, 'fake-turn-2', 'and with the turn that took the whole message')
 })
+
+interface RestoredSend {
+  message: string
+  /** The turn `send()` resolved with. */
+  key: string | undefined
+  /** Or why it did not. */
+  error: string | undefined
+  /** What the child's composer submitted, verbatim. */
+  records: string[]
+  actions: readonly { kind: string; at: number }[]
+  /** When `send()` was called and when it settled, on the clock the child's times use. */
+  sentAt: number
+  settledAt: number
+  /** When the records were read, which is the fixture's own wait later. */
+  readAt: number
+  /** What the child logged through ORCH_FAKE_TIMES, in the order it happened. */
+  childTimes: readonly { what: string; at: number }[]
+}
+
+/** One log of child times per send, so a child that outlives its test cannot write in the next. */
+let restoredSends = 0
+
+/**
+ * `why`, and then why `send()` ended as it did (#649).
+ *
+ * For a check made BEFORE the outcome's own, which would otherwise hide the refusal that explains
+ * it: the records go first because they name the defect, and a fixture's own precondition because
+ * nothing after it means anything without it. Times are from the call to `send()`. The child's are
+ * its own, not when its output arrived here. A step is "not seen" if it had not happened when the
+ * records were read: a late redraw can still have been on its way.
+ */
+function explained(sent: RestoredSend, why: string): string {
+  const times = (label: string, steps: readonly { at: number }[]): string =>
+    `  ${label}: ${steps.map((s) => `+${s.at - sent.sentAt} ms`).join(', ') || 'not seen'}`
+  const child = (what: string) => sent.childTimes.filter((s) => s.what === what)
+  const conclave = (kind: string) => sent.actions.filter((a) => a.kind === kind)
+  return [
+    why,
+    `  ${sendOutcome(sent)}`,
+    times('send() settled', [{ at: sent.settledAt }]),
+    times("child drew the submit's frame", child('submit frame')),
+    times('conclave sent the ESC', conclave('cancel')),
+    times('child handled the ESC', child('esc')),
+    times('child drew after the ESC', child('frame after esc')),
+    times('conclave sent the Ctrl+C', conclave('raw')),
+    times('child handled the Ctrl+C', child('ctrl+c')),
+    times('records read', [{ at: sent.readAt }]),
+  ].join('\n')
+}
+
+/** Compare what the child's composer submitted. */
+function assertRecords(sent: RestoredSend, expected: string[], why: string): void {
+  assert.deepEqual(sent.records, expected, explained(sent, why))
+}
+
+/** How the frame `ORCH_FAKE_LATE_SUBMIT_FRAME` wrote to `path` reads, once it is known to be there. */
+function lateFrame(sent: RestoredSend, path: string): ReturnType<typeof readComposer> {
+  assert.ok(existsSync(path), explained(sent, 'the late frame was released'))
+  return readComposer(readFileSync(path, 'utf8'), 120, 40)
+}
+
+/**
+ * Hold the child's prompt hook back until the empty frame its submit drew has reached `pty`.
+ *
+ * The ESC goes out on that hook, and nothing orders the two: the hook is a POST and the frame is
+ * terminal output. For a test that needs the frame to be STALE -- from before the ESC -- this is
+ * what makes it so, where otherwise it may land after and be the #571 case instead. The frame is
+ * waited for, not a time. Resolves to whether it came.
+ */
+function hookAfterSubmitFrame(session: ClaudePtyHookAdapter, pty: PtyProcess): Promise<boolean> {
+  const { cols, rows } = pty.size
+  const landed = pty.waitForOutput((all) => readComposer(all, cols, rows).state === 'empty', 10_000)
+  const adapter = session.receiver.listeners('delivery')
+  session.receiver.removeAllListeners('delivery')
+  session.receiver.on('delivery', (d) => {
+    const deliver = () => adapter.forEach((listener) => listener(d))
+    if (d.event === 'UserPromptSubmit') void landed.then(deliver)
+    else deliver()
+  })
+  return landed
+}
 
 /**
  * A corrupted, cancelled send at a child that RESTORES the prompt, with one more knob: how the
- * child lets the retry see its composer. What comes back is the send's outcome and what the
- * child's composer submitted, in order.
+ * child lets the retry see its composer. What comes back is the send's outcome, what the child's
+ * composer submitted, in order, and when each step happened.
+ *
+ * `staleFrame`: the frame the submit drew is on the adapter's screen before the ESC is sent. See
+ * `hookAfterSubmitFrame`.
  */
 async function restoredComposerSend(
   extra: Record<string, string>,
-  message = ['the first line of an instruction', '', 'and a last line, mangled exactly once'].join('\n'),
-): Promise<{ error: string | undefined; records: string[]; actions: readonly { kind: string }[] }> {
+  {
+    message = ['the first line of an instruction', '', 'and a last line, mangled exactly once'].join('\n'),
+    staleFrame = false,
+  } = {},
+): Promise<RestoredSend> {
+  const times = join(RUN, `child-times-${++restoredSends}`)
   const knobs = {
+    ORCH_FAKE_TIMES: times,
     ORCH_FAKE_LOSE: 'tail:9',
     ORCH_FAKE_LOSE_TURNS: '1',
     ORCH_FAKE_WRITE_TRANSCRIPT: '1',
@@ -341,6 +403,9 @@ async function restoredComposerSend(
   writeFileSync(TRANSCRIPT, '')
   Object.assign(process.env, knobs)
   let session: ClaudePtyHookAdapter | undefined
+  let pty: PtyProcess | undefined
+  const spawn = PtyProcess.spawn
+  PtyProcess.spawn = async (opts) => (pty = await spawn.call(PtyProcess, opts))
   try {
     session = await ClaudePtyHookAdapter.start({
       cwd: RUN,
@@ -348,30 +413,99 @@ async function restoredComposerSend(
       readyTimeoutMs: 20_000,
       promptRecoveryMs: 6_000,
     })
-    const error = await session.send(message, { kind: 'orchestrator' }).then(
-      () => undefined,
-      (e: Error) => e.message,
+    assert.ok(pty, 'the adapter started a terminal')
+    const landed = staleFrame ? hookAfterSubmitFrame(session, pty) : undefined
+    const sentAt = Date.now()
+    const outcome = await session.send(message, { kind: 'orchestrator' }).then(
+      (key) => ({ key: String(key), error: undefined }),
+      (e: Error) => ({ key: undefined, error: e.message }),
     )
+    // Taken here: the wait below is the fixture's, and is no part of how long the send took.
+    const settledAt = Date.now()
     // Long enough for a re-send that was typed to have reached the child's transcript, so an
     // absent third record is the retry not typing rather than the read being early.
     await new Promise((r) => setTimeout(r, 1_000))
+    const readAt = Date.now()
     const records = readFileSync(TRANSCRIPT, 'utf8')
       .split('\n')
       .filter((line) => line !== '')
       .map(textOf)
-    return { error, records: records.map((r) => (r === message ? 'MESSAGE' : r)), actions: [...session.inputLog] }
+    const sent = {
+      message,
+      ...outcome,
+      records,
+      actions: [...session.inputLog],
+      sentAt,
+      settledAt,
+      readAt,
+      childTimes: (existsSync(times) ? readFileSync(times, 'utf8') : '')
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as { what: string; at: number }),
+    }
+    if (landed) assert.ok(await landed, explained(sent, "the submit's frame reached the adapter before the ESC"))
+    return sent
   } finally {
+    PtyProcess.spawn = spawn
     for (const name of Object.keys(knobs)) delete process.env[name]
     await session?.close()
   }
 }
 
+test('#649 a records mismatch shows why the send was refused, and when each step happened', async () => {
+  // The #560 late-redraw test failed once in CI with only the two lists to show for it. `send()`
+  // had said what was missing, and nothing printed it. Real sends are compared here against
+  // records they did not produce, so the message is the one a real failure would carry.
+  const messageOf = (sent: RestoredSend): string => {
+    try {
+      assertRecords(sent, ['not what the child recorded'], 'the reason given')
+    } catch (e) {
+      assert.ok(e instanceof assert.AssertionError)
+      assert.deepEqual(e.actual, sent.records, 'the lists are still there to compare')
+      return e.message
+    }
+    return assert.fail('the records should not have matched')
+  }
+
+  // Refused, having seen only an empty frame: the restore is never drawn and no Ctrl+C is sent, and a
+  // step that was not seen has to be said rather than left out.
+  const refused = await restoredComposerSend({ ORCH_FAKE_LATE_SUBMIT_FRAME: join(RUN, 'late-submit-frame-649') })
+  const why = messageOf(refused)
+  assert.ok(refused.error)
+  assert.match(why, /^the reason given\n/)
+  assert.ok(why.includes(refused.error), `the refusal itself is in the message: ${why}`)
+  assert.match(why, /child drew the submit's frame: \+\d+ ms/)
+  assert.match(why, /child handled the ESC: \+\d+ ms/)
+  assert.match(why, /child drew after the ESC: not seen/)
+  assert.match(why, /child handled the Ctrl\+C: not seen/)
+  assert.match(why, /send\(\) settled: \+\d+ ms/)
+
+  // Recovered: every step happens, in this order, and the redraw is as late as it was asked to be.
+  const resolved = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '1000' })
+  const all = messageOf(resolved)
+  const at = (what: string): number => {
+    const line = all.split('\n').find((l) => l.trim().startsWith(`${what}: +`))
+    assert.ok(line, `${what} has a time in: ${all}`)
+    return Number(/\+(\d+) ms/.exec(line)?.[1])
+  }
+  const submit = at("child drew the submit's frame")
+  const esc = at('child handled the ESC')
+  const restore = at('child drew after the ESC')
+  const ctrlC = at('child handled the Ctrl+C')
+  const settled = at('send() settled')
+  assert.ok(at('records read') - settled >= 990, `the fixture's wait is not counted as the send's: ${all}`)
+  assert.ok(submit <= esc && restore <= ctrlC && ctrlC <= settled, `in the order they happened: ${all}`)
+  // Less a little: the child's timer and its clock do not round the same way.
+  assert.ok(restore - esc >= 990, `the redraw is timed when it was drawn, not when the ESC came: ${all}`)
+})
+
 test('#560 a composer the clear did not empty is NOT typed into, and says so', async () => {
   // The guard that makes the fix safe rather than lucky. The child restores the prompt and its
   // Ctrl+C does nothing -- a CLI that rebound the key looks like this from outside. Typing now
   // is the #560 defect again, so the retry must look AFTER its keystroke and refuse.
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_CTRL_C_INERT: '1' })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  const sent = await restoredComposerSend({ ORCH_FAKE_CTRL_C_INERT: '1' })
+  const { error } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
   assert.match(error, /composer still held \d+ B/)
   // The diagnosis is the composer's, not the transport's: that was the wrong one #560 produced.
@@ -382,8 +516,9 @@ test('#560 a composer the clear did not empty is NOT typed into, and says so', a
 test('#560 a composer that cannot be READ is not typed into either', async () => {
   // The other half: a screen with no composer on it is not an empty composer. A reader that
   // defaulted to "empty" when it found nothing would type here and double the prompt.
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_NO_SCREEN: '1' })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  const sent = await restoredComposerSend({ ORCH_FAKE_NO_SCREEN: '1' })
+  const { error } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
   // No frame at all, so nothing drawn after the ESC either; the refusal names both.
   assert.match(error, /had not redrawn its composer/)
@@ -399,16 +534,27 @@ test('#560 a frame from BEFORE the ESC does not authorise the re-send: a late re
   //
   // 2.5 s puts the redraw after the cancellation's own wait, where a reader of the current
   // screen would already have typed, and inside the bound the retry gives a fresh frame.
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '2500' })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]', 'MESSAGE'], 'one copy, after the late frame')
+  const sent = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '2500' }, { staleFrame: true })
+  const { error } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]', sent.message], 'one copy, after the late frame')
   assert.equal(error, undefined, `the retry should have resolved: ${error ?? ''}`)
 })
 
 test('#560 and a child that never redraws after the ESC is refused, not trusted', async () => {
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_DRAW_DELAY_MS: '60000' })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  // The one frame there is has to be from before the ESC, or this is the #571 case below and the
+  // refusal is rightly the other one. Drawn late here on purpose, after the hook, so that order
+  // is always the fixture's doing and never the machine's.
+  const sent = await restoredComposerSend(
+    { ORCH_FAKE_DRAW_DELAY_MS: '60000', ORCH_FAKE_SUBMIT_DRAW_DELAY_MS: '200' },
+    { staleFrame: true },
+  )
+  const { error } = sent
+  const entered = sent.actions.find((a) => a.kind === 'submit')!.at
+  const drawn = sent.childTimes.find((c) => c.what === 'submit frame')?.at ?? 0
+  assert.ok(drawn - entered >= 150, explained(sent, 'the frame was drawn late, or nothing here tests the order'))
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
-  assert.match(error, /had not redrawn its composer \d+ ms after the ESC/)
+  assert.match(error, /had not redrawn its composer 4000 ms after the child confirmed the turn ended/)
   assert.doesNotMatch(error, /transport to this seat is not delivering/)
 })
 
@@ -420,25 +566,63 @@ test('#571 a pre-ESC frame that LANDS after the ESC was written does not authori
   // before handling it, and draws nothing after. No frame ever shows what the ESC left behind.
   const released = join(RUN, 'late-submit-frame')
   rmSync(released, { force: true })
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_LATE_SUBMIT_FRAME: released })
+  const sent = await restoredComposerSend({ ORCH_FAKE_LATE_SUBMIT_FRAME: released })
+  const { error } = sent
   // The fixture first: a frame that was never released, or was not an empty composer, would
   // leave a refusal below that says nothing about #571.
-  assert.equal(readComposer(readFileSync(released, 'utf8'), 120, 40).state, 'empty', 'the late frame reads as empty')
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  assert.equal(lateFrame(sent, released).state, 'empty', explained(sent, 'the late frame reads as empty'))
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
-  assert.match(error, /first composer frame after the ESC was empty/)
+  assert.match(error, /cancelled prompt was not seen back in the composer 4000 ms after the child confirmed the turn ended/)
+  assert.match(error, /the last reading was an empty composer/)
   assert.doesNotMatch(error, /transport to this seat is not delivering/)
+})
+
+test('#649 a late submit frame does not end the wait for a restore that is still coming', async () => {
+  // The #560 late-redraw test and the #571 one above, at once: the submit's empty frame lands after
+  // the ESC was written, AND the child draws the restored prompt 2.5 s later, inside the bound the
+  // retry gives a fresh frame. The empty frame still authorises nothing. But it is not the last
+  // word either: what the retry needs to see is on its way, and is there to be waited for.
+  const released = join(RUN, 'late-submit-frame-then-restore')
+  rmSync(released, { force: true })
+  const sent = await restoredComposerSend({ ORCH_FAKE_LATE_SUBMIT_FRAME: released, ORCH_FAKE_DRAW_DELAY_MS: '2500' })
+  // The fixture first, as above: without an empty frame landing after the ESC this is only #560.
+  assert.equal(lateFrame(sent, released).state, 'empty', explained(sent, 'the late frame reads as empty'))
+  assertRecords(sent, [sent.message, '[Request interrupted by user]', sent.message], 'one copy, after the restore was seen and cleared')
+  assert.equal(sent.error, undefined, `the retry should have resolved: ${sent.error ?? ''}`)
+  assert.equal(sent.actions.filter((a) => a.kind === 'raw').length, 1, 'one Ctrl+C, and never a second')
+})
+
+test('#649 nor does a late submit frame that cannot be READ, being cut short', async () => {
+  // The same late frame with its last bytes missing: a whole box, fresh and quiet, and
+  // the cursor not shown yet, so it reads neither empty nor text. As with the empty one, that is a
+  // reason to type nothing and no reason to stop looking: the restore is drawn 2.5 s later.
+  const released = join(RUN, 'torn-submit-frame-then-restore')
+  rmSync(released, { force: true })
+  const sent = await restoredComposerSend({
+    ORCH_FAKE_LATE_SUBMIT_FRAME: released,
+    ORCH_FAKE_TEAR_SUBMIT_FRAME: '1',
+    ORCH_FAKE_DRAW_DELAY_MS: '2500',
+  })
+  // The fixture first. A frame with no box on it was always waited past; this one has to have one.
+  const torn = lateFrame(sent, released)
+  assert.equal(torn.state, 'unknown', explained(sent, 'the torn frame cannot be read'))
+  assert.ok(torn.drawnAt >= 0, explained(sent, 'and it has a composer box'))
+  assertRecords(sent, [sent.message, '[Request interrupted by user]', sent.message], 'one copy, after the restore was seen and cleared')
+  assert.equal(sent.error, undefined, `the retry should have resolved: ${sent.error ?? ''}`)
+  assert.equal(sent.actions.filter((a) => a.kind === 'raw').length, 1, 'one Ctrl+C, and never a second')
 })
 
 test('#571 after the Ctrl+C, an empty frame drawn BEFORE it does not authorise the re-send', async () => {
   // The restored text was seen and one Ctrl+C sent, and the screen now reads empty. But the box
   // it reads was drawn before the Ctrl+C -- past the ESC's mark, short of the Ctrl+C's -- and the
   // composer still holds the prompt. Only a frame past the Ctrl+C's own mark says it cleared.
-  const { error, records, actions } = await restoredComposerSend({
+  const sent = await restoredComposerSend({
     ORCH_FAKE_STALE_BOX: '1',
     ORCH_FAKE_CTRL_C_INERT: '1',
   })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  const { error, actions } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
   assert.match(error, /had not redrawn its composer \d+ ms after one Ctrl\+C/)
   assert.equal(actions.filter((a) => a.kind === 'raw').length, 1, 'one Ctrl+C, and never a second')
@@ -464,7 +648,7 @@ test('#560 a quiet spell EARLIER does not settle a screen still changing at the 
       ORCH_FAKE_FLICKER_GAPS: gaps,
     })
     error = sent.error
-    assert.deepEqual(sent.records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+    assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
     assert.ok(error, 'a send whose retry was held must not resolve')
     if (!existsSync(gaps)) break
     t.diagnostic(`attempt ${attempt}: the child stalled for ${readFileSync(gaps, 'utf8').trim().split('\n').join(', ')} ms`)
@@ -478,27 +662,30 @@ test('#560 after the Ctrl+C, a fresh, settled frame that cannot PROVE the compos
   // The restored prompt reads as text and is cleared; the child redraws at once and the screen
   // goes quiet -- fresh and settled both -- but leaves the cursor below the box, so the now-blank
   // composer row cannot be told from a row of spaces. Clearing is not proof of clear: refused.
-  const { error, records } = await restoredComposerSend({ ORCH_FAKE_CURSOR_ASTRAY: '1' })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  const sent = await restoredComposerSend({ ORCH_FAKE_CURSOR_ASTRAY: '1' })
+  const { error } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
   assert.match(error, /after one Ctrl\+C the composer could not be read from the screen: .*cursor/)
 })
 
 test('#560 before any clear, a fresh, settled frame the composer cannot be READ from is refused', async () => {
   // The restore is drawn faint. Dim is how the placeholder is drawn, not a licence to ignore
-  // what else is dim, so the first look at the composer says neither empty nor text. Treat that
+  // what else is dim, so every look at the composer says neither empty nor text. Treat that
   // as empty and the re-send lands after the restored prompt; treat it as text and a Ctrl+C goes
   // at a composer nobody has seen. Neither: nothing is typed, not even the Ctrl+C.
   //
   // ONE line, because a taller box is text whatever it is drawn in -- its height says it holds a
   // newline -- and that case is cleared and retried, correctly, on the evidence of the height.
-  const { error, records, actions } = await restoredComposerSend(
+  const sent = await restoredComposerSend(
     { ORCH_FAKE_DRAW_FAINT: '1' },
-    'a one-line instruction, mangled exactly once',
+    { message: 'a one-line instruction, mangled exactly once' },
   )
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+  const { error, actions } = sent
+  assertRecords(sent, [sent.message, '[Request interrupted by user]'], 'nothing was typed after the cancellation')
   assert.ok(error, 'a send whose retry was held must not resolve')
-  assert.match(error, /the composer could not be read from the screen: the composer shows faint text/)
+  assert.match(error, /cancelled prompt was not seen back in the composer 4000 ms after the child confirmed the turn ended/)
+  assert.match(error, /at the last reading the composer could not be read from the screen: the composer shows faint text/)
   assert.equal(actions.filter((a) => a.kind === 'raw').length, 0, 'and no key was sent to clear it')
 })
 

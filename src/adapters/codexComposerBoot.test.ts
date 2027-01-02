@@ -18,6 +18,7 @@ import test, { describe } from 'node:test'
 
 import { PtyProcess } from '../process/pty.ts'
 import { renderScreen, rowText } from '../process/terminalScreen.ts'
+import { sendOutcome } from '../testkit/sendOutcome.ts'
 import { containAdapterRunDirs, suiteTempDir } from '../testkit/tempDir.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 
@@ -256,10 +257,14 @@ describe('#601 a composer with the cursor in it is ready', { concurrency: 6 }, (
     const file = standIn({ steps: [at(0, recorded('recap-dismissed', 'recap'))] })
     const s = await startOn(file, 8_000, DEFAULT)
     try {
-      void s.send('say it', { kind: 'orchestrator' }).catch(() => {})
+      let outcome: { error: string | undefined } | undefined
+      void s.send('say it', { kind: 'orchestrator' }).then(
+        () => void (outcome = { error: undefined }),
+        (e: Error) => void (outcome = { error: e.message }),
+      )
       const until = Date.now() + 5_000
       while (!inputTo(file).endsWith('\r') && Date.now() < until) await new Promise((r) => setTimeout(r, 25))
-      assert.equal(inputTo(file), '\x1b[200~say it\x1b[201~\r')
+      assert.equal(inputTo(file), '\x1b[200~say it\x1b[201~\r', `what the child was sent. ${sendOutcome(outcome)}`)
     } finally {
       await s.close('abandoned')
     }
