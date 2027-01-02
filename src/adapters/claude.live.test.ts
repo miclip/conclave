@@ -35,6 +35,7 @@ import { PtyProcess } from '../process/pty.ts'
 import { InputQueue } from '../process/input.ts'
 import type { AgentEvent, SessionSnapshot, TurnEndEvent } from '../contract/session.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { standingOutcomes } from '../testkit/withdrawals.ts'
 
 /**
  * The run directories the adapters this file boots make for themselves, contained (#211).
@@ -86,13 +87,7 @@ const endOf = (events: AgentEvent[]): TurnEndEvent | undefined =>
  * assertion and caught it; Claude shared the bypass and did not.
  */
 function assertConverges(events: AgentEvent[], snap: SessionSnapshot, label: string): void {
-  const withdrawn = new Set(events.filter((e) => e.type === 'revision').flatMap((e) => e.replaces))
-  const folded = new Map<string, string>()
-  for (const e of events) {
-    if (e.type === 'turn_end' && !withdrawn.has(e.seq) && e.turnKey) {
-      folded.set(String(e.turnKey), e.verdict.outcome)
-    }
-  }
+  const folded = standingOutcomes(events)
   const authoritative = new Map(
     snap.turns.filter((t) => t.state !== 'in_progress').map((t) => [String(t.key), t.state]),
   )

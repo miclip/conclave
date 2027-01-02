@@ -21,6 +21,7 @@ import { defaultRegistry, CODEX_PROMPT_ON_APPROVAL_ARGS } from '../registry/buil
 import { squash } from '../process/pty.ts'
 import { currentVersion } from '../conformance/suite.ts'
 import type { CodexPtyHookAdapter } from './codex.ts'
+import { standingOutcomes } from '../testkit/withdrawals.ts'
 
 const CWD = process.cwd()
 const skip =
@@ -119,13 +120,7 @@ class Recorder {
  * diverge are the ones whose verdict changes after it was first reported.
  */
 function assertConverges(events: AgentEvent[], snap: SessionSnapshot, label: string): void {
-  const withdrawn = new Set(events.filter((e) => e.type === 'revision').flatMap((e) => e.replaces))
-  const folded = new Map<string, string>()
-  for (const e of events) {
-    if (e.type === 'turn_end' && !withdrawn.has(e.seq) && e.turnKey) {
-      folded.set(String(e.turnKey), e.verdict.outcome)
-    }
-  }
+  const folded = standingOutcomes(events)
   const authoritative = new Map(
     snap.turns.filter((t) => t.state !== 'in_progress').map((t) => [String(t.key), t.state]),
   )

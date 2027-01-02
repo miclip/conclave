@@ -299,21 +299,21 @@ export class FakeRotationSession implements AgentSession {
          * otherwise, because that is the spelling the ADAPTERS produce: `Claude#apply` and
          * Codex's equivalent both emit `reason: 'late_signal'` when a verdict is withdrawn.
          *
-         * `'compaction'` is the other one worth writing, and it is not synthetic. The reason
+         * `'compaction'` is the other one worth writing. The reason
          * comes from the transcript layer rather than an adapter: `TranscriptSessionView` emits
          * it two ways, and only one of them can withdraw anything.
          *
          *   - a transcript that DECLARES a compaction yields `replaces: []`
-         *     (`src/transcript/reconcile.ts:681`), which withdraws nothing;
+         *     (`src/transcript/reconcile.ts:693`), which withdraws nothing;
          *   - a rewrite yields `reason: fresh > 0 ? 'compaction' : 'rewrite'`
-         *     (`src/transcript/reconcile.ts:595`) over whatever it found already emitted
-         *     (`src/transcript/reconcile.ts:596`).
+         *     (`src/transcript/reconcile.ts:605`) over whatever it found already emitted
+         *     (`src/transcript/reconcile.ts:606`).
          *
-         * So `compaction` WITH a withdrawal is one shape rather than a guarantee of the rewrite
-         * path: a fresh compaction marker, and a verdict already emitted for the rewrite to
-         * find. That shape is #66 -- the evidence a verdict rested on is no longer in the file,
-         * so the claim goes with it. A rewrite with no fresh marker is `'rewrite'`, and one that
-         * finds nothing emitted replaces nothing, neither of which is this case.
+         * The view counts its own endings in that, and a pty adapter never delivers those, so what
+         * reaches the stream names messages, thinking and tool calls only (#596). A verdict whose
+         * evidence went with the history (#66) is withdrawn by the adapter, as a `late_signal`. So
+         * `compaction` withdrawing an ENDING is a shape the contract's types allow and no shipped
+         * adapter sends; it stays scriptable because of the next paragraph.
          *
          * Nothing downstream branches on the reason -- the relay matches a revision by the
          * sequence it replaces -- which is what a test asserting the compaction case has to be

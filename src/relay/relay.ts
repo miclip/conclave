@@ -1847,9 +1847,9 @@ only read (research, review, search) can use the shared directory freely.`
  *
  * Adapters retract a verdict BY NUMBER — `revision.replaces` names the seq of the
  * `turn_end` being withdrawn (see `#apply` in `adapters/claude.ts`) — so this is an exact
- * link rather than an inference from timing or turn keys. A compaction revision carries an
- * empty `replaces` and therefore never matches, which is correct: compaction rewrites
- * history without contradicting a verdict.
+ * link within one session. A compaction or rewrite revision names only what was read from the
+ * transcript and so never matches an ending. But numbers restart with each session and a rotation
+ * joins two into one `events`, where a retired session's revision can match (#621).
  *
  * The replacement is the next `turn_end` after it. The tracker emits the revision and its
  * successor back to back, and nothing can be sending this participant a new turn at the
@@ -5827,7 +5827,7 @@ export class Relay {
    * writing down because it points at a different mechanism: the loop is suspended at `await
    * deciding` above for the whole pause, so `#halt` cannot run again, and a watchdog `revision`
    * or replacement `turn_end` arriving meanwhile goes to `#trackSupersession`, which amends THE
-   * SAME `RunPause` in place (`src/relay/run.ts:1279`). There was one pause, read twice. The
+   * SAME `RunPause` in place (`src/relay/run.ts:1280`). There was one pause, read twice. The
    * evidence was not re-derived because nothing had re-derived it since it was captured -- which
    * is the same defect, reached by a shorter path than the report proposed.
    *

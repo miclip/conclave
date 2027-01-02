@@ -527,11 +527,11 @@ it appears again, keep the assertion text and the file it came from before anyth
 
 2. Every consumer of a snapshot's `compactionGeneration` on main, and whether a pre-view snapshot can reach it:
 
-   - `#considerRotation` (`src/relay/relay.ts:6138`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6362-6366, :6408-6412, :6434, :6495-6505, :6510-6513`): runs only after a completed implementer turn (`src/relay/relay.ts:9869`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:1119-1131`), unless that turn was a `/review`: its hook names the reviewer's rollout, and there is no view until the session's own is found (#590). Claude's view is created at boot (`src/adapters/claude.ts:1751-1755`). Otherwise it cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2849`) and `assess()` would see no delta.
+   - `#considerRotation` (`src/relay/relay.ts:6138`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6362-6366, :6408-6412, :6434, :6495-6505, :6510-6513`): runs only after a completed implementer turn (`src/relay/relay.ts:9869`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:1122-1134`), unless that turn was a `/review`: its hook names the reviewer's rollout, and there is no view until the session's own is found (#590). Claude's view is created at boot (`src/adapters/claude.ts:1755-1759`). Otherwise it cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2849`) and `assess()` would see no delta.
 
    - `runReport` (`src/relay/report.ts:330-340`): reachable — a never-prompted Codex participant is snapshotted pre-view and the report records 0. But a session that never received a turn has no context and nothing to compact, so a verified read would also return 0; the report is descriptive, nothing acts on it, and it already carries the documented permanent-0 limitation from `KimiPrintAdapter`/`OpenCodeRunAdapter` (`src/adapters/kimi.ts:763`; the OpenCode run-per-turn adapter carried the same limitation and was replaced in #217).
 
-   - `rotate` (`src/rotation/rotate.ts:412`): reachable — both adapters initialize `#state = 'running'` (`src/adapters/claude.ts:2512`, `src/adapters/codex.ts:1633`), so rotating an idle never-prompted Codex seat records `handoff.compactionGeneration: 0` from a pre-view snapshot. On main that field is written once and read nowhere in production (`src/rotation/handoff.ts:80` is the definition; only tests read it). Dead data unless an external embedder reads it — and again the value equals what a verified read of a never-prompted session would produce.
+   - `rotate` (`src/rotation/rotate.ts:412`): reachable — both adapters initialize `#state = 'running'` (`src/adapters/claude.ts:2509`, `src/adapters/codex.ts:1633`), so rotating an idle never-prompted Codex seat records `handoff.compactionGeneration: 0` from a pre-view snapshot. On main that field is written once and read nowhere in production (`src/rotation/handoff.ts:80` is the definition; only tests read it). Dead data unless an external embedder reads it — and again the value equals what a verified read of a never-prompted session would produce.
 
    - Snapshot reads at `src/workspace/sessionRecord.ts:1850` and `src/relay/relay.ts:4888` consume only `snap.turns`; unaffected.
 
@@ -729,3 +729,58 @@ and with the deadline gone the test fails on what came back instead.
   can ask for that: `--check-timeout 0` is refused.
 - **A check whose runner died before naming it is reported, not ended.**
 - **If this process is killed as well as the helper**, nothing ends the group.
+
+---
+
+## What an event's `seq` means, and who may match on it (#596)
+
+Two counters used to feed a Claude or Codex stream, the adapter's and its transcript view's. One
+number could name two events, and a revision could withdraw the wrong one or both.
+
+**The contract now.** `seq` rises strictly in delivery order within one session, and is given when an
+event is put on the stream. Every number in `replaces` names one event already delivered on that
+stream. What the view withdraws but the adapter never delivered (its `turn_start` and `turn_end`) is
+left out, so `replaces` can be empty. Translating the view's numbers costs one entry per content event
+since its last full rewrite, and is dropped there, because the view never names an older one again
+(`endsHistory`). `EventBase.seq` and `RevisionEvent.replaces` carry the definitions.
+
+| Adapter | Counters | Can `replaces` name the wrong event? |
+|---|---|---|
+| `ClaudePtyHookAdapter` | 1, was 2 | No. It could before. |
+| `CodexPtyHookAdapter` | 1, was 2 | No. It could before. |
+| `OpenCodeApiAdapter` | 1 | No. It names only its own last ending, by the number it was sent with. |
+| `KimiPrintAdapter` | 1, from 0 | No. It sends no revisions. |
+| `FakeRotationSession` (tests) | 1 | No. It names its own last ending, or nothing. |
+
+**Nothing changes shape.** Only values change, and only on Claude and Codex, so no schema is bumped.
+
+| Where | What it holds | Effect |
+|---|---|---|
+| Relay, `activeTurn()` | the live stream, matched by number | a rewrite can no longer reopen a finished turn |
+| `status.json` | `pause.verdictOf.endSeq`, an adapter number | names one event; read it against that seat's current session |
+| `conclave events`, `events.ndjson` | the envelope's own `seq`, and the adapter's under `event.seq` | the envelope is as it was; `event.seq` no longer repeats within a session |
+| Run report, `audit()`, `pause.atSeq`, resume | `RelayMessage.seq` | none |
+| Commit trailer `Conclave-Advisor-Turn` | `Task.origin`, the advisor's `turn_end` number | the value differs; it is a label, and nothing matches on it |
+| Rotation | no adapter number in the handoff; degradation reads a revision's `reason`, and the compaction count from `snapshot()` | none, except as below |
+| Conformance | no event numbers | none |
+| Fixtures | `seq` in `spikes/hooks/fixtures` counts captured hooks | none; nothing was re-recorded |
+
+**Within one session, and across two.** Everything above holds within one session's stream, and no
+further. A replacement in the same seat starts its numbers again, and the same number then names an
+event in each.
+
+- *The adapters never match across sessions.* Each has its own numbering, and its `replaces` names
+  only what it delivered itself.
+- *The relay can.* After a rotation it holds both streams in one array and searches all of it, so a
+  retired session's revision can match an ending of its replacement, and lend it the wrong verdict.
+  Run on the relay's own `supersessionOf` with events written by hand, and not in a whole run. It was
+  so before #596 and is not fixed by it: #621.
+- *An operator's unexpired wait may.* It is keyed by seat and `endSeq`, and is not cleared by a
+  rotation. From reading the code only.
+
+**Older readers and older records.** A new run does not restore an older record's `endSeq` as a live
+lookup key: `--resume` replays the routing log as text, and no message in it carries one. A reader
+that matches by number needs no change. In a Claude or Codex record written before this, `event.seq`
+can repeat: match a `late_signal` against `turn_end` events only, and do not resolve a `compaction`
+or `rewrite` list at all, since it is in the view's numbers. In any record, match within one
+session. A replacement's first events are under `<seat>~replacement`, until it takes the seat.

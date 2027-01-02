@@ -26,10 +26,11 @@
 import { hookTimeoutSeconds } from './hookTimeout.ts'
 import { LATE_EVIDENCE_MS, watchForEnding } from './lateEvidence.ts'
 import { sendHookTimeoutDiagnostic } from './sendHookTimeout.ts'
+import { StreamNumbering } from './streamNumbering.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord } from '../contract/session.ts'
+import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord, UnnumberedEvent } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
 import { SEND_TURN_IN_FLIGHT } from '../outcomes/activeTurn.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
@@ -49,7 +50,7 @@ import { renderScreen, rowText, ScreenModel, type Cell, type Screen } from '../p
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import { PINNED_HOOKS_VAR } from '../hooks/client.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
-import { TranscriptSessionView } from '../transcript/reconcile.ts'
+import { TranscriptSessionView, type ViewEvent } from '../transcript/reconcile.ts'
 import { AsyncQueue } from './asyncQueue.ts'
 import { BoundedSingleFlight, type Abandonment } from './boundedReconcile.ts'
 import {
@@ -235,6 +236,8 @@ interface TurnState {
   tracker: TurnVerdictTracker
   /** Seq of the last `turn_end` emitted, so a revision can withdraw it by number. */
   endSeq: number | undefined
+  /** A `turn_end` stands for it, or is being held (#447), when it has no number yet. */
+  ended: boolean
   /** What `#withScreenTail` put on the standing ending, kept so replacing it does not lose it. */
   screenTail?: Provenance | undefined
   assistantText: string | undefined
@@ -1118,7 +1121,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
   #view: TranscriptSessionView | undefined
   #sessionId = ''
   #transcriptPath: string | undefined
-  #seq = 0
+  readonly #numbering = new StreamNumbering()
   #ready = false
   #closed = false
   #closeMode: 'graceful' | 'abandoned' | undefined
@@ -1310,7 +1313,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
         type: 'error',
         message: describeListenerFailure(f),
         fatal: false,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       }),
@@ -1321,7 +1323,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
         type: 'error',
         message: `replayed hook delivery ${d.deliveryId} (${d.event}); ignored`,
         fatal: false,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       }),
@@ -1537,10 +1538,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
     return { hooks: Object.fromEntries(HOOK_EVENTS.map((e) => [e, [entry]])) }
   }
 
-  #next(): number {
-    return ++this.#seq
-  }
-
   /**
    * Tail the transcript while a turn is in flight, so its events exist while they matter.
    *
@@ -1563,11 +1560,12 @@ export class ClaudePtyHookAdapter implements AgentSession {
   readonly #closingDrain = new ClosingDrain()
 
   async #pollTranscript(): Promise<void> {
-    if (!this.#view) return
+    const view = this.#view
+    if (!view) return
     if (this.#polling) return this.#polling
     this.#polling = (async () => {
       try {
-        for (const e of await this.#view!.poll()) {
+        for (const e of await view.poll()) {
           // CONTENT ONLY. The view also derives `turn_start` and `turn_end` from the
           // transcript, and those are the hooks' job: `Stop` proves completion, a parsed
           // `stop_reason` merely suggests it. Emitting both put two lifecycle events in one
@@ -1578,7 +1576,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
           // Until this poller existed the view's events were never emitted at all, so the
           // duplication had nowhere to show up.
           if (e.type === 'turn_start' || e.type === 'turn_end') continue
-          this.#emit(e)
+          this.#emitFromView(e, view)
         }
       } catch {
         // Unreadable mid-write is ordinary; the next tick picks it up.
@@ -1600,7 +1598,11 @@ export class ClaudePtyHookAdapter implements AgentSession {
     this.#tailTimer = undefined
   }
 
-  #emit(e: AgentEvent): void {
+  /** Put an event on the stream, and say what number it was given there. Not overloads: Node 24.0.2 cannot strip them. */
+  #emit(e: UnnumberedEvent): number { return this.#deliver(this.#numbering.own(e)) }
+  /** One that `view` derived, numbered by it. */
+  #emitFromView(e: ViewEvent, view: TranscriptSessionView): number { return this.#deliver(this.#numbering.fromView(view, e)) }
+  #deliver(e: AgentEvent): number {
     // The child SPOKE, as opposed to the turn merely existing. `isChildOutput` owns which events
     // count and why -- it is the contract's answer rather than this adapter's, because #82's
     // launch diagnosis asks the same question of the same events.
@@ -1650,7 +1652,9 @@ export class ClaudePtyHookAdapter implements AgentSession {
         this.#producedBeforeTurn = true
       }
     }
+    // Numbered just above and pushed here: nothing between them may emit, or the order would break.
     this.#events.push(e)
+    return e.seq
   }
 
   /**
@@ -1834,7 +1838,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
         // settings layer, no project hook and no PATH involved at all.
         const known = this.#turns.get(String(key))
         if (known && known.prompt === String(d.payload.prompt ?? '')) {
-          if (known.endSeq === undefined) known.tracker.observeHook('UserPromptSubmit', d.payload)
+          if (!known.ended) known.tracker.observeHook('UserPromptSubmit', d.payload)
           return
         }
         // The previous turn's ending goes out first, and its `#stopTailing` with it: announced
@@ -1863,6 +1867,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
           startedAt: Date.now(),
           tracker,
           endSeq: undefined,
+          ended: false,
           assistantText: undefined,
           produced: false,
           childClosure: undefined,
@@ -1897,7 +1902,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
           type: 'turn_start',
           prompt: turn.prompt,
           turnKey: key,
-          seq: this.#next(),
           at: turn.startedAt,
           provisional: false,
           ...(unsolicited ? { unsolicited: true } : {}),
@@ -1944,7 +1948,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
           tool: String(d.payload.tool_name ?? 'unknown'),
           input: d.payload.tool_input,
           turnKey: turn?.key,
-          seq: this.#next(),
           at: Date.now(),
           provisional: false,
         })
@@ -1999,7 +2002,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
             (d.payload['source'] === undefined ? '' : ` (via ${String(d.payload['source'])})`) +
             `. The launch record is immutable by construction, so it still says ${from}. See #202.`,
           fatal: false,
-          seq: this.#next(),
           at: Date.now(),
           provisional: false,
         })
@@ -2102,7 +2104,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
         ...(agentType === undefined ? {} : { agentType }),
         outstanding: turn.subagents.outstanding,
         turnKey: turn.key,
-        seq: this.#next(),
         at,
         provisional: false,
       })
@@ -2121,7 +2122,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
       paired: change === 'stopped',
       outstanding: turn.subagents.outstanding,
       turnKey: turn.key,
-      seq: this.#next(),
       at,
       provisional: false,
     })
@@ -2220,19 +2220,18 @@ export class ClaudePtyHookAdapter implements AgentSession {
           },
           ...(update.verdict?.provenance ?? []),
         ],
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       })
       turn.endSeq = undefined
+      turn.ended = false
       if (this.#openEnding === turn) this.#openEnding = undefined
     }
 
     if (!update.verdict) return // withdrawn without replacement; the turn is open again
 
-    const seq = this.#next()
-    turn.endSeq = seq
-    const end: TurnEndEvent = {
+    turn.ended = true
+    const end: Omit<TurnEndEvent, 'seq'> = {
       type: 'turn_end',
       verdict: update.verdict,
       synthesized,
@@ -2244,7 +2243,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
       // `TurnEndEvent.transportOpen`.
       ...(this.#openTurnKey === String(turn.key) ? { transportOpen: true } : {}),
       turnKey: turn.key,
-      seq,
       at: Date.now(),
       provisional: false,
     }
@@ -2252,7 +2250,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
     const announce = (): void => {
       this.#stopTailing()
       this.#endedOver = { turn: turn.key, record: this.#view?.lastBuilt()?.turns.at(-1)?.key }
-      this.#emit(end)
+      turn.endSeq = this.#emit(end)
     }
     if (!drain) {
       announce()
@@ -2498,7 +2496,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
         type: 'error',
         message: `child exited unexpectedly (${reason})`,
         fatal: true,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       })
@@ -2702,7 +2699,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
         `#174: the child accepted a corrupted prompt (${bad.mismatch.shape}, ${bad.mismatch.lostBytes} of ` +
         `${bad.mismatch.sentBytes} bytes lost). Cancelling turn ${bad.turnKey} and sending the message once more.`,
       fatal: false,
-      seq: this.#next(),
       at: Date.now(),
       provisional: false,
     })
@@ -3026,7 +3022,6 @@ export class ClaudePtyHookAdapter implements AgentSession {
           message:
             'declined a Claude Code setup modal that was blocking input (Esc). It was not accepted: it offers to read shell history and other repositories, which is not conclave\'s to agree to.',
           fatal: false,
-          seq: this.#next(),
           at: Date.now(),
           provisional: false,
         })

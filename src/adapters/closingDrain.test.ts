@@ -26,6 +26,7 @@ import { installFakeClis } from './fakeCli.ts'
 import { TranscriptSessionView } from '../transcript/reconcile.ts'
 import { wedgeOneTailPoll } from '../transcript/tailWedge.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { assertWithdraws } from '../testkit/withdrawals.ts'
 
 containAdapterRunDirs()
 const { dir: RUN } = installFakeClis()
@@ -312,9 +313,7 @@ for (const agent of AGENTS) {
 
     const order = seen.map(({ e }) => e.type).filter((x) => x === 'turn_end' || x === 'revision')
     assert.deepEqual(order, ['turn_end', 'revision', 'turn_end'], describe(seen))
-    const revision = seen.find(({ e }) => e.type === 'revision')!.e
-    assert.ok(revision.type === 'revision')
-    assert.deepEqual(revision.replaces, [ends(seen)[0]!.e.seq], 'it withdraws the ending consumers were given')
+    assertWithdraws(seen.map(({ e }) => e), ends(seen)[0]!.e, 'the ending consumers were given')
   })
 
   test(`${agent.name}: close() announces a held ending before the stream ends`, async (t) => {
