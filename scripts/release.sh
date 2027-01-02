@@ -910,18 +910,30 @@ git rev-parse "$TAG" >/dev/null 2>&1 && { say "refusing: $TAG already exists"; e
 # Ordinary installs scope to nothing at all now: they create a directory and move a symlink, so
 # there is no run they can reach (#250).
 #
-# A run whose cwd cannot be read is treated as local and refuses. Waiting costs an operator some
-# time; tagging a tree somebody is writing to costs a bad release.
+# A run whose cwd cannot be read is treated as local and refuses, unless it is confirmed to have
+# ended. Waiting costs an operator some time; tagging a tree somebody is writing to costs a bad
+# release. But a run that ends between the `ps` that lists it and the `lsof` that asks where it is
+# has no cwd either, and it is not in flight: counting it refused a release over nothing (#610).
 #
-# That fail-safe is NOT covered by a test, and is recorded as a choice rather than dressed up as
-# a guarantee: producing an unreadable cwd means running this without `lsof` on PATH, and
-# building a PATH that lacks it while keeping git, ps and awk is more fixture than the branch is
-# worth. Mutation confirms the rest of the function; this line is reasoned.
+# So `has_ended` looks again, AFTER `lsof`: before it, the run could still end in between. Only a
+# process table that was read and understood, and does not hold the pid, says it has ended. Not
+# `kill -0`, which fails for another user's process as well as for none. A pid that has been reused
+# reads as still running and refuses, which is the safe side.
+has_ended() {
+  table=$(ps -e -o pid= 2>/dev/null) || return 1
+  # This script's own pid must be there, or the table is not one: empty, partial, somebody else's.
+  printf '%s\n' "$table" | awk -v pid="$1" -v self="$$" '
+    NF != 1 || $1 !~ /^[0-9]+$/ { unclear = 1 }
+    $1 == self { complete = 1 }
+    $1 == pid { running = 1 }
+    END { exit !(complete && !unclear && !running) }'
+}
+
 runs_here() {
   here=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
   for p in $(conclave_runs); do
     cwd=$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | grep '^n' | cut -c2-)
-    if [ -z "$cwd" ]; then echo "$p"; continue; fi
+    if [ -z "$cwd" ]; then has_ended "$p" || echo "$p"; continue; fi
     case "$cwd" in "$here" | "$here"/*) echo "$p" ;; esac
   done
 }

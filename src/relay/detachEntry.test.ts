@@ -25,8 +25,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
+import { waitForChild, watchPid } from '../testkit/childWait.ts'
 import { tempDir } from '../testkit/tempDir.ts'
-import { waitFor } from '../testkit/waitFor.ts'
 import { listSessions } from '../workspace/sessionRecord.ts'
 
 const BIN = join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts')
@@ -105,7 +105,7 @@ test('#250 a detached child is launched from the file its parent is running, not
     // CLI refuses `fake-advisor` by name, and that line reaching the child's own stdio proves
     // the process that started was conclave out of the ORIGINAL directory -- not merely that
     // something other than the stub ran.
-    await waitFor(() => existsSync(marker) || /unknown agent 'fake-advisor'/.test(readFileSync(log, 'utf8')), {
+    await waitForChild(watchPid(detached, () => readFileSync(log, 'utf8')), () => existsSync(marker) || /unknown agent 'fake-advisor'/.test(readFileSync(log, 'utf8')), {
       within: 20_000,
       describe: "the detached child to identify itself, as conclave or as the stub",
     })

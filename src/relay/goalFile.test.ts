@@ -29,8 +29,8 @@ import { main } from '../../bin/conclave.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
+import { waitForChild, watchPid } from '../testkit/childWait.ts'
 import { tempDir } from '../testkit/tempDir.ts'
-import { waitFor } from '../testkit/waitFor.ts'
 import { listSessions } from '../workspace/sessionRecord.ts'
 
 const BIN = join(import.meta.dirname, '..', '..', 'bin', 'conclave.ts')
@@ -309,7 +309,8 @@ async function detachedArgvs(
     child = sessions[0]!.status.pid
     // Two processes: the driver, and the relay it detached. Waited for rather than slept on --
     // the child writes its line before it has finished starting, but not before it has started.
-    await waitFor(() => readFileSync(log, 'utf8').split('\n').filter(Boolean).length >= 2, {
+    const stdio = join(dir, '.conclave', 'sessions', sessions[0]!.status.id, 'stdio.log')
+    await waitForChild(watchPid(child, () => readFileSync(stdio, 'utf8')), () => readFileSync(log, 'utf8').split('\n').filter(Boolean).length >= 2, {
       within: 30_000,
       describe: 'the parent and the detached child to record their own argv',
     })

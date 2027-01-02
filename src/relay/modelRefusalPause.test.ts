@@ -23,6 +23,7 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { runSession } from '../repl/session.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
 import { tempDir } from '../testkit/tempDir.ts'
+import { waitFor } from '../testkit/waitFor.ts'
 import { MODEL_REFUSAL_MESSAGE, UNRELATED_400_ERROR } from '../transcript/modelRefusal.fixture.ts'
 import { resolveSession } from '../workspace/sessionRecord.ts'
 import { describeModelRefusal, seatModelFlag } from './modelRefusal.ts'
@@ -98,6 +99,14 @@ function registryOf(queues: Record<string, AgentSession[]>): AgentRegistry {
   }
   return r
 }
+
+/** Bounded (#641): a loop that never ends outlives its test's timeout and holds the whole run. */
+const supersededBy = (pause: RunPause): Promise<void> =>
+  waitFor(() => pause.superseded?.verdict !== undefined, {
+    within: 10_000,
+    describe: 'the late verdict to supersede the pause',
+    pollMs: 5,
+  })
 
 type Seat = 'advisor' | 'implementer' | 'reviewer'
 const REVIEWER = { id: 'reviewer', agent: 'rev', role: 'reviewer' as const, args: ['-m', 'old-reviewer'] }
@@ -229,12 +238,12 @@ for (const seat of ['advisor', 'implementer'] as const) {
     assert.ok(pause.options.includes('continue') && pause.options.includes('wait'))
 
     failing.lateSignal(REFUSED)
-    while (!pause.superseded?.verdict) await new Promise((r) => setTimeout(r, 5))
+    await supersededBy(pause)
     assert.equal(pause.modelRefusal?.model, `old-${seat}`)
-    assert.match(pause.superseded.note, new RegExp(`--${seat}-args "-m <model>"`))
+    assert.match(pause.superseded!.note, new RegExp(`--${seat}-args "-m <model>"`))
     // Past another refresh: the child still reads as working, which is what puts `wait` back.
     const seen = pause.liveness!.refreshes
-    while (pause.liveness!.refreshes < seen + 2) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => pause.liveness!.refreshes >= seen + 2, { within: 10_000, describe: 'two more liveness refreshes' })
     assertAbortOnly(pause)
     await assert.rejects(run.continue(), /nothing was sent or queued/)
   })
@@ -247,7 +256,7 @@ for (const seat of ['advisor', 'implementer'] as const) {
     assert.ok(pause.optionInvocations.continue && pause.optionInvocations.wait, 'the premise: there was more to withdraw')
 
     failing.lateSignal(REFUSED)
-    while (!pause.superseded?.verdict) await new Promise((r) => setTimeout(r, 5))
+    await supersededBy(pause)
     assert.equal(pause.liveness!.refreshes, 0, 'the premise: nothing has refreshed since')
     assertAbortOnly(pause)
   })
