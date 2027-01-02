@@ -20,11 +20,47 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSy
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { tempDir } from './testkit/tempDir.ts'
+import { killGroup, waitForChild, waitForClose, watchChild, type Watched } from './testkit/childWait.ts'
+import { suiteTempDir, tempDir } from './testkit/tempDir.ts'
 import { waitFor } from './testkit/waitFor.ts'
 
 const REPO = realpathSync(join(import.meta.dirname, '..'))
 const SCRIPT = join(REPO, 'scripts', 'release.sh')
+
+// ISOLATION FOR EVERYTHING THIS FILE STARTS (#610). Set on this process, which the test runner
+// gives the file to itself, because the fixtures' own git calls inherit it as well as the script's.
+//
+// Git reads no configuration but the fixture's, runs no hook, never prompts, and is refused every
+// transport except a local path: a push can reach the bare origin beside the fixture and nothing
+// else. Inherited `GIT_*` goes first, since a `GIT_DIR` from a calling hook would aim all of it at
+// the real repository.
+for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
+Object.assign(process.env, {
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_KEY_0: 'core.hooksPath',
+  GIT_CONFIG_VALUE_0: '/dev/null',
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_ALLOW_PROTOCOL: 'file',
+})
+// npm is a stand-in that runs a package script and refuses everything else. The real one installs
+// on `npm ci`, and asks the registry about its own updates even on `npm run`.
+const SHIMS = suiteTempDir('conclave-release-shims')
+writeFileSync(
+  join(SHIMS, 'npm'),
+  `#!/bin/sh
+if [ "$1" = run ]; then
+  script=$(node -p 'require("./package.json").scripts?.[process.argv[1]] ?? ""' "$2")
+  [ -n "$script" ] || { echo "npm stand-in: no script named $2" >&2; exit 1; }
+  exec sh -c "$script"
+fi
+echo "npm stand-in: refusing npm $*" >&2
+exit 97
+`,
+  { mode: 0o755 },
+)
+process.env.PATH = `${SHIMS}:${process.env.PATH ?? ''}`
 
 function run(args: string[], cwd: string = REPO): { code: number; out: string } {
   const r = spawnSync('sh', [SCRIPT, ...args], { cwd, encoding: 'utf8' })
@@ -53,6 +89,27 @@ function fakeRepo(t: TestContext, version = '9.9.9'): string {
   git('push', '-q', '-u', 'origin', 'main')
   return dir
 }
+
+test('#610 nothing this file starts can reach a remote, the operator\'s git config or hooks, or a registry', (t) => {
+  const dir = fakeRepo(t)
+  const sh = (cmd: string) => {
+    const r = spawnSync('sh', ['-c', cmd], { cwd: dir, encoding: 'utf8' })
+    return { code: r.status, out: `${r.stdout}${r.stderr}` }
+  }
+  // Refused by git before it opens a connection, and `.invalid` never resolves if it is not.
+  for (const url of ['https://host.invalid/x.git', 'ssh://host.invalid/x.git', 'git://host.invalid/x.git']) {
+    assert.match(sh(`git push ${url} main`).out, /transport '\w+' not allowed/, url)
+  }
+  const scopes = sh('git config --list --show-scope').out
+  assert.match(scopes, /^local\t/m, 'the fixture has its own config')
+  assert.doesNotMatch(scopes, /^(system|global)\t/m, 'and no other file contributes to it')
+  const hook = join(dir, '.git', 'hooks', 'pre-commit')
+  mkdirSync(join(hook, '..'), { recursive: true })
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const commit = sh('git -c user.email=t@t -c user.name=t commit -q --allow-empty -m x')
+  assert.equal(commit.code, 0, `a hook ran\n${commit.out}`)
+  assert.match(sh('npm ci --silent').out, /npm stand-in: refusing npm ci/)
+})
 
 test('#182 a version is required, and an unknown flag is refused rather than ignored', () => {
   // Exit 2 for usage, distinct from 1 for a refusal: a caller scripting this must be able to
@@ -324,7 +381,7 @@ function guardSees(pid: number): boolean {
  * the `n` line with its leading `n` cut off -- because the thing being waited for is that THAT
  * command answers, not that some other way of asking the kernel does. An empty string is the
  * state #261 is about: the process exists and its cwd is not yet readable, which the guard
- * deliberately counts as "here".
+ * deliberately counts as "here" while the process is running.
  */
 function cwdOf(pid: number): string {
   const out = execFileSync('sh', ['-c', `lsof -a -p ${pid} -d cwd -Fn 2>/dev/null || true`], { encoding: 'utf8' })
@@ -1255,6 +1312,106 @@ test('#249 a run in ANOTHER repository does not block the tag; one in this repos
   }
 })
 
+/** A pid no system hands out: past the largest `pid_max` Linux allows, and far past macOS's. */
+const ENDED = 99_999_999
+const REAL_PS = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim()
+const REAL_LSOF = spawnSync('sh', ['-c', 'command -v lsof'], { encoding: 'utf8' }).stdout.trim()
+
+/** Every pid the real `ps` has, which includes the script asking and never includes `ENDED`. */
+const SNAPSHOT = `'${REAL_PS}' -e -o pid=`
+
+/**
+ * A host on which the guard is listed a run whose directory `lsof` will not give.
+ *
+ * Shims, because a process cannot be made to exit between two commands of a script on request.
+ * `alsoRunning` is a real process listed beside it, answered for by the real tools. `recheck` is
+ * what answers the guard's second look at the process table. `calls` is every question asked, in
+ * order, so a test can tell a host that was never asked from one that was asked and ignored.
+ */
+function hostWithUnreadableRun(
+  t: TestContext,
+  opts: { recheck?: string; alsoRunning?: number } = {},
+): { dir: string; calls: () => string[] } {
+  const dir = tempDir(t, 'conclave-unreadable-run')
+  const log = join(dir, 'calls.log')
+  const shim = (name: string, body: string) =>
+    writeFileSync(join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`, { mode: 0o755 })
+  const other = opts.alsoRunning === undefined ? ':' : `'${REAL_PS}' -ww -o pid=,command= -p ${opts.alsoRunning}`
+  shim('ps', `case "$*" in
+  *pid=,command=*) echo '${ENDED} node /x/bin/conclave.ts session probe'; ${other} ;;
+  "-e -o pid=") ${opts.recheck ?? SNAPSHOT} ;;
+  *) exec '${REAL_PS}' "$@" ;;
+esac`)
+  shim('lsof', `case "$*" in *${ENDED}*) exit 1 ;; *) exec '${REAL_LSOF}' "$@" ;; esac`)
+  return { dir, calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) }
+}
+
+/** The guard's answer on that host. A release it lets through stops at `npm run test`, as in #249. */
+function guarded(repo: string, host: { dir: string }): { code: number; out: string } {
+  const env = { ...process.env, PATH: `${host.dir}:${process.env.PATH}` }
+  const r = spawnSync('sh', [SCRIPT, '9.9.100'], { cwd: repo, env, encoding: 'utf8' })
+  return { code: r.status ?? -1, out: `${r.stdout}${r.stderr}` }
+}
+
+test('#610 a run that ended before its directory could be read does not block the tag', (t) => {
+  const host = hostWithUnreadableRun(t)
+  const r = guarded(fakeRepo(t), host)
+  assert.doesNotMatch(r.out, /a run is in flight/)
+  assert.match(r.out, /verifying before/, 'the release got past the guard')
+  // AFTER lsof. Asked before it, the run can end in between and the race is only moved.
+  assert.deepEqual(host.calls(), [
+    'ps -ww -eo pid=,command=',
+    `lsof -a -p ${ENDED} -d cwd -Fn`,
+    'ps -e -o pid=',
+  ])
+})
+
+for (const [what, recheck] of [
+  // THE GUARD THAT MUST NOT WEAKEN: it is running, and where is unknown.
+  ['a run that is alive but unreadable', `${SNAPSHOT}; echo ${ENDED}`],
+  // Each of the rest leaves the pid out, so only its own defect stands between it and a skip.
+  ['a second look that fails', `${SNAPSHOT}; exit 1`],
+  ['a second look that says nothing', ':'],
+  ['a second look that does not even list the script asking', 'echo 1'],
+  ['a second look with something in it that is not a pid', `${SNAPSHOT}; echo unreadable`],
+  ['a second look with more than a pid on a line', `${SNAPSHOT}; echo '12 34'`],
+] as const) {
+  test(`#610 ${what} still blocks the tag`, (t) => {
+    const r = guarded(fakeRepo(t), hostWithUnreadableRun(t, { recheck }))
+    assert.match(r.out, /a run is in flight in this repository/)
+    assert.match(r.out, new RegExp(`pid ${ENDED}\\b`), 'and names the run it could not place')
+    assert.doesNotMatch(r.out, /verifying before/)
+    assert.equal(r.code, 1)
+  })
+}
+
+test('#610 a run that has just ended is skipped without hiding a live one beside it', async (t) => {
+  const dir = fakeRepo(t)
+  const entry = join(tempDir(t, 'conclave-fakebin'), 'conclave.ts')
+  writeFileSync(entry, 'setTimeout(() => {}, 60000)\n')
+  const runIn = (cwd: string) => {
+    const c = spawn(process.execPath, [entry, 'session', 'probe'], { cwd, stdio: 'ignore' })
+    t.after(() => c.kill('SIGKILL'))
+    return c
+  }
+  const elsewhere = tempDir(t, 'conclave-elsewhere')
+  const unrelated = runIn(elsewhere)
+  await guardResolves(unrelated, elsewhere, 'unrelated')
+  const host = hostWithUnreadableRun(t, { alsoRunning: unrelated.pid! })
+  const away = guarded(dir, host)
+  assert.doesNotMatch(away.out, /a run is in flight/)
+  assert.match(away.out, /verifying before/, 'one has ended and the other is elsewhere')
+  assert.ok(host.calls().includes(`lsof -a -p ${unrelated.pid} -d cwd -Fn`), 'the live run was really asked about')
+
+  const local = runIn(dir)
+  await guardResolves(local, dir, 'local')
+  const here = guarded(dir, hostWithUnreadableRun(t, { alsoRunning: local.pid! }))
+  assert.match(here.out, /a run is in flight in this repository/)
+  assert.match(here.out, new RegExp(`pid ${local.pid}\\b`))
+  assert.doesNotMatch(here.out, new RegExp(`pid ${ENDED}\\b`), 'the one that ended is not reported as in flight')
+  assert.equal(here.code, 1)
+})
+
 // ---------------------------------------------------------------------------------------
 // #474: the release half that pushes. Everything above exercises `--install-only` or a refusal;
 // these cut a REAL tag into the fixture's bare origin, because the claim is about what happens
@@ -1297,7 +1454,8 @@ function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
   // `user.useConfigOnly` is the switch that makes git refuse the synthesised identity:
   //
   //   printf '[user]\n\tuseConfigOnly = true\n' > /tmp/gitconfig-ci
-  //   GIT_CONFIG_GLOBAL=/tmp/gitconfig-ci node --test --test-name-pattern='#474' src/release.test.ts
+  //   (point GIT_CONFIG_GLOBAL at it in the isolation block at the top of this file)
+  //   node --test --test-name-pattern='#474' src/release.test.ts
   //
   // Without these two lines that is 4 failed and 1 passed -- the `--install-only` test, which
   // commits nothing -- which is exactly the shape Linux CI reported.
@@ -1321,14 +1479,41 @@ function releasable(m: Machine, opts: { slowVersion?: boolean } = {}): void {
   git('push', '-q', 'origin', 'main')
 }
 
-const cut = (m: Machine, env: NodeJS.ProcessEnv = m.env) => {
-  const r = spawnSync('sh', [SCRIPT, '9.9.11'], { cwd: m.repo, env, encoding: 'utf8' })
+/**
+ * Where and with what environment a fixture release is cut: on a machine where nothing else runs.
+ *
+ * The tag guard reads the host's process table, so a release cut against the real one depends on
+ * every other conclave run on the machine (#610). These tests are about what follows the guard;
+ * the guard itself is tested against real processes by #249, which does not come through here.
+ */
+function cutting(m: Machine, env: NodeJS.ProcessEnv = m.env): { cwd: string; env: NodeJS.ProcessEnv } {
+  const quiet = join(m.base, 'quiet')
+  mkdirSync(quiet, { recursive: true })
+  writeFileSync(join(quiet, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  return { cwd: m.repo, env: { ...env, PATH: `${quiet}:${env.PATH}` } }
+}
+
+const cut = (m: Machine, env?: NodeJS.ProcessEnv) => {
+  const r = spawnSync('sh', [SCRIPT, '9.9.11'], { ...cutting(m, env), encoding: 'utf8' })
   return { code: r.status ?? -1, out: `${r.stdout}${r.stderr}` }
 }
 
 /** Asked of the bare origin, not of the local repo: a local tag is not a release. */
 const onOrigin = (m: Machine, tag: string) =>
   execFileSync('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], { cwd: m.repo, encoding: 'utf8' }).trim() !== ''
+
+test('#610 cutting a fixture release does not depend on what else the machine is running', (t) => {
+  // The guard refuses over a run it cannot place, rightly. A fixture's release that met one on the
+  // host stopped there, before the push these tests are about.
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  const host = hostWithUnreadableRun(t, { recheck: 'exit 1' })
+  const r = cut(m, { ...m.env, PATH: `${host.dir}:${m.env.PATH}` })
+  assert.doesNotMatch(r.out, /a run is in flight/)
+  assert.equal(r.code, 0, r.out)
+  assert.ok(onOrigin(m, 'v9.9.11'), `the release got as far as its push\n${r.out}`)
+  assert.deepEqual(host.calls(), [], 'the host process table was never consulted')
+})
 
 test('#474 a release whose install verifies exits 0 and says nothing about a repair', (t) => {
   const m = machine(t, { migrated: true })
@@ -1406,27 +1591,45 @@ test('#474 a release whose install fails part-way names the repair and keeps a n
   assert.equal(realpathSync(m.link), realpathSync(join(m.dir, 'bin', 'conclave')), 'PATH stayed on the old version')
 })
 
+/** A release cut without blocking on it, ended with everything it started when the test is over. */
+function startCut(t: TestContext, m: Machine): { child: ChildProcess; watched: Watched } {
+  const child = spawn('sh', [SCRIPT, '9.9.11'], { ...cutting(m), detached: true })
+  t.after(() => killGroup(child.pid))
+  return { child, watched: watchChild(child) }
+}
+
+/** After the push, and while the new version is still answering its first `--version`. */
+const installStarted = (watched: Watched) =>
+  waitForChild(watched, () => /version directory: /.test(watched.output()), {
+    within: 30_000,
+    describe: 'the install to start after the push',
+  })
+
+test('#610 a release that refuses ends the wait for its install, and the failure says why', async (t) => {
+  // What the next one of these must look like: it used to take the whole 30 s and name neither
+  // the refusal nor the exit.
+  const m = machine(t, { migrated: true })
+  releasable(m)
+  writeFileSync(join(m.repo, 'scratch.txt'), 'uncommitted\n')
+  const { watched } = startCut(t, m)
+  const started = Date.now()
+  await assert.rejects(installStarted(watched), /the install to start after the push.*exited 1.*refusing: the tree has uncommitted changes/s)
+  assert.ok(Date.now() - started < 15_000, 'and did not wait out the bound')
+})
+
 test('#474 a release interrupted between the push and the PATH check names the repair', async (t) => {
   const m = machine(t, { migrated: true })
   releasable(m, { slowVersion: true })
-  const child = spawn('sh', [SCRIPT, '9.9.11'], { cwd: m.repo, env: m.env })
-  let out = ''
-  child.stdout.on('data', (d) => (out += d))
-  child.stderr.on('data', (d) => (out += d))
-  const done = new Promise<number | null>((res) => child.on('close', (code) => res(code)))
-  try {
-    // After the push, and while the new version is still answering its first `--version`.
-    await waitFor(() => /version directory: /.test(out), { within: 30_000, describe: 'the install to start after the push' })
-    child.kill('SIGINT')
-    const code = await done
-    assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${out}`)
-    assert.doesNotMatch(out, /install is on v9\.9\.11/, 'the interrupt landed before the PATH check')
-    assert.notEqual(code, 0, out)
-    assert.match(out, PUBLIC)
-    assert.match(out, REPAIR)
-  } finally {
-    child.kill('SIGKILL')
-  }
+  const { child, watched } = startCut(t, m)
+  await installStarted(watched)
+  child.kill('SIGINT')
+  await waitForClose(watched, { within: 30_000, describe: 'the interrupted release to close' })
+  const out = watched.output()
+  assert.ok(onOrigin(m, 'v9.9.11'), `the tag really reached origin\n${out}`)
+  assert.doesNotMatch(out, /install is on v9\.9\.11/, 'the interrupt landed before the PATH check')
+  assert.notEqual(child.exitCode, 0, out)
+  assert.match(out, PUBLIC)
+  assert.match(out, REPAIR)
 })
 
 test('#474 --install-only never arms the safeguard: its exit codes keep their meaning', (t) => {

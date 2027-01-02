@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { runIntegrationChecks } from '../relay/integrate.ts'
 import { runCheck } from '../rotation/record.ts'
+import { endGroupAndRethrow, requirePid, waitForChild, watchChild } from '../testkit/childWait.ts'
 import { tempDir } from '../testkit/tempDir.ts'
 import { waitFor } from '../testkit/waitFor.ts'
 import { endZombieParentAfter, zombie, ZOMBIE_READY } from '../testkit/zombieGroup.ts'
@@ -39,9 +40,7 @@ function table(): Row[] {
 const LEADER = 'echo $$ > leader; '
 
 function recorded(dir: string, name: string): number {
-  const pid = Number(readFileSync(join(dir, name), 'utf8').trim())
-  assert.ok(pid > 1, `${name} did not record a pid`)
-  return pid
+  return requirePid(Number(readFileSync(join(dir, name), 'utf8').trim()))
 }
 
 /**
@@ -250,11 +249,10 @@ test('an interrupt sent to the helper reaches the check, which is no longer in t
   const dir = tempDir(t, 'conclave-group')
   const helper = spawn(process.execPath, [GROUP_RUNNER_HELPER], { stdio: ['pipe', 'pipe', 'inherit'] })
   t.after(() => helper.kill('SIGKILL'))
-  let out = ''
-  helper.stdout.on('data', (c: Buffer) => (out += c.toString()))
+  const watched = watchChild(helper)
   const closed = new Promise((resolve) => helper.once('close', resolve))
   helper.stdin.end(JSON.stringify({ command: `${LEADER}echo up; sleep 60`, cwd: dir, timeoutMs: 20_000, maxBuffer: 1000 }))
-  await waitFor(() => {
+  await waitForChild(watched, () => {
     try {
       const leader = recorded(dir, 'leader')
       return table().filter((p) => p.pgid === leader).length === 2
@@ -262,10 +260,12 @@ test('an interrupt sent to the helper reaches the check, which is no longer in t
       return false
     }
   }, { within: 10_000, describe: 'the check and its sleep to be running' })
+    // In a group of its own, so ending the helper would not end it.
+    .catch((err) => endGroupAndRethrow(err, () => recorded(dir, 'leader')))
   helper.kill('SIGINT')
   await closed
   assertGone(dir)
-  const [launching, started, header] = out.split('\n')
+  const [launching, started, header] = watched.output().split('\n')
   assert.deepEqual([launching, started], ['launching', `started ${recorded(dir, 'leader')}`])
   const report = JSON.parse(header!) as GroupReport
   assert.deepEqual(report, { status: null, signal: 'SIGINT', stdoutBytes: 3 })

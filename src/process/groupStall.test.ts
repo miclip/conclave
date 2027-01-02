@@ -18,8 +18,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads'
 import { checkPassed, describeCheck, reachedVerdict, runIntegrationChecks } from '../relay/integrate.ts'
+import { endGroupAndRethrow, killGroup, requirePid, waitForChild, watchChild } from '../testkit/childWait.ts'
 import { tempDir } from '../testkit/tempDir.ts'
-import { waitFor } from '../testkit/waitFor.ts'
 import { endZombieParentAfter, zombie } from '../testkit/zombieGroup.ts'
 import { endingOf } from './checkEnding.ts'
 import { backstopMs, MAX_TIMER_MS } from './groupCleanup.ts'
@@ -63,7 +63,7 @@ until [ -e named ]; do
 done
 kill -9 $PPID; sleep 60`
 
-const pidIn = (dir: string, name: string) => Number(readFileSync(join(dir, name), 'utf8'))
+const pidIn = (dir: string, name: string) => requirePid(Number(readFileSync(join(dir, name), 'utf8')))
 
 /** Set one variable for the length of `body`. The helper inherits it. */
 function withEnv<T>(name: string, value: string, body: () => T): T {
@@ -351,20 +351,27 @@ test('an interrupt typed at the terminal reaches the check while this process is
   const r = request(t, 'echo $$ > leader; echo up; sleep 60', 30_000)
   // A group of its own, signalled whole, is what the terminal does to its foreground group.
   const child = spawn(process.execPath, [driver(r, STARTUP_MS)], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] })
-  t.after(() => child.kill('SIGKILL'))
-  let out = ''
-  child.stdout.on('data', (c: Buffer) => (out += c.toString()))
+  t.after(() => killGroup(child.pid))
+  const watched = watchChild(child)
   const closed = new Promise((resolve) => child.once('close', resolve))
   // Both of them: a shell interrupted before its `sleep` exists waits the `sleep` out, and only then
   // dies of the interrupt. Seen in CI, and in 51 of 300 tries with a plain `/bin/sh` on macOS.
-  await waitFor(() => existsSync(join(r.cwd, 'leader')) && groupSize(pidIn(r.cwd, 'leader')) === 2, {
+  await waitForChild(watched, () => {
+    try {
+      return groupSize(pidIn(r.cwd, 'leader')) === 2
+    } catch {
+      return false // Not recorded yet, or not all of it.
+    }
+  }, {
     within: 10_000,
     describe: 'the check and its sleep to be running',
   })
+    // In a group of its own, so ending the driver's would not end it.
+    .catch((err) => endGroupAndRethrow(err, () => pidIn(r.cwd, 'leader')))
   process.kill(-child.pid!, 'SIGINT')
   await closed
   assertEnded(pidIn(r.cwd, 'leader'), 'the check')
-  assert.deepEqual(JSON.parse(out), { status: null, signal: 'SIGINT', stdout: 'up\n', stderr: '' })
+  assert.deepEqual(JSON.parse(watched.output()), { status: null, signal: 'SIGINT', stdout: 'up\n', stderr: '' })
 })
 
 test('a command too long for one pipe write arrives whole', (t) => {

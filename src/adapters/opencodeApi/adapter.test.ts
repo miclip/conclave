@@ -179,12 +179,12 @@ test('a turn ends when the server says the session is idle, not when a process e
   const { adapter, fake, seen, stop } = await seat()
   try {
     const key = await adapter.send('do the thing', { kind: 'orchestrator' })
+    await until('the turn to be announced when it is sent', () => seen.some((e) => e.type === 'turn_start'))
     await settle()
-    assert.ok(seen.some((e) => e.type === 'turn_start'), 'the turn is announced when it is sent')
     assert.ok(!seen.some((e) => e.type === 'turn_end'), 'and does not end before the server says so')
 
     fake.push({ id: 'evt_1', type: 'session.idle', properties: { sessionID: 'ses_fake' } })
-    await settle()
+    await until('the turn to end', () => hasEnded(seen))
 
     const end = seen.find((e) => e.type === 'turn_end') as TurnEndEvent | undefined
     assert.equal(end?.turnKey, key)
@@ -361,14 +361,15 @@ test('#221 the seat\u2019s model travels with every prompt, not only the first',
   // A server outlives the turn, so there is no launch to carry the model -- it has to ride each
   // prompt. A model that reached only the opening turn would be the same silent drop #221 is
   // about, one turn later.
-  const { adapter, fake, stop } = await seat({ model: 'anthropic/claude-sonnet-4-5' })
+  const { adapter, fake, seen, stop } = await seat({ model: 'anthropic/claude-sonnet-4-5' })
   try {
     await adapter.send('first', { kind: 'orchestrator' })
     fake.push({ type: 'session.idle', properties: { sessionID: 'ses_fake' } })
-    await settle()
+    await until('the first turn to end', () => hasEnded(seen))
     await adapter.send('second', { kind: 'orchestrator' })
-    await settle()
-    const prompts = fake.bodies.filter((b) => b.path.endsWith('/prompt_async'))
+    const posted = () => fake.bodies.filter((b) => b.path.endsWith('/prompt_async'))
+    await until('the second prompt to be posted', () => posted().length >= 2)
+    const prompts = posted()
     assert.equal(prompts.length, 2, `two prompts were posted: ${fake.posted.join(' | ')}`)
     for (const p of prompts) {
       assert.deepEqual(JSON.parse(p.body).model, { providerID: 'anthropic', modelID: 'claude-sonnet-4-5' })
@@ -393,7 +394,7 @@ test('#224 a turn the server said failed is not graded completed', async () => {
       },
     })
     fake.push({ type: 'session.idle', properties: { sessionID: 'ses_fake' } })
-    await settle()
+    await until('the turn to end', () => hasEnded(seen))
 
     const end = seen.find((e) => e.type === 'turn_end') as TurnEndEvent | undefined
     assert.ok(end, 'the turn still ends -- the boundary is what closes it')
@@ -674,6 +675,8 @@ const snapshotOf = async ({ adapter }: Seat): Promise<string[]> =>
   (await adapter.snapshot()).turns.map((t) => `${t.state}/${t.confidence}`)
 const trySend = ({ adapter }: Seat, text: string): Promise<string> =>
   adapter.send(text, SEND).then(() => 'accepted', () => 'refused')
+
+const hasEnded = (seen: AgentEvent[]): boolean => seen.some((e) => e.type === 'turn_end')
 
 async function until(what: string, done: () => boolean, ms = 5_000): Promise<void> {
   const giveUp = Date.now() + ms

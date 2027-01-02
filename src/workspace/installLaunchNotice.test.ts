@@ -239,12 +239,16 @@ for (const front of ['relay', 'session'] as const) {
 }
 
 test('session: the behind line is painted as a warning, not as context (#474)', async (t) => {
-  const before = process.env['FORCE_COLOR']
-  process.env['FORCE_COLOR'] = '1'
+  // Both, because NO_COLOR wins over FORCE_COLOR and may be set where the suite runs (#644).
+  const before = { FORCE_COLOR: process.env['FORCE_COLOR'], NO_COLOR: process.env['NO_COLOR'] }
   t.after(() => {
-    if (before === undefined) delete process.env['FORCE_COLOR']
-    else process.env['FORCE_COLOR'] = before
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
   })
+  process.env['FORCE_COLOR'] = '1'
+  delete process.env['NO_COLOR']
   const r = await run('session', repo(t), UNCHANGED_BEHIND)
   const raw = r.lines.find((l) => /install behind:/.test(l))
   assert.ok(raw !== undefined, r.lines.join('\n'))

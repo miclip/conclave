@@ -58,7 +58,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { suiteTempDir } from '../testkit/tempDir.ts'
-import { waitFor } from '../testkit/waitFor.ts'
+import { waitForChild } from '../testkit/childWait.ts'
 import { envelope } from '../relay/message.ts'
 import { chunkForPty, InputQueue } from './input.ts'
 import { PtyProcess } from './pty.ts'
@@ -651,7 +651,12 @@ test('#174 hazard: what a stalled child keeps of a chunked submit', async (t) =>
     // The two outcomes this must not conflate:
     //   the child read, and what survived is now measurable -- the actual subject
     //   the child never read, which is a starved runner and says nothing about chunked writes
-    await waitFor(() => read().length > 0, {
+    const child = {
+      output: () => pty.output,
+      ended: () => (pty.alive ? undefined : 'has ended'),
+      standing: () => 'is still running',
+    }
+    await waitForChild(child, () => read().length > 0, {
       within: FIRST_BYTE_MS,
       describe: `the stalled child (reading from ${STALL_MS}ms) to receive any byte of the submit`,
     })
