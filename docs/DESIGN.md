@@ -204,6 +204,42 @@ readiness, correlation key, transcript structure and cancellation observability:
 | cancellation | nothing recorded, anywhere | `turn_aborted` with a reason |
 | `Stop` on cancellation | no | no |
 
+**A Codex seat starts on a screen, so a redrawn screen can refuse it (#606).** Codex reports no
+hook until the first turn, so its adapter reads the terminal: a recognised composer is accepted, a
+recognised menu or sign-in is refused at once, and anything else is unknown. Unknown is refused
+after 15 s without change, or accepted then under `--assume-codex-composer`. That flag is the
+operator's statement about a screen Conclave cannot identify. It does not reach one Conclave can, and
+an unfamiliar menu is not one Conclave can, which is why the operator has to look first.
+
+Measured 2027-01-01 from spawn to a focused composer, 0.180.0, five starts each way, with a dummy key
+and a loopback provider in temporary homes:
+
+| | ms |
+|---|---|
+| idle | 407, 320, 318, 334, 324 |
+| ten CPU workers | 356, 356, 422, 327, 343 |
+
+These are lower bounds. A real login adds network time and account screens before the composer, and
+none was used. So the 15 s is a margin, over 35 times the slowest start, and not a measured limit:
+on an unknown screen, waiting too long costs seconds and answering too early types into it. Spinners,
+trailing dots, clocks and elapsed times do not count as change, or an animated screen would never be
+still. Words, counts, percentages and rows moving do, and restart the 15 s. The ready deadline never
+shortens it.
+
+Two older releases, installed from npm with `--ignore-scripts`, draw the composer without the box and
+were refused before this. 0.153.4 also shows a composer briefly and then replaces it with a model
+migration menu. 0.170.0 redrew its footer 3.046 s after spawn, having been still since 0.390 s, so a
+short quiet spell does not show that Codex has finished drawing. Both are recorded in
+`spikes/pty/fixtures`. The other menu layouts the tests use were constructed and not recorded.
+
+Signed out, 0.180.0 is refused in 0.97 s, with the flag (0.975 s) or without it (0.966 s), if its
+hooks are already trusted. If they are not, a separate hook-trust step runs first, and the same
+refusals took 69.36 s and 69.31 s (#626).
+
+Claude Code does not share the problem. Its readiness is the `SessionStart` hook, so a redrawn
+composer cannot refuse it and the flag means nothing to it. It does share the slow refusal: from
+reading the code, onboarding that holds `SessionStart` back can use the whole ready window (#627).
+
 **Claims are graded, not asserted.** The conformance suite grades every outcome per
 adapter as `observed` / `observed_historically` / `inferred_from_documented_event` /
 `reasoned_but_unverified` / `unsupported`, and *fails* a claim of `observed` with no

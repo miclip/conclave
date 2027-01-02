@@ -643,6 +643,13 @@ export interface RelayOptions {
    */
   readyTimeoutMs?: number
   /**
+   * Let a Codex seat start on a screen that is not recognised as its composer (#606).
+   *
+   * The operator's word for this run, so it is written down nowhere a later one would read it: a
+   * resumed run replays the log and has to be given this again. Rotation replacements are this run.
+   */
+  assumeCodexComposer?: boolean
+  /**
    * How long a turn may produce NOTHING before the adapter's watchdog calls it hung.
    *
    * The clock `--silence-timeout` configures, and a different question from
@@ -701,7 +708,7 @@ export interface RelayOptions {
    * this seam the whole of #101 -- the measurement, its timestamp, and the re-measurement that
    * makes the timestamp move -- is unreachable from any test that does not spawn a real CLI.
    * The console already carries the identical seam for its `/continue` guard
-   * (`src/repl/session.ts:389`), and the two are deliberately the same shape.
+   * (`src/repl/session.ts:398`), and the two are deliberately the same shape.
    */
   liveness?: ((pid: number) => Promise<ChildLiveness>) | undefined
   /**
@@ -722,7 +729,7 @@ export interface RelayOptions {
    * every pause and latch test as a SEQUENCE -- "raised on this reading, refreshed to that one,
    * then gone" -- and a second reader drawing from the same script would shift every entry in
    * it by however many turn boundaries preceded the pause, silently. One seam per consumer is
-   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:389`),
+   * the shape the console already uses for its `/continue` guard (`src/repl/session.ts:398`),
    * and a test that scripts the pause's readings should not have to know how many turns ended
    * before it.
    */
@@ -2843,7 +2850,7 @@ export class Relay {
     // same function every built-in adapter composes its child's argv with, from the same spec
     // and the same context -- so the record is the launch rather than a reconstruction of it.
     // Read AFTER the session exists, so a seat that failed to start fails exactly as before.
-    const ctx = { cwd, watchdogMs: this.#opts.turnWatchdogMs, idleMs: this.#opts.silenceWatchdogMs, readyTimeoutMs: this.#opts.readyTimeoutMs }
+    const ctx = { cwd, watchdogMs: this.#opts.turnWatchdogMs, idleMs: this.#opts.silenceWatchdogMs, readyTimeoutMs: this.#opts.readyTimeoutMs, assumeCodexComposer: this.#opts.assumeCodexComposer }
     const session = await this.#opts.registry.createParticipant(spec, ctx)
     const launch = launchRecordFor(this.#opts.registry.resolve(spec), ctx)
     const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }
@@ -2854,12 +2861,20 @@ export class Relay {
     // is the same log it has always been.
     const as = spec.role === rank ? `${rank}` : `${rank} in role ${spec.role}`
     this.#record({ from: 'orchestrator', fromRank: 'human', to: [], kind: 'note', text: `${spec.id} joined as ${as} (${spec.agent})` })
-    // Anything the adapter had to do to the operator's machine to make this session exist --
-    // today, answering Claude Code's folder-trust dialog (#108). A separate note rather than a
-    // suffix on the join line: the join line is the same line it has always been on a run
-    // where nothing needed doing, and these appear only when something did.
+    this.#recordStartupNotices(spec.id, session)
+  }
+
+  /**
+   * Anything the operator has to be told about how a session started: Claude Code's folder-trust
+   * dialog being answered (#108), or a Codex screen being taken for its composer (#606). Separate
+   * notes rather than a suffix on the join line: that line is the same one it has always been on a
+   * run where nothing needed doing, and these appear only when something did.
+   *
+   * Called wherever a session is created, which is `#join` and a rotation's replacement.
+   */
+  #recordStartupNotices(seat: string, session: AgentSession): void {
     for (const notice of session.startupNotices ?? []) {
-      this.#record({ from: 'orchestrator', fromRank: 'human', to: [], kind: 'note', text: `${spec.id}: ${notice}` })
+      this.#record({ from: 'orchestrator', fromRank: 'human', to: [], kind: 'note', text: `${seat}: ${notice}` })
     }
   }
 
@@ -5950,7 +5965,7 @@ export class Relay {
       handle.refreshInvocations()
       // The status file is written from the LIVE pause object on any event, so an in-place
       // change reaches disk on the next one -- and a pause is precisely when nothing else is
-      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2935`), and the
+      // flowing. Same reasoning as `/wait` in the console (`src/repl/session.ts:2946`), and the
       // reader who needs it most is the one polling from outside.
       this.#stream.emit({ type: 'liveness', pause })
       if (last) return stop()
@@ -10294,7 +10309,7 @@ export class Relay {
           // THIS SEAT'S tree, so the replacement is launched where its predecessor worked. A
           // replacement started in the integration checkout would prove itself against files
           // the seat it is replacing never wrote to. At N=1 `root` is the run cwd.
-          const ctx = { cwd: root, watchdogMs: this.#opts.turnWatchdogMs, idleMs: this.#opts.silenceWatchdogMs, readyTimeoutMs: this.#opts.readyTimeoutMs }
+          const ctx = { cwd: root, watchdogMs: this.#opts.turnWatchdogMs, idleMs: this.#opts.silenceWatchdogMs, readyTimeoutMs: this.#opts.readyTimeoutMs, assumeCodexComposer: this.#opts.assumeCodexComposer }
           const session = await this.#opts.registry.createParticipant(spec, ctx)
           // Same spec, so the same role: a replacement that changed what the seat is FOR
           // would be a different seat wearing the id, and the handoff it just proved was
@@ -10309,6 +10324,8 @@ export class Relay {
           // string and this is a fact.
           this.#rootOverride.set(audition.id, root)
           this.#attach(audition)
+          // Now and not at promotion: it happened whether or not this replacement is accepted.
+          this.#recordStartupNotices(`${spec.id} (replacement)`, session)
           return session
         },
         checks: cfg.checks,

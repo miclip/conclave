@@ -225,6 +225,13 @@ take before it is graded `timed_out`; `--silence-timeout` is how long it may go 
 saying anything. Every launch prints what each bound is set to, and `status --json` carries
 them.
 
+`--ready-timeout` is how long a seat may take to start, 60 seconds unless set.
+
+If a Codex seat is refused because its screen is not recognised, run `codex` in that directory and,
+if what you see is a composer ready for a prompt, start again with `--assume-codex-composer`. It
+cannot get past a menu or sign-in Conclave recognises, but one it does not recognise would be typed
+into, so look first.
+
 Three flags exist for reproducing a fault rather than for ordinary use: `--settle` widens
 how long a transcript is given to catch up with the hook that ended a turn, `--salvage` how
 much longer an empty report buys, and `--record` tees the rendered bytes to a file.

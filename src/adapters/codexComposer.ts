@@ -9,8 +9,12 @@
  * wording is needed to recognise the ordinary composer, because both change between releases. The
  * glyph may change too, and then the footer is what vouches for the box; see `vouchedFor`.
  *
- * Recorded in `spikes/pty/fixtures/codex-0.180.0-startup.json`. The limit of it: a menu that took
- * the keyboard and left a visible cursor inside an intact composer would read as the composer.
+ * Older releases draw no box (#606). With nothing to be inside, the wording is all there is to go
+ * on, so for those it is required exactly; see `unboxed`.
+ *
+ * Recorded in `spikes/pty/fixtures/codex-0.180.0-startup.json`, and the older ones in
+ * `codex-0.170.0-startup.json` and `codex-0.153.4-startup.json` beside it. The limit of it: a menu
+ * that took the keyboard and left a visible cursor inside an intact composer would read as the composer.
  */
 
 import { rowText, type Cell, type Screen } from '../process/terminalScreen.ts'
@@ -27,8 +31,12 @@ function isRule(row: Cell[]): boolean {
   return text.length >= row.length / 2 && /^([\u2500\u2501\u2550\u254c\u254d\u2504\u2505\u2508\u2509])\1*$/.test(text)
 }
 
-export function composerHasCursor({ grid, cursor, cursorVisible }: Screen): boolean {
-  if (!cursorVisible || cursor.col < TEXT_COL) return false
+export function composerHasCursor(screen: Screen): boolean {
+  return screen.cursorVisible && (boxed(screen) || unboxed(screen))
+}
+
+function boxed({ grid, cursor }: Screen): boolean {
+  if (cursor.col < TEXT_COL) return false
   // The box AROUND THE CURSOR, not the last one drawn: a history above may hold rules and prompts
   // of its own, and a composer the cursor has left may still be on screen.
   let top = cursor.row
@@ -60,15 +68,39 @@ function vouchedFor(body: Cell[][], below: Cell[][], cursorCol: number): boolean
   )
 }
 
+/** What 0.170.0 and 0.153.4 draw, dim, in an empty composer. */
+const PLACEHOLDER = 'Ask Codex to do anything'
+
+/** The banner's title row, alone on its row; 0.153.4 draws a box round the banner. */
+const BANNER = /^(?:\u2502| ) >_ OpenAI Codex \(v\d[^\s()]*\)(?:\s*\u2502)?$/
+
+/** A banner row whose value has not arrived: 0.170.0's directory, or 0.153.4's model or directory. */
+const LOADING = /^[\u2502\s]*(?:(?:model|directory):\s+)?loading(?:\s|$)/
+
+/** The footers recorded under it: the shortcuts hint, or the model and the directory. */
+const FOOTER = /^ {2}(?:(?:\u2190 for agents \u00b7 )?\? for shortcuts|\S.* \u00b7 [~/].*)$/
+
 /**
- * What the screen says, for an error: its rows top to bottom, without the blank ones and the ones
- * that are only line art.
+ * The composer as 0.170.0 and 0.153.4 draw it: no rules, a blank row either side.
  *
- * Every row and not a tail of the stream. Codex repaints only the cells that changed, so the
- * stream's last lines are fragments, and it still holds screens that are gone.
+ * Without the box this is a `\u203a` row, which is also how their menus mark a choice, so every part
+ * recorded around it has to be there: the cursor at the edit point of an EMPTY composer, the exact
+ * placeholder in dim, the banner above and a known footer below. One holding text is refused.
+ *
+ * A banner still loading is refused too. 0.153.4 draws a focused composer under one and then, for
+ * a retired model, replaces it with a menu that says Enter confirms its choice; the recorded
+ * composer it went on to keep had its model filled in by then.
  */
-export function screenLines({ grid }: Screen): string[] {
-  return grid.map((row) => rowText(row).trim()).filter((line) => /[\p{L}\p{N}]/u.test(line))
+function unboxed({ grid, cursor }: Screen): boolean {
+  const { row, col } = cursor
+  const text = (r: number) => (grid[r] ? rowText(grid[r]) : '')
+  if (col !== TEXT_COL || text(row) !== `${GLYPH} ${PLACEHOLDER}`) return false
+  if (rowText(grid[row]!, { skipDim: true }) !== GLYPH) return false
+  if (text(row - 1) !== '' || text(row + 1) !== '' || !FOOTER.test(text(row + 2))) return false
+  let banner = row - 1
+  while (banner >= 0 && !BANNER.test(text(banner))) banner--
+  if (banner < 0) return false
+  return !grid.slice(banner + 1, row).some((r) => LOADING.test(rowText(r)))
 }
 
 /**

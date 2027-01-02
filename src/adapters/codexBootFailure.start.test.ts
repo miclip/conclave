@@ -132,3 +132,17 @@ test('#508 start(): a child that negotiates, prints an error and exits is reject
     delete process.env['ORCH_FAKE_DIE_SAYING']
   }
 })
+
+test('#606 start(): a sign-in page is not quoted, whether its child is alive or has exited', { timeout: 30_000 }, async () => {
+  const page = `process.stdout.write('  2. Enter this one-time code\\r\\n     ABCD-12345\\r\\n')\n`
+  const [alive, dead] = await Promise.all([
+    bootFailure(standIn('sign-in-alive', `${page}setInterval(function () {}, 1 << 30)`)),
+    bootFailure(standIn('sign-in-dead', `${page}setTimeout(() => process.exit(1), 300)`)),
+  ])
+  assert.match(alive, /stayed alive but never negotiated/)
+  assert.match(dead, /^codex exited \(exit code 1\)/)
+  for (const m of [alive, dead]) {
+    assert.doesNotMatch(m, /ABCD/)
+    assert.match(m, /sign-in text, which is not quoted here/)
+  }
+})
