@@ -418,6 +418,11 @@ async function submitToComposer(text: string, opts: ChildOptions = {}): Promise<
   const { pty, read, out } = await spawnChild(composerPath, opts)
   try {
     await new InputQueue(pty).submit(text)
+    // The Enter first. It is a read of its own, and a child slow to handle it reports nothing in
+    // the meantime, which quiescence takes for the end: a loaded runner was seen with the message
+    // and the Enter both read and the submission not yet written. PROGRESS counts a submission
+    // only once it is on disk. Not asserted: in the hazard tests the Enter itself can be lost.
+    await pty.waitForOutput((s) => /PROGRESS \d+ [1-9]/.test(s), 5_000)
     await composerQuiescent(pty)
     lastReads = existsSync(`${out}.reads`)
       ? readFileSync(`${out}.reads`, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string)
