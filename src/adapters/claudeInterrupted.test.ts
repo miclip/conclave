@@ -18,7 +18,7 @@
 
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
@@ -444,18 +444,32 @@ test('#571 after the Ctrl+C, an empty frame drawn BEFORE it does not authorise t
   assert.equal(actions.filter((a) => a.kind === 'raw').length, 1, 'one Ctrl+C, and never a second')
 })
 
-test('#560 a quiet spell EARLIER does not settle a screen still changing at the deadline', async () => {
+test('#560 a quiet spell EARLIER does not settle a screen still changing at the deadline', async (t) => {
   // The stale frame from before the ESC sits quiet first -- long enough to count as settled --
   // and is rightly not read, being stale. Then the child starts redrawing and never stops, every
   // frame fresh and every frame showing an empty composer, while the composer holds the restored
   // prompt. The last of those frames is fresh and reads empty; what it is not is settled. Taking
   // it on the strength of the quiet spell before it types after the restored text.
-  const { error, records } = await restoredComposerSend({
-    ORCH_FAKE_DRAW_DELAY_MS: '60000',
-    ORCH_FAKE_FLICKER_MS: '2500',
-  })
-  assert.deepEqual(records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
-  assert.ok(error, 'a send whose retry was held must not resolve')
+  //
+  // The child redraws every 50 ms, and a loaded runner can stall it past the 250 ms that counts as
+  // settled. The screen then IS settled, and the refusal is rightly the other one. The child logs
+  // such a gap, and only a run that has one is tried again. Nothing may be typed on any of them.
+  const gaps = join(RUN, 'flicker-gaps')
+  let error: string | undefined
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    rmSync(gaps, { force: true })
+    const sent = await restoredComposerSend({
+      ORCH_FAKE_DRAW_DELAY_MS: '60000',
+      ORCH_FAKE_FLICKER_MS: '2500',
+      ORCH_FAKE_FLICKER_GAPS: gaps,
+    })
+    error = sent.error
+    assert.deepEqual(sent.records, ['MESSAGE', '[Request interrupted by user]'], 'nothing was typed after the cancellation')
+    assert.ok(error, 'a send whose retry was held must not resolve')
+    if (!existsSync(gaps)) break
+    t.diagnostic(`attempt ${attempt}: the child stalled for ${readFileSync(gaps, 'utf8').trim().split('\n').join(', ')} ms`)
+  }
+  assert.ok(error)
   assert.match(error, /screen was still changing when \d+ ms ran out/)
   assert.doesNotMatch(error, /transport to this seat is not delivering/)
 })

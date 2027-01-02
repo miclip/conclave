@@ -234,9 +234,9 @@ export interface TurnEndEvent extends EventBase {
    * gone quiet mid-work.
    *
    * Consumers about to put bytes into that child need the second claim, not the first. A send
-   * mid-turn does not open a turn of its own: #117 is four runs lost to one spliced into the turn
-   * that was running, and Codex 0.180.0 takes one in as another prompt for that turn (#591).
-   * `outcomes/activeTurn.ts` is the predicate both of them ask, and this field is what it reads.
+   * mid-turn can be given the running turn's key, which leaves its caller no turn of its own to
+   * wait for; four runs were lost to sending then (#117). `outcomes/activeTurn.ts` has what each CLI
+   * does. It is the predicate both of them ask, and this field is what it reads.
    *
    * When the transport later closes, the ending is withdrawn and replaced by one without this,
    * even if its verdict is the same (#592). Two exceptions: the next `turn_start` says it already,

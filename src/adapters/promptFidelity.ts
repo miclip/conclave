@@ -350,8 +350,9 @@ export function describePromptMismatch(sent: string, received: string): PromptMi
  * Once, and the bound is the whole design:
  *
  *   - A retry is only safe if the malformed turn is OVER, and only the CHILD can say that.
- *     A re-send into an open turn can join it rather than start one (#117, #591), which turns one
- *     corrupted message into two. So the retry is gated on the child's own account of the ending --
+ *     A re-send into an open turn can join it rather than start one (`outcomes/activeTurn.ts`),
+ *     which turns one corrupted message into two. So the retry is gated on the child's own account
+ *     of the ending --
  *     its `Stop`, a `SessionEnd`, the process exiting, or Codex's transcript record of the abort --
  *     and never on conclave having typed ESC.
  *     Typing ESC is something this process did; no Claude Code HOOK reports an interruption,

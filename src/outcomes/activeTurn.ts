@@ -2,11 +2,28 @@
  * Is this participant in the middle of a turn?
  *
  * One question, one answer, two callers: the relay's peer send and the console's `/continue`.
- * Both are about to put bytes into a child and wait for the turn that starts, and a send that lands
- * mid-turn cannot be relied on to start one. It can join the turn already running, as Codex's does
- * (#591). In #117 it produced no `UserPromptSubmit` hook, the relay concluded it had lost the
- * transport, and the run ended. The two used to answer it differently and
- * both were wrong, in opposite directions.
+ * Both are about to put bytes into a child and wait for the turn that starts, so both wait for the
+ * turn already running to end. The two used to answer it differently and both were wrong, in
+ * opposite directions.
+ *
+ * ## Why nothing is sent mid-turn
+ *
+ * Not because the CLI refuses it. Both have been seen to take a message typed while a turn was
+ * running, and to fire `UserPromptSubmit` for it under the key of the turn ALREADY running:
+ *
+ *   - codex-cli 0.180.0 took it into that turn, under its `turn_id` (#591).
+ *   - Claude Code 2.1.358 fired the hook at once, under the running turn's `prompt_id` (#615). Two
+ *     examples, one probe each, and not a rule for when it does which. Typed while a tool ran, the
+ *     message was taken into that turn: one answer, one `Stop`. Typed while the model was writing,
+ *     it was held until that turn ended and then ran as a turn of its own, under a fresh
+ *     `prompt_id` that its `Stop` carried and no `UserPromptSubmit` did.
+ *
+ * So a mid-turn send has no reliable key of its own at submission. Its caller can be handed the
+ * running turn's, and then take that turn's end and report for the answer. In #117 no hook came at
+ * all, the relay concluded it had lost the transport, and the run ended. Conclave waits for the
+ * turn to end, so that what it sends next can be told apart from it.
+ *
+ * The evidence is kept here, and the other places that depend on it point here.
  *
  * ## Why not CPU
  *
@@ -74,6 +91,25 @@
  */
 
 import type { AgentEvent, RevisionEvent, TurnKey } from '../contract/session.ts'
+
+/**
+ * What an adapter's `send()` says when it refuses because a turn is still open.
+ *
+ * The relay already waits (`#awaitSendable`), so this refuses a caller that did not, rather than
+ * duplicating a guard that was working. See "Why nothing is sent mid-turn" above.
+ *
+ * It is also what makes the watchdog's per-turn touch correct: exactly one turn is open at a
+ * time, so activity belongs to the live turn and nowhere else.
+ *
+ * How long the refusal can last is a separate question, and the absolute deadline is not the
+ * answer to it. That clock bounds what the RUN waits for -- it emits a `timed_out` verdict and
+ * releases the exchange (`outcomes/watchdog.ts`) -- and it neither ends the turn nor reopens the
+ * transport, so a send is still refused after it fires, which is #117 rather than an oversight.
+ * What lifts this refusal is a cancellation, terminal evidence in the transcript or a hook, or
+ * the child exiting.
+ */
+export const SEND_TURN_IN_FLIGHT =
+  'a turn is already open on this session, and a message sent now could join it instead of starting a turn of its own; wait for the turn to end, or cancel it, then send again'
 
 export interface ActiveTurn {
   /** When the turn's `turn_start` was seen. */

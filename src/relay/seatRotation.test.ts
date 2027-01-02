@@ -477,8 +477,8 @@ test('a seat with a turn in flight is refused, and the run it was working on is 
 test('a rotation requested while the ADVISOR is mid-turn is refused, and touches neither session', async (t) => {
   // The other half of the same race, and the one no seat-shaped guard can see. Rotation's second
   // step asks the advisor to write the handoff -- on the advisor's own session. Issued while the
-  // relay is already mid-exchange with it, that is a second concurrent send: two prompts
-  // interleave on one transcript, `#exchange` slices events from a mark the other reader has
+  // relay is already mid-exchange with it, that is a second concurrent send: it can
+  // join the turn already running, `#exchange` slices events from a mark the other reader has
   // passed, and the handoff the replacement is measured against would be assembled from an
   // advisor turn answering a different question.
   //

@@ -215,7 +215,20 @@ function onComposerSubmit(handler) {
         // that earlier quiet spell would take the last flickering frame as settled (#560).
         const flicker = Number(process.env.ORCH_FAKE_FLICKER_MS || 0)
         if (flicker > 0) {
-          setTimeout(function () { setInterval(function () { draw(true) }, 50) }, flicker)
+          // ORCH_FAKE_FLICKER_GAPS=<path>: every spell of 150 ms or more with no frame, one per
+          // line. A machine that stalls this process leaves a screen that really is settled, and a
+          // test needs to tell that run from one where the reader took a moving screen for a still one.
+          let last = Date.now() + flicker
+          setTimeout(function () {
+            setInterval(function () {
+              const gap = Date.now() - last
+              if (gap >= 150 && process.env.ORCH_FAKE_FLICKER_GAPS) {
+                require('node:fs').appendFileSync(process.env.ORCH_FAKE_FLICKER_GAPS, gap + '\\n')
+              }
+              draw(true)
+              last = Date.now()
+            }, 50)
+          }, flicker)
         }
         continue
       }

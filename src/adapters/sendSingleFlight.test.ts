@@ -9,8 +9,8 @@
  *     reports "no UserPromptSubmit hook after send" -- a hook failure -- for a prompt the child
  *     accepted normally. The diagnosis names the hooks and `--settle`, and both are healthy.
  *
- *   a send while a turn is still open   The text can join the running turn, as Codex's
- *     does (#591), and cannot be relied on to start one of its own. #117 records runs that ended
+ *   a send while a turn is still open   It can be given the running turn's key, so the caller has
+ *     no turn of its own to wait for (`outcomes/activeTurn.ts`). #117 records runs that ended
  *     waiting for a turn that never started.
  *
  * Neither is reachable through the relay, which waits (`#awaitSendable`) -- and that is exactly
@@ -143,6 +143,11 @@ for (const agent of ['claude', 'codex'] as const) {
       // The refusal names the turn, because "which one" is the first thing the operator reading
       // this in a log will ask.
       await assert.rejects(session.send('again', { kind: 'orchestrator' }), /\(turn .+\)/)
+      // And what to do next.
+      await assert.rejects(
+        session.send('once more', { kind: 'orchestrator' }),
+        /wait for the turn to end, or cancel it, then send again/,
+      )
     } finally {
       await session.close()
     }

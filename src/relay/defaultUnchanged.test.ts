@@ -600,8 +600,8 @@ const DECLARED: Record<string, string> = {
     'ONE PRE-EXISTING PROGRAMMATIC SURFACE DOES CHANGE, and it changes by refusing: rotateSeat — ' +
     'and so rotateImplementer, which delegates to it — now throws rather than proceeding when the ' +
     'target seat has an ungraded task or an exchange in flight, when the ADVISOR has an exchange ' +
-    'in flight (rotation asks it for the handoff, and a concurrent send interleaves two turns on ' +
-    'one transcript), or when that seat is already being rotated. Each of those would previously ' +
+    'in flight (rotation asks it for the handoff, and a concurrent send can join the turn ' +
+    'already running), or when that seat is already being rotated. Each of those would previously ' +
     'have quiesced and retired a session mid-turn or run two transactions over one seat. The ' +
     'relay tracks both facts itself — an in-flight exchange count per participant and a rotation ' +
     'claim per seat — rather than reading a session, because a session says `running` either way. ' +
@@ -2669,8 +2669,8 @@ async function provoke(
   if (reason === 'turn_incomplete') impl.endTurn = { index: 1, verdict: TIMED_OUT }
   if (reason === 'operator_requested') {
     // Slow turns, so the request lands while a turn is in flight and the loop honours it at
-    // the round boundary — the only place it can, since neither child CLI reads input
-    // mid-turn.
+    // the round boundary — the only place it can, since nothing is sent to a
+    // child mid-turn.
     advisor.delayMs = 20
     impl.delayMs = 20
   }

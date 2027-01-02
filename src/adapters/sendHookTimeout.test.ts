@@ -243,8 +243,8 @@ test('#352 the adapters keep their own opening line and share the rest', () => {
   const path = fresh()
   const a = sendHookTimeoutDiagnostic('A says this.', 'typed', path, SENT)
   const b = sendHookTimeoutDiagnostic('B says that.', 'typed', path, SENT)
-  assert.ok(a.startsWith('A says this. Most often the previous turn had not finished'))
-  assert.ok(b.startsWith('B says that. Most often the previous turn had not finished'))
+  assert.ok(a.startsWith('A says this. First rule out a previous turn that had not finished: let it end, or try a longer --settle.'))
+  assert.ok(b.startsWith('B says that. First rule out a previous turn that had not finished: let it end, or try a longer --settle.'))
   assert.equal(a.slice('A says this.'.length), b.slice('B says that.'.length))
   assert.match(a, /Four states are known to produce this, and two of them are transient; evidence that fits none\nof them is reported as such below/)
   // The lead used to end "If it recurs at the first turn, the hooks are not firing" -- a cause
