@@ -29,8 +29,10 @@
 import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
 
+import { codexHome } from '../deployment/codexHome.ts'
 import { parseCodex } from './parse.ts'
 
 /** The installed CLI's version, or undefined when there is no Codex to ask. */
@@ -48,7 +50,7 @@ function rolloutsFor(version: string): string[] {
   try {
     const out = execFileSync(
       'bash',
-      ['-c', `grep -rl '"cli_version":"${version}"' "$HOME/.codex/sessions" 2>/dev/null | head -25`],
+      ['-c', `grep -rl '"cli_version":"${version}"' "$0" 2>/dev/null | head -25`, join(codexHome(), 'sessions')],
       { encoding: 'utf8', timeout: 60_000 },
     )
     return out.trim().split('\n').filter(Boolean)

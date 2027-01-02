@@ -7069,13 +7069,14 @@ test('a seat whose CLI is absent is refused before the configure phase (#273)', 
     undefined,
     `codex must really be gone from the filtered PATH; it was:\n${path}`,
   )
-  // HOME is redirected at a scratch directory, not inherited. Codex's trust decision lives in
-  // the operator's GLOBAL `~/.codex/config.toml`, so a regression that let this run reach the
+  // HOME is redirected at a scratch directory, and CODEX_HOME emptied so that it decides. Codex's
+  // trust decision lives in the operator's GLOBAL `config.toml` under one or the other, so a regression that let this run reach the
   // trust step would otherwise edit the machine's real configuration to prove it had done so.
   const r = runCli(dir, ['session', 'Make `npm test` pass in this repository.', '--advisor', 'codex'], {
     ...process.env,
     PATH: path,
     HOME: tempDir(t, 'conclave-home'),
+    CODEX_HOME: '',
   })
   const said = `${r.stdout}${r.stderr}`
   assert.equal(r.status, 1, `an absent CLI must refuse promptly, not wait; output was:\n${said}`)

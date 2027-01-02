@@ -25,11 +25,11 @@
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AdapterCapabilities } from '../contract/session.ts'
 import type { EvidenceLevel, Outcome } from '../contract/outcome.ts'
 import { OUTCOMES } from '../contract/outcome.ts'
+import { codexHome, codexHomeProblem } from '../deployment/codexHome.ts'
 import { classify, evidence, emptyTranscriptState } from '../outcomes/classify.ts'
 import { parseCodex } from '../transcript/parse.ts'
 
@@ -246,7 +246,9 @@ function codexFixtureOutcomes(): Map<Outcome, FixtureEvidence> {
   }
 
   // --- historical rollouts, for anything the live run did not cover -----------------
-  const root = join(homedir(), '.codex', 'sessions')
+  // A directory Codex refuses holds no evidence, and another one's is not evidence about it (#602).
+  if (codexHomeProblem()) return found
+  const root = join(codexHome(), 'sessions')
   if (!existsSync(root)) return found
 
   const files: string[] = []

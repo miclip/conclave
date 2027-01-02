@@ -24,7 +24,7 @@ absent evidence from present evidence.
 ```
 npm run typecheck # tsc --noEmit; `npm test` runs this first and stops on failure
 npm test          # 97 tests
-npm run test:codex # 3 more, mutates ~/.codex/config.toml then restores it
+npm run test:codex # 3 more, mutates Codex's user-level config.toml then restores it
 npm run test:live # 6 more, spawns real Claude sessions and uses quota
 npm run conformance
 ```

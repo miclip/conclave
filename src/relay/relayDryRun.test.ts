@@ -20,7 +20,7 @@
  * cannot be the evidence.
  *
  * NOTHING HERE SPAWNS OR TRUSTS ANYTHING, and that is a constraint on the test rather than a
- * happy accident. `HOME` is redirected for the duration of every run, so the file being
+ * happy accident. `HOME` is redirected, and `CODEX_HOME` cleared, for the duration of every run, so the file being
  * compared is a scratch one and the operator's real `~/.codex/config.toml` is not reachable
  * from this file even by a regression. The seats are fakes from an injected registry, so a
  * regression that fell through to `Relay.start` shows up as a recorded `create` rather than as
@@ -45,6 +45,7 @@ import type { TestContext } from 'node:test'
 import { main } from '../../bin/conclave.ts'
 import { installConfig } from '../config/install.ts'
 import { CONFIG_RELATIVE } from '../config/project.ts'
+import { codexConfigPath } from '../deployment/codexHome.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
@@ -176,6 +177,7 @@ async function runRelay(
   const beforeCwd = process.cwd()
   const beforeHome = process.env['HOME']
   const beforeProfile = process.env['USERPROFILE']
+  const beforeCodexHome = process.env['CODEX_HOME']
   const [log, error] = [console.log, console.error]
   console.log = (...a: unknown[]) => void said.push(a.map(String).join(' '))
   console.error = (...a: unknown[]) => void said.push(a.map(String).join(' '))
@@ -183,6 +185,10 @@ async function runRelay(
     process.chdir(dir)
     process.env['HOME'] = home
     process.env['USERPROFILE'] = home
+    // `CODEX_HOME` outranks `HOME`, so an operator who sets it would otherwise have THEIR directory
+    // within reach of a regression here, and the snapshot would be watching a different one (#602).
+    delete process.env['CODEX_HOME']
+    assert.equal(codexConfigPath(), join(home, '.codex', 'config.toml'), 'the file snapshotted is the one Codex trust uses')
     const code = await main([...argv], {
       registry: fakeRegistry(created, opts),
       // Ended rather than merely empty: relay reads no input, but a regression that reached a
@@ -206,6 +212,8 @@ async function runRelay(
     else process.env['HOME'] = beforeHome
     if (beforeProfile === undefined) delete process.env['USERPROFILE']
     else process.env['USERPROFILE'] = beforeProfile
+    if (beforeCodexHome === undefined) delete process.env['CODEX_HOME']
+    else process.env['CODEX_HOME'] = beforeCodexHome
     console.log = log
     console.error = error
   }

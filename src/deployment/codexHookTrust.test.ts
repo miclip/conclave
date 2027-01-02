@@ -6,7 +6,7 @@
  *
  * By default these operate on a TEMPORARY project directory containing a rendered copy of
  * the sidecar, so this checkout's own `.codex/hooks.json` is never mutated. The trust
- * decision itself still lands in the user-level `~/.codex/config.toml` -- that is where
+ * decision itself still lands in the user-level `config.toml`, wherever `CODEX_HOME` puts it -- that is where
  * Codex stores it and there is no project-scoped alternative -- so that file is
  * snapshotted and restored byte-for-byte, with the restoration asserted.
  *
@@ -24,11 +24,11 @@
 
 import { strict as assert } from 'node:assert'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { tempDir } from '../testkit/tempDir.ts'
+import { codexConfigPath } from './codexHome.ts'
 import {
   CONCLAVE_HOOK_MATCH,
   diagnoseHookTrust,
@@ -42,13 +42,12 @@ import { render, TARGETS } from '../config/install.ts'
 import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
-const CODEX_CONFIG = join(homedir(), '.codex', 'config.toml')
 const MATCH = CONCLAVE_HOOK_MATCH
 
 const skip =
   process.env.ORCH_CODEX === '1' || process.env.ORCH_CODEX_REAL === '1'
     ? false
-    : 'set ORCH_CODEX=1 (uses a temp project; mutates ~/.codex/config.toml, then restores it)'
+    : 'set ORCH_CODEX=1 (uses a temp project; mutates the user-level Codex config.toml, then restores it)'
 
 const skipReal =
   process.env.ORCH_CODEX_REAL === '1'
@@ -59,7 +58,7 @@ const skipReal =
  * A throwaway project directory with a rendered sidecar, so trust behaviour can be
  * exercised without touching the registration this checkout depends on.
  */
-function tempProject(t: TestContext): { dir: string; hooksJson: string } {
+function tempProject(t: TestContext, config: string): { dir: string; hooksJson: string } {
   // `tempDir` resolves the canonical path itself, which matters here: on macOS `mkdtemp`
   // returns /var/... while Codex resolves and reports /private/var/..., so an unresolved
   // path makes every trust key and sourcePath comparison silently miss.
@@ -74,17 +73,17 @@ function tempProject(t: TestContext): { dir: string; hooksJson: string } {
   // Pre-seed DIRECTORY trust. It is a separate precondition from hook trust, and when
   // both prompts appear in sequence the second one does not reliably take. Seeding the
   // first leaves exactly the single-prompt path that the real checkout exercises.
-  appendFileSync(CODEX_CONFIG, `\n[projects."${dir}"]\ntrust_level = "trusted"\n`)
+  appendFileSync(config, `\n[projects."${dir}"]\ntrust_level = "trusted"\n`)
   return { dir, hooksJson }
 }
 
 const status = (r: CodexHookReport, event = 'sessionStart') =>
   r.hooks.find((h) => h.eventName === event && h.command?.includes(MATCH))
 
-function trustedHashes(): Record<string, string> {
+function trustedHashes(config: string): Record<string, string> {
   const out: Record<string, string> = {}
   let key = ''
-  for (const line of readFileSync(CODEX_CONFIG, 'utf8').split('\n')) {
+  for (const line of readFileSync(config, 'utf8').split('\n')) {
     const header = line.match(/^\[hooks\.state\."(.+)"\]\s*$/)
     if (header) key = header[1]!
     const hash = line.match(/^trusted_hash\s*=\s*"(.+)"\s*$/)
@@ -95,13 +94,15 @@ function trustedHashes(): Record<string, string> {
 
 test('hook trust is content-based, invalidates on edit, and survives a byte-exact revert', { skip }, async (t) => {
   // Snapshot the real trust store BEFORE tempProject() seeds directory trust into it.
-  const originalConfig = readFileSync(CODEX_CONFIG)
-  const { dir: PROJECT, hooksJson: HOOKS_JSON } = tempProject(t)
+  // Resolved once: the file snapshotted is the file restored, and the one the code under test uses.
+  const config = codexConfigPath()
+  const originalConfig = readFileSync(config)
+  const { dir: PROJECT, hooksJson: HOOKS_JSON } = tempProject(t, config)
   const originalHooks = readFileSync(HOOKS_JSON)
 
   t.after(() => {
-    writeFileSync(CODEX_CONFIG, originalConfig)
-    assert.ok(readFileSync(CODEX_CONFIG).equals(originalConfig), '~/.codex/config.toml not restored')
+    writeFileSync(config, originalConfig)
+    assert.ok(readFileSync(config).equals(originalConfig), `${config} not restored`)
   })
 
   // A fresh temp project has never been trusted, so establish a baseline first.
@@ -118,7 +119,7 @@ test('hook trust is content-based, invalidates on edit, and survives a byte-exac
   )
   assert.equal(diagnoseHookTrust(baseline, MATCH).ready, true)
 
-  const baselineHashes = trustedHashes()
+  const baselineHashes = trustedHashes(config)
   const hashKeys = Object.keys(baselineHashes).filter((k) => k.startsWith(PROJECT))
   assert.ok(hashKeys.length >= 2, 'expected trusted_hash entries for the temp project')
 
@@ -183,17 +184,19 @@ test('hook trust is content-based, invalidates on edit, and survives a byte-exac
 })
 
 test('re-trusting a changed hook writes a new trusted_hash', { skip }, async (t) => {
-  const originalConfig = readFileSync(CODEX_CONFIG)
-  const { dir: PROJECT, hooksJson: HOOKS_JSON } = tempProject(t)
+  // Resolved once: the file snapshotted is the file restored, and the one the code under test uses.
+  const config = codexConfigPath()
+  const originalConfig = readFileSync(config)
+  const { dir: PROJECT, hooksJson: HOOKS_JSON } = tempProject(t, config)
   const originalHooks = readFileSync(HOOKS_JSON)
 
   t.after(() => {
-    writeFileSync(CODEX_CONFIG, originalConfig)
-    assert.ok(readFileSync(CODEX_CONFIG).equals(originalConfig), '~/.codex/config.toml not restored')
+    writeFileSync(config, originalConfig)
+    assert.ok(readFileSync(config).equals(originalConfig), `${config} not restored`)
   })
 
   await trustCodexHooks(PROJECT)
-  const hashesBefore = trustedHashes()
+  const hashesBefore = trustedHashes(config)
 
   // Change the timeout: a real content change, and harmless if anything leaks.
   const parsed = JSON.parse(originalHooks.toString('utf8'))
@@ -212,7 +215,7 @@ test('re-trusting a changed hook writes a new trusted_hash', { skip }, async (t)
   assert.equal(now?.executable, true)
   assert.equal(now?.timeoutSec, 11, 'the new content is what got trusted')
 
-  const hashesAfter = trustedHashes()
+  const hashesAfter = trustedHashes(config)
   const key = Object.keys(hashesAfter).find((k) => k.startsWith(PROJECT) && k.includes('session_start'))
   assert.ok(key, 'expected a session_start trust entry')
   assert.ok(hashesAfter[key]!.startsWith('sha256:'), 'trust is recorded as a content hash')

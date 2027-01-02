@@ -27,6 +27,8 @@
  * that reaches for process.env behind the caller's back.
  */
 
+import { anchorCodexHome } from '../deployment/codexHome.ts'
+
 export const PARENT_AGENT_PREFIXES = [
   'CLAUDE',
   'CODEX',
@@ -66,7 +68,7 @@ export const PARENT_AGENT_EXACT = new Set(['AI_AGENT', 'AGENT_SESSION_ID', 'CI']
  * is valid. An operator behind a gateway who passes a token without it sends that token to the
  * wrong endpoint, which fails in a way that looks like a bad token rather than a missing URL.
  *
- * NO CODEX OR OPENAI NAMES. Not because a Codex seat does not need one, but because the
+ * NO CODEX OR OPENAI CREDENTIAL NAMES. Not because a Codex seat does not need one, but because the
  * installed `codex` is a JS shim that launches a native binary elsewhere, so the same check
  * that verified the four above returns nothing for it. Adding names on the strength of what
  * they are probably called is how an allowlist comes to contain a variable nothing reads --
@@ -78,6 +80,25 @@ export const AUTH_PASSTHROUGH = new Set([
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
 ])
+
+/**
+ * Where the operator keeps an agent's configuration, which a child must be told (#602).
+ *
+ * `CODEX_HOME` is a choice and not a session marker. Stripped with the rest of the `CODEX` prefix, it
+ * left every Codex seat on `~/.codex` whatever the operator had set. Passed on, a seat uses the
+ * chosen directory's login, config, hooks and trust.
+ *
+ * Every child built here receives it, Claude and Kimi seats included. They do not read it, and a
+ * `codex` or a nested conclave started from one of those seats needs it to mean the same directory.
+ *
+ * A relative value is made absolute in the child's copy, because the child may run elsewhere and
+ * Codex would resolve it there. Under the CLI it already is, and this changes nothing; a caller that
+ * never went through `main` gets the directory `codexHome` resolves for that caller.
+ *
+ * Exact names only, for the reason given above, and separate from `AUTH_PASSTHROUGH` because that
+ * list is checked against the Claude binary, which never mentions this one.
+ */
+export const DIRECTORY_PASSTHROUGH = new Set(['CODEX_HOME'])
 
 /** Not agent markers, but they change how a TUI renders or whether it colours output. */
 export const TERMINAL_NOISE = new Set([
@@ -123,7 +144,7 @@ export const KNOWN_PARENT_AGENT_VARS = [
 export const TRANSCRIPT_KILLING_VARS = ['CLAUDE_CODE_CHILD_SESSION'] as const
 
 const ALLOWLIST_EXACT = new Set([
-  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ',
+  'PATH', 'HOME', 'CODEX_HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ',
   'LANG', 'LC_ALL', 'LC_CTYPE',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
@@ -136,8 +157,9 @@ const ALLOWLIST_PREFIXES = ['ORCH_'] as const
 export type Env = Record<string, string>
 
 export function isParentAgentVar(name: string): boolean {
-  // BEFORE the prefixes, or the test below would drop a credential on its way past (#268).
-  if (AUTH_PASSTHROUGH.has(name)) return false
+  // BEFORE the prefixes, or the test below would drop a credential on its way past (#268), or the
+  // operator's choice of directory (#602).
+  if (AUTH_PASSTHROUGH.has(name) || DIRECTORY_PASSTHROUGH.has(name)) return false
   return PARENT_AGENT_PREFIXES.some((p) => name.startsWith(p)) || PARENT_AGENT_EXACT.has(name)
 }
 
@@ -198,6 +220,7 @@ export function sanitizedCopy(source: Env = process.env as Env, opts: BuildOptio
     out[k] = v
   }
   Object.assign(out, terminalDefaults(rows, cols), extra ?? {})
+  anchorCodexHome(out)
   return assertClean(out)
 }
 
@@ -210,5 +233,6 @@ export function allowlistEnv(source: Env = process.env as Env, opts: BuildOption
     if (ALLOWLIST_EXACT.has(k) || ALLOWLIST_PREFIXES.some((p) => k.startsWith(p))) out[k] = v
   }
   Object.assign(out, terminalDefaults(rows, cols), extra ?? {})
+  anchorCodexHome(out)
   return assertClean(out)
 }

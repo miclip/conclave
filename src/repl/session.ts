@@ -1276,7 +1276,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
    * this Conclave is superseded by the next release.
    *
    * TRUST IS NOT TOUCHED. Codex will not run hooks in a directory it does not trust, and
-   * that lives in the user's global `~/.codex/config.toml`. Writing project-local files
+   * that lives in the user's global Codex `config.toml`. Writing project-local files
    * into a repository the operator just asked to run a session in is theirs to expect;
    * silently editing their global configuration is not. It is reported instead.
    */
@@ -1351,7 +1351,7 @@ export async function runSession(opts: SessionOptions): Promise<number> {
   // before every shell command by default, and this repository has measured otherwise: with
   // default settings Codex auto-approved an out-of-workspace write and no dialog appeared, which
   // is why `CODEX_PROMPT_ON_APPROVAL_ARGS` exists (`src/registry/builtin.ts`). What stalled
-  // the reporting run was its own `approval_policy`, most likely in `~/.codex/config.toml`.
+  // the reporting run was its own `approval_policy`, most likely in the user-level `config.toml`.
   // Reading that effective policy here is not cheap or reliable -- user TOML, profiles and
   // per-seat `-c` overrides all compose -- so the notice fires on the combination that CAN
   // stall regardless of cause: an agent operator, a Codex seat, no bypass.
