@@ -37,8 +37,11 @@ import type { InstructionCapabilities } from './types.ts'
 
 /** Verbatim `claude --version`. */
 const CLAUDE_VERSION = '2.1.340 (Claude Code)'
-/** Verbatim `codex --version`. */
-const CODEX_VERSION = 'codex-cli 0.153.4'
+/**
+ * Verbatim `codex --version`. Moved from 0.153.4 on 2027-01-01 (#594), after all three Codex claims
+ * below -- `subagents`, `backgroundTasks` and `autonomousLoop` -- were checked against 0.180.0.
+ */
+const CODEX_VERSION = 'codex-cli 0.180.0'
 /** Verbatim `opencode --version`. */
 const OPENCODE_VERSION = '1.18.27'
 /** Verbatim `kimi --version`. */
@@ -112,12 +115,22 @@ export const CODEX_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
   subagents: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    // Measured against 0.153.4: the claim rests on the `multi_agent  stable  true` row, which is
-    // on by default. `multi_agent_v2` is a separate config table
-    // (`features.multi_agent_v2.max_concurrent_threads_per_session`, `...wait_timeout_ms`) and
-    // `stable false`, so it is off unless opted into and does not carry the claim. The removed
-    // `multi_agent_mode` survives only as a protocol/context field name, not as a feature row.
-    source: '`codex features list`: `multi_agent  stable  true`; `spawn_agent`, `wait_agent`, `close_agent` in the installed binary',
+    // The feature rows are measured against 0.180.0, with an empty HOME and CODEX_HOME. The claim
+    // rests on `multi_agent`, which is deprecated but still on by default: in the tagged source,
+    // `codex-rs/features/src/lib.rs` gives `Feature::Collab` `Stage::Deprecated` and
+    // `default_enabled: true`. `multi_agent_v2` is stable but off unless opted into, so it does
+    // not carry the claim. `multi_agent_mode` is a removed flag, kept as a no-op.
+    //
+    // The rows are defaults, not the whole gate. In `codex-rs/core/src/config/mod.rs`, with v2
+    // off, `agents.enabled = false` disables multi-agent whatever `multi_agent` says, and a
+    // version the selected model names is used ahead of the `multi_agent` flag.
+    //
+    // Run once against 0.180.0, isolated, with `codex exec` on a scripted localhost Responses
+    // endpoint: the `multi_agent_v1` tools spawned a child, awaited its "done" and closed it,
+    // inside one parent turn. The script chose those calls, so this shows the tools work, not that
+    // a model would reach for them: `spawn_agent` tells it not to unless the user or applicable
+    // AGENTS.md/skill instructions explicitly ask. No fixture is committed, so the grade stays.
+    source: '`codex features list`: `multi_agent  deprecated  true`, `multi_agent_mode  removed  false`, `multi_agent_v2  stable  false`; `spawn_agent`, `wait_agent`, `close_agent` in the installed binary',
     probes: ['spawn_agent', 'wait_agent', 'close_agent'],
     sourceVersion: CODEX_VERSION,
   },
@@ -125,10 +138,16 @@ export const CODEX_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
     supported: true,
     evidence: 'inferred_from_documented_event',
     // The source and the probe are the same string, so nothing else cross-checks it -- these are
-    // the neighbours that do, measured against 0.153.4. It sits in the TUI strings beside
-    // `tui/src/history_cell/exec.rs`, "Interacted with background terminal: " and
-    // "... and N more running", and config carries `background_terminal_max_timeout`: a terminal
-    // left running in the background that the agent later waits on or interacts with.
+    // the neighbours that do, measured against 0.180.0. "Interacted with background terminal: "
+    // sits beside it in the binary, "... and N more running" is there too, and config carries
+    // `background_terminal_max_timeout`. In the tagged source all three strings are in
+    // `codex-rs/tui/src/history_cell/exec.rs`; that path itself is no longer in the binary.
+    //
+    // The mechanism is `exec_command`, which returns a session id if the command outlives
+    // `yield_time_ms`, and `write_stdin`, which polls or feeds that session. Run once against
+    // 0.180.0 on the scripted endpoint described above: `exec_command` returned a running session
+    // and `write_stdin` collected its output. The run asked for a 100 ms yield; off Windows the
+    // tagged source raises anything shorter to 250. No fixture is committed, so the grade stays.
     source: '"Waited for background terminal: " in the installed binary',
     probes: ['Waited for background terminal: '],
     sourceVersion: CODEX_VERSION,
@@ -136,18 +155,42 @@ export const CODEX_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
   autonomousLoop: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    // Measured against 0.153.4: a model-facing `create_goal` tool ("The concrete objective to
+    // Measured against 0.180.0: a model-facing `create_goal` tool ("The concrete objective to
     // start pursuing. This starts a new active goal..."), a `goals/continuation.md` prompt
     // ("Continue working toward the active thread goal."), and the harness submitting the next
-    // turn itself: "skipping goal continuation because turn input submission failed",
-    // "...because automatic idle work was rejected". So the goal is not merely persisted across
-    // turns; the harness dispatches the continuation.
+    // turn itself. In the tagged source that is `continue_if_idle` in
+    // `codex-rs/ext/goal/src/runtime.rs`: when the thread goes idle with its goal still active, it
+    // calls `start_goal_turn_if_idle`. So the goal is not merely persisted across turns.
     //
-    // The bound found is a per-goal `token_budget` (`budget_limited`), plus a "blocked audit"
-    // of three consecutive goal turns -- and that audit is an instruction to the MODEL about
-    // when to mark a goal blocked, not a cap the harness enforces. No iteration count like
-    // kimi's below was found. Whether a token budget is the same kind of bound is open: see
-    // #409. Nothing here says whether 0.147.0 had this; it was not checked.
+    // CONDITION: the loop has to be asked for. The tool's own description says "Create a goal only
+    // when explicitly requested by the user or system/developer instructions; do not infer goals
+    // from ordinary tasks." That is an instruction to the model, not a check the harness makes.
+    //
+    // Run once against 0.180.0 on the scripted endpoint described above, with a goal explicitly
+    // requested: `goals.create_goal`, a final reply, then a new turn nobody typed, in which
+    // `goals.update_goal` completed the goal. No fixture is committed, so the grade stays.
+    //
+    // Only an ACTIVE goal is continued, so whatever changes its status ends the loop. Two of those
+    // are easy to confuse:
+    //   - The per-goal `token_budget` is ENFORCED: at the budget the harness marks the goal
+    //     `budget_limited`. It is optional, and the model is told to omit it unless asked.
+    //   - The "blocked audit" is MODEL-DIRECTED: the prompt tells the model to mark a goal blocked
+    //     once the same blocker has repeated for three consecutive goal turns. The harness does not
+    //     judge or count that.
+    // Separately, the harness stops a goal itself on a usage limit, on a turn error, and through two
+    // narrow guards in `codex-rs/ext/goal/src/accounting.rs`, each tripping at a count of three:
+    //   - Goal turns in which the default-namespace `exec` handler (not `exec_command`) ran and
+    //     failed, and no tool succeeded. Any successful tool call resets the count; a call that
+    //     completes reporting `success: false` does not add to it.
+    //   - Consecutive AUTOMATIC continuations with no activity at all that ended in an empty final
+    //     message or were interrupted. A turn the user started never counts, and any activity resets.
+    // So neither three failed commands nor three empty replies is enough by itself. Both are
+    // failure guards, not an iteration limit: none was found for a goal that keeps making progress,
+    // unlike kimi's below. Whether a token budget is the same kind of bound is open: see #409.
+    //
+    // NOT the `/goal` command, which shares only the name. On 0.180.0 that opens persistent mode's
+    // model picker, and `./commandPolicy.ts` refuses it. This claim is about the model calling
+    // `create_goal`, so that refusal does not withdraw it.
     source: '`create_goal` tool and "...counting the original/user-triggered turn and any automatic goal continuations" in the installed binary',
     probes: ['create_goal', 'automatic goal continuations'],
     sourceVersion: CODEX_VERSION,
