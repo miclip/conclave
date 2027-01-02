@@ -258,6 +258,7 @@ export const CODEX_AGENT: AgentDefinition = {
       watchdogMs: ctx.watchdogMs,
       idleMs: ctx.idleMs,
       readyTimeoutMs: ctx.readyTimeoutMs,
+      assumeCodexComposer: ctx.assumeCodexComposer,
     })
   },
 }

@@ -8,7 +8,7 @@ import { strict as assert } from 'node:assert'
 import test from 'node:test'
 
 import { renderScreen } from '../process/terminalScreen.ts'
-import { composerHasCursor, frameOpen, screenLines } from './codexComposer.ts'
+import { composerHasCursor, frameOpen } from './codexComposer.ts'
 
 const COLS = 40
 const RULE = '─'.repeat(COLS)
@@ -87,7 +87,91 @@ test('#601 a frame is open from its begin to the next end, and begins do not nes
   assert.equal(frameOpen(`${E}`), false)
 })
 
-test('#601 the quoted screen is every row with words on it, in order', () => {
-  const rows = ['  First', RULE, '⣿⣿⣀', '', '  ↑↓ · ›', '› 2', 'да']
-  assert.deepEqual(screenLines(screen(rows, [0, 0])), ['First', '› 2', 'да'])
+/**
+ * The composer of the releases before the box, 0.170.0 and 0.153.4 as recorded (#606): the glyph,
+ * the dim placeholder, and blank rows where the rules would be. `codexComposerBoot.test.ts` reads
+ * the recordings themselves.
+ */
+const HOLDER = 'Ask Codex to do anything'
+const EMPTY = `\x1b[1m›\x1b[22m ${dim(HOLDER)}`
+const BANNER = `  >_ OpenAI Codex${dim(' (v0.170.0)')}`
+/** Banner, where it is running, composer, footer. The composer is on row 4. */
+const open = (o: { banner?: string; where?: string; above?: string; row?: string; under?: string; footer?: string } = {}) => [
+  o.banner ?? BANNER,
+  o.where ?? '     ~/repo',
+  '',
+  o.above ?? '',
+  o.row ?? EMPTY,
+  o.under ?? '',
+  o.footer ?? HINT,
+]
+const AT: [number, number] = [4, 2]
+
+test('#606 no box: the recorded composer, its banner above and its footer below', () => {
+  assert.equal(reads(open(), AT), true, 'the base every refusal below is one change from')
+  assert.equal(reads(open({ banner: '│ >_ OpenAI Codex (v0.153.4)  │', where: '│ directory: ~/repo │' }), AT), true, 'a boxed banner')
+  assert.equal(reads(open({ footer: '  gpt-5.6 default · ~/repo' }), AT), true, 'the model and directory footer')
+  assert.equal(reads(open({ footer: '  gpt-5.6 default · /srv/repo' }), AT), true, 'the same, outside home')
+  assert.equal(reads(open({ footer: '  ← for agents · ? for shortcuts' }), AT), true, 'the longer shortcuts footer')
+  assert.equal(reads(open({ where: '     ~/loading' }), AT), true, 'a directory that only ends in the word')
+  assert.equal(reads(open({ where: '│ model:   loading-dock   /model to change │' }), AT), true, 'a model that only starts with it')
+})
+
+test('#606 no box: the cursor is shown, and at the edit point', () => {
+  assert.equal(reads(open(), AT, false), false, 'hidden')
+  assert.equal(reads(open(), [4, 1]), false, 'left of it')
+  assert.equal(reads(open(), [4, 3]), false, 'past it')
+  assert.equal(reads(open(), [3, 2]), false, 'on the row above')
+  assert.equal(reads(open(), [5, 2]), false, 'on the row below')
+})
+
+test('#606 no box: the row is the glyph and the exact dim placeholder, and nothing else', () => {
+  const row = (r: string) => reads(open({ row: r }), AT)
+  assert.equal(row(`❯ ${dim(HOLDER)}`), false, 'another glyph')
+  assert.equal(row(`> ${dim(HOLDER)}`), false, 'the sign-in mark')
+  assert.equal(row(`›${dim(HOLDER)}`), false, 'no space')
+  assert.equal(row(`›x${dim(HOLDER)}`), false, 'something in the space')
+  assert.equal(row(dim(`› ${HOLDER}`)), false, 'a dim glyph, as a composer without focus might have')
+  assert.equal(row(`› ${HOLDER}`), false, 'the placeholder typed, not drawn dim')
+  assert.equal(row(`› ${dim(HOLDER.slice(0, -1))}g`), false, 'its last letter solid')
+  assert.equal(row(`› ${dim('Ask Codex to do something')}`), false, 'another placeholder')
+  assert.equal(row(`› ${dim(`${HOLDER} else`)}`), false, 'a longer one')
+  assert.equal(row('› 1. Try new model'), false, 'a menu choice')
+  assert.equal(row('›'), false, 'no placeholder')
+})
+
+test('#606 no box: the rows either side of it are blank', () => {
+  assert.equal(reads(open({ above: '  Pick one' }), AT), false, 'above')
+  assert.equal(reads(open({ under: '  2. Use existing model' }), AT), false, 'below')
+  assert.equal(reads(open({ above: RULE }), AT), false, 'half a box: a rule above only')
+  assert.equal(reads(open({ under: RULE }), AT), false, 'half a box: a rule below only')
+})
+
+test('#606 no box: the banner has to be there, above it, and done loading', () => {
+  const banner = (b: string) => reads(open({ banner: b }), AT)
+  assert.equal(banner(''), false, 'none')
+  assert.equal(banner('  >_ OpenAI Codex'), false, 'without its version')
+  assert.equal(banner('  Welcome to >_ OpenAI Codex (v0.170.0)'), false, 'inside another line')
+  assert.equal(banner('  >_ OpenAI Codex (v0.170.0) has an update'), false, 'with more after it')
+  assert.equal(reads([...open({ banner: '' }), BANNER], AT), false, 'below it')
+
+  assert.equal(reads(open({ where: '     loading' }), AT), false, '0.170.0, still loading')
+  assert.equal(reads(open({ where: '│ model:   loading   /model to change │' }), AT), false, '0.153.4, no model yet')
+  assert.equal(reads(open({ where: '│ directory: loading                  │' }), AT), false, '0.153.4, no directory yet')
+  // The banner that counts is the nearest: one left in the scrollback says nothing about this start.
+  assert.equal(reads([BANNER, '     loading', ...open()], [6, 2]), true, 'an older banner that was loading')
+  assert.equal(reads([BANNER, '     ~/repo', ...open({ where: '     loading' })], [6, 2]), false, 'an older one that was not')
+})
+
+test('#606 no box: the footer has to be a recorded one, two rows down', () => {
+  const footer = (f: string) => reads(open({ footer: f }), AT)
+  assert.equal(footer(''), false, 'none')
+  assert.equal(footer('  press enter to confirm'), false, 'a menu\'s')
+  assert.equal(footer('  press ? for shortcuts'), false, 'the hint inside another line')
+  assert.equal(footer('  ? for shortcuts and more'), false, 'the hint with more after it')
+  assert.equal(footer('? for shortcuts'), false, 'not indented')
+  assert.equal(footer('  enter select · esc dismiss'), false, 'a dot with no directory after it')
+  assert.equal(footer('   · ~/repo'), false, 'a directory with no model')
+  assert.equal(reads([HINT, ...open({ footer: '' })], [5, 2]), false, 'the hint above it')
+  assert.equal(reads([...open({ footer: '' }), HINT], AT), false, 'three rows down')
 })

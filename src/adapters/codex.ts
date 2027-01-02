@@ -45,10 +45,11 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
-import { PtyProcess, type ExitInfo } from '../process/pty.ts'
-import { renderScreen, ScreenModel } from '../process/terminalScreen.ts'
+import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
+import { ScreenModel } from '../process/terminalScreen.ts'
 import { exitStatusPhrase, lastShowed, terminalTail } from './bootDiagnostics.ts'
-import { composerHasCursor, frameOpen, screenLines } from './codexComposer.ts'
+import { assumedMessage, BootDecision, holdsSignIn, refusalMessage, type Outcome, type Refusal } from './codexBoot.ts'
+import { frameOpen } from './codexComposer.ts'
 import { CODEX_PERMISSION_ENCODING, InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
@@ -136,6 +137,15 @@ export interface CodexAdapterOptions {
    */
   command?: string | undefined
   readyTimeoutMs?: number | undefined
+  /**
+   * Take a screen that is not recognised for Codex's composer, once it has been still for 15 s (#606).
+   *
+   * Off by default. For a Codex release that draws its composer some new way, and only after
+   * looking at that screen by hand: prompts are then typed at whatever it is. A menu that is
+   * recognised is refused all the same, and so is a blank screen or one still changing. When it is
+   * what the seat was accepted on, and not merely given, `startupNotices` says so.
+   */
+  assumeCodexComposer?: boolean | undefined
   /**
    * Overrides the view's `READ_LEASE_MS` for this session's transcript reads.
    *
@@ -393,10 +403,11 @@ function toolIdOf(payload: Record<string, unknown>): string | undefined {
  *   exited                 (#508). Its own state, because the "before negotiating" sentence
  *                          would be false here: readiness was reached, and lost.
  *   alive, with output     never negotiated a terminal, and the screen tail IS the diagnosis.
+ *                          Unless it holds sign-in text, on this path or a dead one (#606).
  *   alive, nothing shown   produced no output at all, which is itself the symptom.
- *   alive, no composer     negotiated, and at the deadline the screen is not a finished composer
- *                          with the cursor in it (#601): a sign-in, a notice, a menu. Waiting longer does not answer a question, so
- *                          `--ready-timeout` is offered only if the screen is blank.
+ *   alive, no composer     negotiated, and its screen is not a finished composer with the cursor in
+ *                          it (#601): a sign-in, a notice, a menu. Worded in `codexBoot.ts`, which
+ *                          describes that screen and does not quote it (#606).
  *
  * Remedies named are the ones that exist: `codex doctor` (installation, config, auth and runtime
  * health) and `codex login status` were both checked against codex-cli 0.153.4's own `--help`,
@@ -410,10 +421,12 @@ export function codexBootFailureMessage(state: {
   /** It negotiated an interactive terminal before dying (#508). Meaningful only when dead. */
   negotiated?: boolean | undefined
   /** It negotiated and is alive, and its screen NOW is not a focused composer (#601). */
-  noComposer?: { cwd: string; lines: readonly string[] } | undefined
+  noComposer?: { cwd: string; reason: Refusal } | undefined
 }): string {
   const tail = terminalTail(state.screen)
-  const showed = lastShowed(tail)
+  const showed = holdsSignIn(plainScreen(state.screen))
+    ? ' Its terminal showed sign-in text, which is not quoted here; `codex login` signs in.'
+    : lastShowed(tail)
   const diagnose =
     'Run `codex doctor` to check the installation, config, auth and runtime, and ' +
     '`codex login status` to check its credentials.'
@@ -439,19 +452,7 @@ export function codexBootFailureMessage(state: {
     )
   }
   const slow = 'Raise the window with --ready-timeout SECONDS if the seat is merely slow.'
-  if (state.noComposer) {
-    const { cwd, lines } = state.noComposer
-    if (lines.length === 0) {
-      return `codex negotiated an interactive terminal and its screen is blank. ${diagnose} ${slow}`
-    }
-    return (
-      'codex is up, but its terminal does not show a finished composer holding the cursor, so a ' +
-      'prompt sent to it could answer something else. Nothing was typed at it. ' +
-      `Its screen shows: ${lines.map((l) => JSON.stringify(l)).join(' / ')}. ` +
-      `Run \`codex\` in ${cwd} by hand, settle what it is asking until it shows its composer, and ` +
-      'start again. If it is asking you to sign in, `codex login` does that.'
-    )
-  }
+  if (state.noComposer) return refusalMessage(state.noComposer.reason, state.noComposer.cwd)
   if (tail.length > 0) {
     return (
       'codex started and stayed alive but never negotiated an interactive terminal: it is up ' +
@@ -465,12 +466,6 @@ export function codexBootFailureMessage(state: {
     `${diagnose} ${slow}`
   )
 }
-
-/** How long Codex must write nothing before its screen is taken as the one it settled on. */
-const BOOT_QUIET_MS = 1200
-
-/** What is kept of the ready window for a frame in progress to finish. Codex draws one in far less. */
-const BOOT_FRAME_MS = 500
 
 export class CodexPtyHookAdapter implements AgentSession {
   readonly agent = 'codex'
@@ -512,6 +507,7 @@ export class CodexPtyHookAdapter implements AgentSession {
    */
   #rawSubmissions: string[] = []
   #opts: CodexAdapterOptions
+  readonly #notices: string[] = []
   #watchdog: TurnWatchdog<TurnState>
 
   private constructor(opts: CodexAdapterOptions) {
@@ -540,6 +536,11 @@ export class CodexPtyHookAdapter implements AgentSession {
 
   get sessionId(): string {
     return this.#sessionId
+  }
+
+  /** That the seat was accepted on `assumeCodexComposer`, if it was (#606). */
+  get startupNotices(): readonly string[] {
+    return this.#notices
   }
 
   /**
@@ -663,7 +664,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         }),
       )
     }
-    const composer = await this.#awaitComposer(deadline)
+    const outcome = await this.#awaitComposer(deadline)
     // Boot concludes only on a live child (#508). The marker above is a latch over the child's
     // HISTORY, and a screen outlives the process that drew it, so neither says there is a session
     // to hand back. Asked after every wait, and before the composer's answer is used, because a
@@ -681,64 +682,43 @@ export class CodexPtyHookAdapter implements AgentSession {
         }),
       )
     }
-    if (!composer) {
-      const { cols, rows } = this.#pty.size
+    if (outcome?.kind === 'refused') {
       throw new Error(
         codexBootFailureMessage({
           screen: this.#pty.output,
           alive: true,
-          noComposer: {
-            cwd: this.#opts.cwd,
-            // The whole stream, an unfinished frame included: what is there now, not what was.
-            lines: screenLines(renderScreen(this.#pty.output, cols, rows)),
-          },
+          noComposer: { cwd: this.#opts.cwd, reason: outcome.reason },
         }),
       )
     }
+    if (outcome?.kind === 'assumed') this.#notices.push(assumedMessage(outcome.shape))
     this.#interactive = true
   }
 
   /**
-   * Wait until the composer has the cursor and the child has stopped drawing (#601).
+   * Show `BootDecision` the screen until it settles on something. Undefined if the child died first.
    *
-   * Both, because Codex draws its composer several frames before it has finished starting, and
-   * what comes next may take the cursor away. Quiet alone settles nothing: a splash can sit still
-   * for longer than this waits. So a quiet screen without a composer is waited on, not refused,
-   * and a seat that is blocked is only known to be at the deadline.
-   *
-   * NOTHING IS TYPED. A key pressed to clear a screen nobody recognised is the defect itself. The
-   * recap needs none: a prompt pasted under it was measured submitting as itself on 0.180.0.
-   *
-   * Only a FINISHED frame is read (see `frameOpen`), and never an older one in its place: the
+   * Only a FINISHED frame is judged (see `frameOpen`), and never an older one in its place: the
    * frame in progress may be the one that takes the composer away.
-   *
-   * A composer that never stops being redrawn is accepted without the quiet, because a footer
-   * that animates is no reason to lose the seat. What stands in for the quiet is focus HELD as
-   * long: every finished frame seen over `BOOT_QUIET_MS` had it. That is decided in the window's
-   * last `BOOT_FRAME_MS`, since its end may fall inside a frame. A composer that appears later
-   * than that has shown nothing of the kind, and is judged by the screen at the deadline itself.
    */
-  async #awaitComposer(deadline: number): Promise<boolean> {
+  async #awaitComposer(deadline: number): Promise<Exclude<Outcome, { kind: 'wait' }> | undefined> {
     const { cols, rows } = this.#pty.size
-    const screen = new ScreenModel(cols, rows)
-    const lastLook = deadline - BOOT_FRAME_MS
-    /** When the unbroken run of finished frames with focus began. */
-    let heldSince: number | undefined
+    const model = new ScreenModel(cols, rows)
+    const decision = new BootDecision({ deadline, assumeComposer: this.#opts.assumeCodexComposer === true })
     while (this.#pty.alive) {
       const now = Date.now()
       const raw = this.#pty.output
-      const finished = !frameOpen(raw)
-      if (finished) heldSince = composerHasCursor(screen.render(raw, cols, rows)) ? (heldSince ?? now) : undefined
-      const quietAt = this.#pty.lastOutputAt + BOOT_QUIET_MS
-      if (finished && heldSince !== undefined) {
-        const held = now - heldSince >= BOOT_QUIET_MS
-        if (now >= quietAt || (held && now >= lastLook) || now >= deadline) return true
-      }
-      if (now >= deadline) return false
+      const outcome = decision.look({
+        now,
+        lastOutputAt: this.#pty.lastOutputAt,
+        finished: !frameOpen(raw),
+        screen: model.render(raw, cols, rows),
+      })
+      if (outcome.kind !== 'wait') return outcome
       // The next moment the answer could change with no more output; output wakes it sooner.
-      await this.#pty.waitForActivity(Math.min(...[quietAt, lastLook, deadline].filter((t) => t > now)) - now)
+      await this.#pty.waitForActivity(outcome.until - now)
     }
-    return false
+    return undefined
   }
 
   /**

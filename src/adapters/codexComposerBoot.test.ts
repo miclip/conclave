@@ -8,8 +8,8 @@
  * question, and nothing here may be settled by pressing a key to find out.
  *
  * Everything goes through the real `start()`, against a stand-in that draws what it is told and
- * logs every byte it is sent. Recorded screens come from codex-cli 0.180.0; the rest are
- * CONSTRUCTED by `frame`, whose layout is checked against the recording first.
+ * logs every byte it is sent. Recorded screens come from codex-cli 0.180.0, and where a test says so
+ * from the older releases that draw no box (#606); the rest are CONSTRUCTED by `frame`, whose layout is checked against the recording first.
  */
 import { strict as assert } from 'node:assert'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -29,15 +29,13 @@ const DIR = suiteTempDir('orch-codex-composer-boot')
 interface Recording {
   recordings: { name: string; phases: { name: string; raw: string }[] }[]
 }
-const FIXTURE = JSON.parse(
-  readFileSync(new URL('../../spikes/pty/fixtures/codex-0.180.0-startup.json', import.meta.url), 'utf8'),
-) as Recording
-
 /** Everything Codex had written by the end of `phase`, which is what its screen is made of. */
-function recorded(name: string, phase: string): string {
-  const phases = FIXTURE.recordings.find((r) => r.name === name)?.phases ?? []
+function recorded(name: string, phase: string, version = '0.180.0'): string {
+  const file = new URL(`../../spikes/pty/fixtures/codex-${version}-startup.json`, import.meta.url)
+  const { recordings } = JSON.parse(readFileSync(file, 'utf8')) as Recording
+  const phases = recordings.find((r) => r.name === name)?.phases ?? []
   const end = phases.findIndex((p) => p.name === phase)
-  assert.ok(end >= 0, `no recorded phase ${name}/${phase}`)
+  assert.ok(end >= 0, `no recorded phase ${version} ${name}/${phase}`)
   return phases.slice(0, end + 1).map((p) => p.raw).join('')
 }
 
@@ -146,23 +144,30 @@ async function failure(script: Script, ready: number, size: Size): Promise<{ mes
   return { message: e.message, file }
 }
 
+/** How each refusal says what it saw. */
+const SAYS = {
+  signIn: /^codex is asking you to sign in/,
+  trust: /^codex is asking whether to trust this directory/,
+  model: /^codex is asking which model to use/,
+  unknown: /its screen is not one recognised as its composer/,
+  unfinished: /part way through drawing its screen/,
+}
+
 /**
  * Boot rejects on a LIVE child that is showing something else, and the error can be acted on:
- * what is on screen, where to go and run it, and not "wait longer", which would not help.
+ * what kind of screen it is, and where to go and run it. None of the screen's own words are in it.
  */
-async function rejects(
-  script: Script,
-  shows: string[],
-  { ready = 3_000, size = DEFAULT, never = [] as string[] } = {},
-): Promise<void> {
+async function rejects(script: Script, says: RegExp, { ready = 3_000, size = DEFAULT } = {}): Promise<void> {
   const { message, file } = await failure(script, ready, size)
   assert.equal(inputTo(file), '', 'boot must not type at a screen it does not recognise')
-  assert.doesNotMatch(message, /exited/, 'the child was alive when the window closed')
-  for (const text of shows) assert.ok(message.includes(text), `${JSON.stringify(text)} is on screen and not in: ${message}`)
-  for (const text of never) assert.ok(!message.includes(text), `${JSON.stringify(text)} is no longer on screen: ${message}`)
+  assert.doesNotMatch(message, /exited/, 'the child was alive')
+  assert.match(message, says)
+  const drawn = visible(script.steps.map((s) => s.write).join(''), size)
+  for (const line of drawn.split('\n').map((l) => l.trim())) {
+    if (/\p{L}{3}/u.test(line)) assert.ok(!message.includes(line), `quotes the screen's ${JSON.stringify(line)}: ${message}`)
+  }
   assert.match(message, /run `codex` in /i, 'names the thing to do')
   assert.ok(message.includes(DIR), 'and the directory to do it in')
-  assert.doesNotMatch(message, /--ready-timeout/)
   assert.doesNotMatch(message, /never negotiated/, 'it did negotiate; that is the point')
 }
 
@@ -217,6 +222,7 @@ const SIGN_IN = [
   '',
   '  Press enter to continue',
 ]
+const NOTICE = ['  A notice nobody has seen before', '  It asks for nothing that is recognised']
 const at = (ms: number, write: string) => ({ at: ms, write })
 /** Negotiated, and then one screen that stays put. */
 const still = (screen: string): Script => ({ steps: [at(0, NEGOTIATE + screen)] })
@@ -321,59 +327,77 @@ describe('#601 a composer under another glyph needs the shortcuts footer to vouc
     ['a second row', { body: ['Yes', 'No'], cursor: [36, 3] }],
   ]
   for (const [name, f] of fields) {
-    test(`not with ${name}`, T, () => rejects(still(composer({ glyph: '\u276f', ...f })), [f.body?.[0] ?? PLACEHOLDER]))
+    test(`not with ${name}`, T, () => rejects(still(composer({ glyph: '\u276f', ...f })), SAYS.unknown))
   }
-  test('not when the glyph is part of a word', T, () => rejects(still(composer({ glyph: 'y' })), [PLACEHOLDER]))
+  test('not when the glyph is part of a word', T, () => rejects(still(composer({ glyph: 'y' })), SAYS.unknown))
 })
 
 describe('#601 raw mode without a focused composer is not ready', { concurrency: 6 }, () => {
   const T = { timeout: 30_000 }
 
   test('recorded: the signed-out screen', T, () =>
-    rejects({ steps: [at(0, recorded('signed-out', 'sign-in'))] }, ['Sign in with ChatGPT', 'Press enter to continue']))
+    rejects({ steps: [at(0, recorded('signed-out', 'sign-in'))] }, SAYS.signIn))
 
-  test('a sign-in screen that replaced a composer, quoting only what is still there', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE + composer()), at(500, frame({ above: SIGN_IN, hidden: true }))] }, ['Press enter to continue'], {
-      never: [PLACEHOLDER],
-    }))
+  test('a sign-in screen that replaced a composer', T, () =>
+    rejects({ steps: [at(0, NEGOTIATE + composer()), at(500, frame({ above: SIGN_IN, hidden: true }))] }, SAYS.signIn))
 
   test('an unknown screen with a visible cursor of its own', T, () =>
-    rejects(still(frame({ above: ['  A notice nobody has seen before', '  Continue? [y/N]'], cursor: [2, 20] })), [
-      'A notice nobody has seen before',
-      'Continue? [y/N]',
-    ]))
+    rejects(still(frame({ above: ['  A notice nobody has seen before', '  Continue? [y/N]'], cursor: [2, 20] })), SAYS.unknown))
 
   test('a field between rules that is not the composer', T, () =>
-    rejects(still(frame({ above: ['  Paste your API key'], body: [''], glyph: '>' })), ['Paste your API key']))
+    rejects(still(frame({ above: ['  Paste your API key'], body: [''], glyph: '>' })), SAYS.unknown))
 
   for (const size of [{ cols: 40, rows: 14 }, { cols: 200, rows: 60 }]) {
     test(`sign-in at ${size.cols}x${size.rows}`, T, () =>
-      rejects(still(frame({ ...size, above: SIGN_IN, hidden: true })), ['Sign in with ChatGPT'], { size }))
+      rejects(still(frame({ ...size, above: SIGN_IN, hidden: true })), SAYS.signIn, { size }))
   }
 
-  const MENU = ['  Do you trust this directory?', '› 1. Yes, continue', '  2. No, quit']
+  const MENU = ['  Do you trust the contents of this directory?', '› 1. Yes, continue', '  2. No, quit', '  Press enter to continue']
   test('a menu that hid the cursor, over a composer still on screen', T, () =>
-    rejects(still(composer({ above: MENU, hidden: true })), ['Do you trust this directory?', '1. Yes, continue']))
+    rejects(still(composer({ above: MENU, hidden: true })), SAYS.trust))
 
   test('a menu that took the cursor, over a composer still on screen', T, () =>
-    rejects(still(composer({ above: MENU, cursor: [2, 3] })), ['Do you trust this directory?', '1. Yes, continue']))
+    rejects(still(composer({ above: MENU, cursor: [2, 3] })), SAYS.trust))
 
   test('a menu that takes the cursor after the composer was first drawn', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE + composer()), at(700, composer({ above: MENU, cursor: [2, 3] }))] }, ['1. Yes, continue']))
+    rejects({ steps: [at(0, NEGOTIATE + composer()), at(700, composer({ above: MENU, cursor: [2, 3] }))] }, SAYS.trust))
+})
+
+describe('#606 the releases that draw no box round the composer', { concurrency: 6 }, () => {
+  const T = { timeout: 30_000 }
+  for (const version of ['0.170.0', '0.153.4']) {
+    test(`recorded: the ${version} composer`, T, () =>
+      accepts({ steps: [at(0, recorded('composer', 'composer', version))] }, PLACEHOLDER))
+  }
+
+  const migration = recorded('model-migration', 'menu', '0.153.4')
+
+  test('recorded: the 0.153.4 model migration menu, which replaced a composer', T, () =>
+    rejects({ steps: [at(0, migration)] }, SAYS.model))
+
+  test('the same menu, arriving after its composer had been still for longer than the quiet wait', T, () => {
+    // Recorded 50 ms apart. What says the composer is not settled is its banner, still loading.
+    const cut = migration.indexOf('\x1b[?1049h')
+    assert.ok(cut > 0)
+    const before = migration.slice(0, cut)
+    assert.ok(visible(before, DEFAULT).includes(PLACEHOLDER), 'the first part is the composer')
+    return rejects({ steps: [at(0, before), at(2_000, migration.slice(cut))] }, SAYS.model)
+  })
 })
 
 describe('#601 one ready deadline covers the whole of boot', { concurrency: 6 }, () => {
   const T = { timeout: 30_000 }
-  const BLOCKED = frame({ above: SIGN_IN, hidden: true })
+  // Not a menu: one of those ends boot on sight, and says nothing about the deadline.
+  const BLOCKED = frame({ above: NOTICE, hidden: true })
 
   test('a late marker and a screen that never goes quiet end at the window, not after it', T, () =>
-    rejects({ steps: [at(1_500, NEGOTIATE + BLOCKED)], repeat: { from: 1_600, every: 200, write: BLOCKED } }, ['Press enter to continue']))
+    rejects({ steps: [at(1_500, NEGOTIATE + BLOCKED)], repeat: { from: 1_600, every: 200, write: BLOCKED } }, SAYS.unknown))
 
   test('a composer that arrives after the window does not count, however late the marker was', T, () =>
-    rejects({ steps: [at(2_000, NEGOTIATE + BLOCKED), at(4_200, composer())] }, ['Press enter to continue']))
+    rejects({ steps: [at(2_000, NEGOTIATE + BLOCKED), at(4_200, composer())] }, SAYS.unknown))
 
   test('nor does one that arrives before a quiet wait begun inside the window would end', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE), at(2_500, BLOCKED), at(3_300, composer())] }, ['Press enter to continue']))
+    rejects({ steps: [at(0, NEGOTIATE), at(2_500, BLOCKED), at(3_300, composer())] }, SAYS.unknown))
 
   /** A composer every 300 ms, each frame seen half drawn first, with the cursor hidden as it is then. */
   const redrawn = (until: number) => {
@@ -386,7 +410,7 @@ describe('#601 one ready deadline covers the whole of boot', { concurrency: 6 },
   }
 
   test('focus held for long enough early in the window does not end the wait', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE), ...redrawn(1_800), at(2_100, BLOCKED)] }, ['Press enter to continue']))
+    rejects({ steps: [at(0, NEGOTIATE), ...redrawn(1_800), at(2_100, BLOCKED)] }, SAYS.unknown))
 
   test('focus held until the end is enough, whatever frame is open at the deadline itself', T, () =>
     accepts({ steps: [at(0, NEGOTIATE), ...redrawn(2_400), at(2_850, '\x1b[?2026h')] }, PLACEHOLDER, { ready: 3_000 }))
@@ -396,12 +420,12 @@ describe('#601 one ready deadline covers the whole of boot', { concurrency: 6 },
   const SOON_AFTER = 2_850
 
   test('a first composer just before the deadline is not ready if it loses focus by then', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE), at(LATE, composer()), at(SOON_AFTER, BLOCKED)] }, ['Press enter to continue']))
+    rejects({ steps: [at(0, NEGOTIATE), at(LATE, composer()), at(SOON_AFTER, BLOCKED)] }, SAYS.unknown))
 
   test('nor is one that had focus earlier, lost it, and has it back for a moment', T, () =>
     rejects(
       { steps: [at(0, NEGOTIATE), at(600, composer()), at(1_500, composer()), at(2_200, BLOCKED), at(LATE, composer()), at(SOON_AFTER, BLOCKED)] },
-      ['Press enter to continue'],
+      SAYS.unknown,
     ))
 
   test('a first composer just before the deadline is ready if it still has focus there', T, () =>
@@ -429,12 +453,11 @@ describe('#601 a frame that has not finished says nothing about focus', { concur
           at(800, unfinished(frame({ above: SIGN_IN, hidden: true }))),
         ],
       },
-      ['Sign in with ChatGPT', 'Press enter to continue', 'does not show a finished composer holding the cursor'],
-      { never: [PLACEHOLDER, 'never got'] },
+      SAYS.unfinished,
     ))
 
   test('a composer whose frame stays open past the quiet wait is not ready', T, () =>
-    rejects({ steps: [at(0, NEGOTIATE + unfinished(composer()))] }, [PLACEHOLDER]))
+    rejects({ steps: [at(0, NEGOTIATE + unfinished(composer()))] }, SAYS.unfinished))
 
   test('and is once that frame ends', T, async () => {
     const file = standIn({ steps: [at(0, NEGOTIATE + unfinished(composer())), at(2_200, END)] })
@@ -470,7 +493,7 @@ describe('#508 a child that dies during the composer wait is reported dead', { c
   test('after drawing its composer', T, () => dead({ ...still(composer()), exit: { at: 800, code: 3 } }, 3))
 
   test('while showing a screen that is not one, past the quiet wait', T, () =>
-    dead({ ...still(frame({ above: SIGN_IN, hidden: true })), exit: { at: 2_500, code: 4 } }, 4))
+    dead({ ...still(frame({ above: NOTICE, hidden: true })), exit: { at: 2_500, code: 4 } }, 4))
 })
 
 test('#601 output that arrived while this process was held up is read before the screen is judged', { timeout: 30_000 }, async () => {
@@ -480,7 +503,7 @@ test('#601 output that arrived while this process was held up is read before the
   const hold = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000)
   const stall = setTimeout(() => setImmediate(hold), 700)
   try {
-    await rejects({ steps: [at(0, NEGOTIATE + composer()), at(1_000, frame({ above: SIGN_IN, hidden: true }))] }, ['Press enter to continue'])
+    await rejects({ steps: [at(0, NEGOTIATE + composer()), at(1_000, frame({ above: SIGN_IN, hidden: true }))] }, SAYS.signIn)
   } finally {
     clearTimeout(stall)
   }

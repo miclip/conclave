@@ -107,7 +107,65 @@ test('#508 negotiated then signalled: the signal, not the filler exit code', () 
 })
 
 test('#601 a negotiated terminal that is blank at the deadline may be slow, and says so', () => {
-  const m = codexBootFailureMessage({ screen: '', alive: true, noComposer: { cwd: '/w', lines: [] } })
+  const m = codexBootFailureMessage({ screen: '', alive: true, noComposer: { cwd: '/w', reason: { kind: 'blank' } } })
   assert.match(m, /its screen is blank/)
   assert.match(m, /--ready-timeout SECONDS/, 'there is no question on screen for a longer wait to leave unanswered')
 })
+
+/**
+ * A tail is a diagnosis until it is a credential (#606). These messages are kept in the run's
+ * record, and the last three rows of a sign-in page are its link and its one-time code.
+ */
+const ENDS = [
+  ['dead', { alive: false, exit: { exitCode: 1, reason: 'spontaneous' } }],
+  ['dead after negotiating', { alive: false, negotiated: true, exit: { exitCode: 1, reason: 'spontaneous' } }],
+  ['alive, never negotiated', { alive: true }],
+] as const
+
+for (const [name, state] of ENDS) {
+  test(`#606 sign-in text is not quoted: ${name}`, () => {
+    const pages: [string, string, RegExp][] = [
+      ['a device-code page', 'Enter this one-time code\n\n  ABCD-12345\n', /ABCD/],
+      ['the same, drawn with cursor moves', 'Enter\u001b[9Gthis\u001b[14Gone-time\u001b[23Gcode\n\u001b[3Gpart\u001b[9Gone\n', /part one/],
+      ['its rows long after its heading', 'Finish signing in via your browser\na\nb\nc\nrest-of-link\n', /rest-of-link/],
+      ['a bare code', 'Waiting\n  WXYZ-98765\n', /WXYZ/],
+      ['a sign-in link', 'Visit\nhttps://auth.openai.com/oauth/authorize?client_id=x&state=private\n', /private/],
+      ['a link page', 'Open this link in your browser\nlink-part\n', /link-part/],
+      ['the same, worded another way', 'Open the following link\nlink-part\n', /link-part/],
+      ['the steps to sign in', 'Follow these steps to sign in\nstep-part\n', /step-part/],
+      ...['code', 'state', 'token', 'client_id', 'code_challenge'].map((name): [string, string, RegExp] => [
+        `a link that carries only ${name}`,
+        `Visit\nhttps://example.com/callback?${name}=private\n`,
+        /private/,
+      ]),
+      ['a device link', 'Visit\nhttps://auth.openai.com/codex/device\n', /codex.device/],
+      ['an API key', 'Error: refused key sk-proj-abcdefgh12345678\n', /sk-proj/],
+      ['a bearer token', 'sent Authorization: Bearer abcdefgh12345678\n', /abcdefgh/],
+      ['a JWT', 'token eyJhbGciOiJIUzI1NiJ9.private\n', /eyJ/],
+      ['the API key page', 'Paste or type your API key below.\nhunter2\n', /hunter2/],
+    ]
+    for (const [page, screen, secret] of pages) {
+      const m = codexBootFailureMessage({ screen, ...state })
+      assert.doesNotMatch(m, secret, page)
+      assert.doesNotMatch(m, /last showed/, page)
+      assert.match(m, /Its terminal showed sign-in text, which is not quoted here/, page)
+      assert.match(m, /`codex login`/, page)
+    }
+  })
+
+  test(`#505 an ordinary failure is still quoted: ${name}`, () => {
+    for (const line of [
+      'Error: not logged in. Run codex login.',
+      'Error: your access token has expired',
+      'Error: device code request failed with status 500',
+      'Error: could not reach https://auth.openai.com/api/accounts',
+      'OPENAI_API_KEY is not set',
+      'Sign in with ChatGPT',
+      'panicked at tui/src/ABCD-1234.rs:10',
+      'config.toml: unknown variant gpt-5.6-sol',
+    ]) {
+      const m = codexBootFailureMessage({ screen: `${line}\n`, ...state })
+      assert.ok(m.includes(`Its terminal last showed: ${JSON.stringify(line)}.`), m)
+    }
+  })
+}

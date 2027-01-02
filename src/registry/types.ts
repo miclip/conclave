@@ -72,6 +72,11 @@ export interface CreateParticipantContext {
    */
   idleMs?: number | undefined
   readyTimeoutMs?: number | undefined
+  /**
+   * `--assume-codex-composer` (#606). Handed to every `create` and read by the Codex one alone; see
+   * `CodexAdapterOptions.assumeCodexComposer` for what it allows.
+   */
+  assumeCodexComposer?: boolean | undefined
 }
 
 /**

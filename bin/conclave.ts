@@ -319,7 +319,8 @@ Commands:
                  [--max-turns N] [--max-minutes N] [--max-queue-depth N]
                  [--max-concurrent-seats N] [--strict-goal] [--operator agent]
                  [--bypass [agent]] [--detach] [--turn-timeout SECONDS]
-                 [--silence-timeout SECONDS]
+                 [--silence-timeout SECONDS] [--ready-timeout SECONDS]
+                 [--assume-codex-composer]
                                    Run a two-agent session unattended and print the
                                    routing log. --json prints a structured record of the
                                    run on stdout instead — outcome, per-turn verdicts with
@@ -411,6 +412,12 @@ Commands:
                                    report SessionStart, or Codex to show its composer. Default 60.
                                    Raise it on a cold CI runner: a freshly installed CLI comes
                                    up in onboarding and the first hook is well past a minute
+                                   --assume-codex-composer starts a Codex seat on a screen
+                                   Conclave does not recognise as its composer, once it has
+                                   been still for 15s. Run codex by hand first and see that
+                                   it is one: prompts are typed at whatever is there, and
+                                   only a RECOGNISED menu or sign-in is still refused. Give
+                                   it again with --resume. Ignored by other agents.
                                    --turn-timeout SECONDS bounds one turn, and what that
                                    buys depends on the seat. On Claude and Codex it bounds
                                    what the RUN waits for and nothing more: they already
@@ -526,6 +533,7 @@ Commands:
                    [--bypass [agent]] [--operator agent] [--settle SECONDS]
                    [--salvage SECONDS] [--record <path>] [--resume <log>] [--force]
                    [--turn-timeout SECONDS] [--silence-timeout SECONDS]
+                   [--ready-timeout SECONDS] [--assume-codex-composer]
                    [--max-turns N] [--max-minutes N]
                    [--max-queue-depth N] [--max-concurrent-seats N] [--dry-run]
                    [--checkpoint "<milestone>"]
@@ -578,6 +586,7 @@ Commands:
                                    a correct merge.
                                    --check-timeout SECONDS bounds each check command, as in
                                    relay; 600 unless set.
+                                   --ready-timeout and --assume-codex-composer as in relay.
                                    --operator agent as in relay. Prefer THIS command for an
                                    agent driver: a pause here is held open as a decision
                                    point, where relay ends the run at every one of them.
@@ -767,6 +776,7 @@ const SESSION_VALUED_FLAGS: readonly string[] = [
  * and `frontEndParity.test.ts` fails on any difference that is not declared there.
  */
 const RELAY_BOOLEAN_FLAGS: readonly string[] = [
+  'assume-codex-composer',
   'bypass',
   'detach',
   'dry-run',
@@ -775,7 +785,7 @@ const RELAY_BOOLEAN_FLAGS: readonly string[] = [
   'strict-goal',
 ]
 
-const SESSION_BOOLEAN_FLAGS: readonly string[] = ['bypass', 'dry-run', 'force']
+const SESSION_BOOLEAN_FLAGS: readonly string[] = ['assume-codex-composer', 'bypass', 'dry-run', 'force']
 
 /**
  * What each command accepts, as one value.
@@ -2698,6 +2708,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       ...(flag('ready-timeout', '')
         ? { readyTimeoutMs: Number(flag('ready-timeout', '')) * 1000 }
         : {}),
+      ...(flagArgv.includes('--assume-codex-composer') ? { assumeCodexComposer: true } : {}),
       // The OTHER clock, and the one a hang actually trips. --turn-timeout bounds the whole
       // turn; this bounds how long it may say nothing, which is the reading #36 was about --
       // a turn that took a tool result and went quiet, waited out at the absolute cap because
@@ -3027,6 +3038,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       installLaunch: () => (overrides.installLaunch ?? noteInstallLaunch)({ build, entry: selfEntry(), env: process.env }),
       ...(turnTimeout ? { turnWatchdogMs: Number(turnTimeout) * 1000 } : {}),
       ...(flag('ready-timeout', '') ? { readyTimeoutMs: Number(flag('ready-timeout', '')) * 1000 } : {}),
+      ...(flagArgv.includes('--assume-codex-composer') ? { assumeCodexComposer: true } : {}),
       ...(silenceTimeout ? { silenceWatchdogMs: Number(silenceTimeout) * 1000 } : {}),
       ...(ceilings ? { ceilings } : {}),
       // Absent unless asked for, so a normal console run passes exactly the options it always
