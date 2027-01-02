@@ -66,6 +66,10 @@ hooks come from the generated `--settings`, pinned to the run's release, and the
 registration stands aside for that seat so no event is delivered twice. A registration written before v0.5.33 does name one;
 `config check` reports it as `STALE` and `config install` replaces it.
 
+If you set `CODEX_HOME`, Codex seats use that directory's login, config, hooks and trust instead of
+`~/.codex`. A relative value means the directory you started Conclave from. The directory must
+exist; Codex refuses one that does not, so Conclave does too.
+
 `config check` answers for the directory it is run from. To ask which projects are affected:
 
 ```sh

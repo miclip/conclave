@@ -30,6 +30,7 @@
  */
 
 import { installConfig, type AgentKind } from '../config/install.ts'
+import { codexHome } from './codexHome.ts'
 import {
   CONCLAVE_HOOK_MATCH,
   recordedTrustLevel,
@@ -105,6 +106,10 @@ export async function ensureCodexHooksTrusted(
     diagnose: installConfig,
     ...opts.deps,
   }
+
+  // A `CODEX_HOME` Codex would refuse is not an untrusted project, and no prompt will ever appear to
+  // be answered. Thrown, because the run cannot seat a Codex at all (#602).
+  if (agents.includes('codex')) codexHome()
 
   const diagnosed = await d.diagnose({ projectRoot, agents, dryRun: true, diagnose: true })
   // The diagnosis messages are written for `config check`, where the operator is the one who

@@ -233,9 +233,9 @@ export const CODEX_AGENT: AgentDefinition = {
         'together.',
     },
     deploymentState: [
-      'Directory trust: `[projects."<cwd>"] trust_level` in ~/.codex/config.toml.',
+      'Directory trust: `[projects."<cwd>"] trust_level` in the user-level config.toml, in CODEX_HOME or ~/.codex.',
       'Hook trust: `[hooks.state."<file>:<event>:<group>:<index>"] trusted_hash` in the ' +
-        'USER-level ~/.codex/config.toml, even though the hooks are project-local. An ' +
+        'same USER-level config.toml, even though the hooks are project-local. An ' +
         'untrusted hook is loaded, listed and enabled, and never runs. Verified on ' +
         '0.146.0: the hash covers the normalised handler (command, type, async, timeout), ' +
         'not the file bytes -- reformatting hooks.json does not re-prompt, but changing a ' +

@@ -1,5 +1,4 @@
 import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 /**
  * Codex hook trust — a configuration/deployment invariant, not lifecycle evidence.
@@ -23,6 +22,7 @@ import { createInterface } from 'node:readline'
 import { legacyInstallRootOf } from '../config/legacyRegistration.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
 import { PtyProcess, squash } from '../process/pty.ts'
+import { codexConfigLabel, codexConfigPath, codexHome } from './codexHome.ts'
 
 /**
  * Substring identifying hooks this project installed, used to tell ours apart from any
@@ -122,6 +122,9 @@ export interface CodexHookReport {
  * costs no model tokens, so it can run while an account is rate-limited.
  */
 export async function readCodexHooks(cwd: string, timeoutMs = 30_000): Promise<CodexHookReport> {
+  // Asked first: a Codex that refuses its directory exits at once, and the RPC below would spend its
+  // whole timeout finding that out (#602).
+  codexHome()
   const env = sanitizedCopy(process.env as Record<string, string>)
   const proc = spawn('codex', ['app-server'], { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] })
   const rl = createInterface({ input: proc.stdout })
@@ -330,7 +333,7 @@ export function diagnoseHookTrust(report: CodexHookReport, matchCommand?: string
     // and a summary that omits it invites the reader to assume the hook works.
     //
     // THE REMEDY IS NAMED FIRST, and it is this tool's own (#262). This message used to offer
-    // the Codex TUI and hand-editing `~/.codex/config.toml`, and never mentioned
+    // the Codex TUI and hand-editing the user-level `config.toml`, and never mentioned
     // `config install --trust` -- which exists, needs no TUI, and does every hook at once.
     // Read at the moment of failure by someone who will do exactly what it says, that sent
     // operators to quit their session for a terminal, or to paste keys into a GLOBAL config,
@@ -353,7 +356,7 @@ export function diagnoseHookTrust(report: CodexHookReport, matchCommand?: string
         `enabled but will NOT run: ${why}. Fix all of them with \`conclave config install ` +
         `--trust\`, which records the trust with no TUI. Starting a session does it too. ` +
         `Only if both fail is there anything to do by hand: the Codex TUI, or ` +
-        `[hooks.state."${h.sourcePath}:${snakeEvent(h.eventName)}:0:0"] in ~/.codex/config.toml.`,
+        `[hooks.state."${h.sourcePath}:${snakeEvent(h.eventName)}:0:0"] in ${codexConfigLabel()}.`,
     )
   }
   if (ours.length === 0) {
@@ -432,7 +435,7 @@ export async function assertCodexHooksExecutable(cwd: string, matchCommand: stri
  * behind and then refused to start. Reading the file is cheap and settles it.
  */
 export function recordedTrustLevel(cwd: string): string | undefined {
-  const path = join(homedir(), '.codex', 'config.toml')
+  const path = codexConfigPath()
   if (!existsSync(path)) return undefined
   const real = (() => {
     try {
@@ -449,7 +452,9 @@ export function recordedTrustLevel(cwd: string): string | undefined {
 }
 
 export async function seedCodexTrust(cwd: string): Promise<{ added: string[]; ready: boolean }> {
-  const path = join(homedir(), '.codex', 'config.toml')
+  // Throws before anything is written when `CODEX_HOME` names a directory Codex would refuse. The
+  // `mkdirSync` below is for a default `~/.codex` that is not there yet, and never makes that one.
+  const path = codexConfigPath()
   const added: string[] = []
 
   const read = () => (existsSync(path) ? readFileSync(path, 'utf8') : '')
@@ -488,7 +493,7 @@ export async function seedCodexTrust(cwd: string): Promise<{ added: string[]; re
  * Answer the "Hooks need review" interstitial once, selecting "Trust all and continue".
  *
  * Bootstrap only -- not part of the transport, and it costs no model tokens. Codex
- * persists the decision to the USER-level ~/.codex/config.toml as
+ * persists the decision to the USER-level config.toml, in `CODEX_HOME` or ~/.codex, as
  * `[hooks.state."<file>:<event>:<group>:<index>"] trusted_hash`, so this mutates global
  * state even though the hooks themselves are project-local.
  */

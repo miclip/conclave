@@ -95,14 +95,14 @@ export const CITED: Record<string, string> = {
   //
   // The three below moved twice over, once for #81 and once for #80's integration work in the
   // same file, and are pinned against the merged tree rather than against either side of it.
-  'bin/conclave.ts:1502': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
-  'bin/conclave.ts:2644-2646': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
-  'bin/conclave.ts:2752': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms })',
+  'bin/conclave.ts:1507': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
+  'bin/conclave.ts:2649-2651': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
+  'bin/conclave.ts:2757': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms })',
   // One flag for every implementer seat, which is the RUN-WIDE half of the launch args. The
   // per-seat half is no longer missing (#77): it rides inside each `--implementers` entry and
   // is appended after this, so a seat's own spelling wins. This citation still pins what it
   // always pinned -- the flag that applies to all of them.
-  'bin/conclave.ts:2414-2417': "...extraArgs(flag('implementer-args', ''))",
+  'bin/conclave.ts:2419-2422': "...extraArgs(flag('implementer-args', ''))",
   'src/config/project.ts:445-448': 'export function launchArgsFor',
   'src/registry/roles.ts:15': 'export type RoleId = string',
   // The relay.ts citations below moved together when `launch` was added to RelayParticipant

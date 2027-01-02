@@ -23,6 +23,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { codexHome, codexHomeProblem } from '../deployment/codexHome.ts'
 import { isChildOutput } from '../contract/session.ts'
 import { suiteTempDir, tempDir } from '../testkit/tempDir.ts'
 import { TranscriptSessionView } from './reconcile.ts'
@@ -96,8 +97,8 @@ test('OBSERVED: a real Claude transcript yields a completed turn, marked transcr
 })
 
 test('OBSERVED: real Codex rollouts parse, and turn_aborted proves cancellation', () => {
-  const root = join(homedir(), '.codex', 'sessions')
-  if (!existsSync(root)) {
+  const root = codexHomeProblem() ? undefined : join(codexHome(), 'sessions')
+  if (root === undefined || !existsSync(root)) {
     console.log('  (no Codex sessions on this machine)')
     return
   }

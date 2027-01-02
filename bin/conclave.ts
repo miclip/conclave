@@ -86,6 +86,7 @@ import { version } from '../src/version.ts'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { anchorCodexHome, codexConfigLabel } from '../src/deployment/codexHome.ts'
 import { seedCodexTrust } from '../src/deployment/codexHookTrust.ts'
 import { defaultRegistry } from '../src/registry/builtin.ts'
 import { rolesWithDefined } from '../src/registry/roles.ts'
@@ -586,9 +587,10 @@ Commands:
                                    Unattended, a seat that asks is a seat that stalls. A
                                    seat that is not bypassed stops wherever its CLI's
                                    permission configuration asks it to:
-                                   for Codex that is approval_policy, most likely in
-                                   ~/.codex/config.toml (Codex's defaults auto-approve; a
-                                   policy that asks is the operator's own); for Claude it is
+                                   for Codex that is approval_policy, most likely in the
+                                   config.toml in CODEX_HOME, or in ~/.codex without it
+                                   (Codex's defaults auto-approve; a policy that asks is the
+                                   operator's own); for Claude it is
                                    the permission mode, and "default" asks before edits. At
                                    a console you answer; under --operator agent each ask is a
                                    pause held until the driving agent notices it, with the
@@ -1330,6 +1332,9 @@ export interface MainOverrides {
 }
 
 export async function main(argv: string[], overrides: MainOverrides = {}): Promise<number> {
+  // First, while the working directory is still the one the operator typed this in (#602).
+  anchorCodexHome()
+
   const [command, sub, ...rest] = argv
 
   // Before dispatch, for every command rather than per-command. `relay` grew its own help
@@ -1442,7 +1447,7 @@ export async function main(argv: string[], overrides: MainOverrides = {}): Promi
       console.log('')
       if (seeded.added.length === 0) console.log('Codex trust was already recorded; nothing added.')
       else {
-        console.log('Recorded in ~/.codex/config.toml:')
+        console.log(`Recorded in ${codexConfigLabel()}:`)
         for (const a of seeded.added) console.log(`  ${a}`)
       }
       console.log(seeded.ready ? 'Codex hooks are now executable.' : 'Codex still reports them as not executable.')

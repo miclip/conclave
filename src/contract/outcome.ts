@@ -116,7 +116,7 @@ export type ProvenanceSource =
    * Distinct from `hook` because the two are believed for different reasons and fail in
    * different ways. A hook is a handler WE registered: it can be registered but untrusted,
    * killed by its own timeout, or lost in delivery, and a reader who sees `hook:` will go
-   * looking for it in `.claude/settings.json` or `~/.codex/config.toml`. A record the child
+   * looking for it in `.claude/settings.json` or Codex's `config.toml`. A record the child
    * printed on a mode it documents can be none of those things, and there is nowhere to go
    * looking.
    *
