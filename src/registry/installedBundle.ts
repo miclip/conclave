@@ -85,8 +85,13 @@ function packageRoot(file: string): string {
  * Where the resolved executable is a launcher rather than the program -- `codex` on npm is a
  * 7KB `codex.js` that execs a platform binary several directories away -- the real one is
  * looked for beneath the package that shipped the launcher. Best effort by construction: it
- * finds the Claude binary directly, finds the Codex binary through the descent, and finds
- * nothing for a Python tool like Kimi, whose names are not in its install tree in any form.
+ * finds the Codex binary through that descent, and finds nothing for a Python tool like Kimi,
+ * whose names are not in its install tree in any form.
+ *
+ * Claude is never descended for (#619). Its installs put the program itself on PATH, so a small
+ * `claude` is somebody's wrapper, and its neighbours are other releases: the native installer
+ * keeps each one under the same `versions` directory, where a search returned whichever came
+ * first. Those bytes are a real Claude that nobody is running, which no caller could detect.
  */
 export function installedBundle(command: string): { bytes: Buffer; at: string } | { why: string } {
   const on = findExecutable(command, { cwd: process.cwd() })
@@ -101,7 +106,13 @@ export function installedBundle(command: string): { bytes: Buffer; at: string } 
 
   let at = real
   try {
-    if (statSync(at).size < MIN_BUNDLE_BYTES) {
+    const { size } = statSync(at)
+    if (size < MIN_BUNDLE_BYTES) {
+      if (command === 'claude') {
+        return {
+          why: `${real} is ${size} bytes, so it launches Claude Code rather than being it, and nothing here says which release it launches`,
+        }
+      }
       const deeper = descend(packageRoot(real), command, 6)
       if (!deeper) return { why: `${real} is a shim and no bundle was found beneath its package` }
       at = deeper

@@ -326,7 +326,8 @@ the run it was before they existed.
 
 `capabilities` withholds a capability from the advisor's briefing, by its canonical name
 (`subagents`, `backgroundTasks`, `turnBoundedLifetime`, `sessionBackgrounding`,
-`asyncPromptSubmission`, `boundedIteration`, `autonomousLoop`). `commands` withholds a slash
+`asyncPromptSubmission`, `boundedIteration`, `autonomousLoop`). `sessionBackgrounding` is never
+offered, so withholding it changes nothing. `commands` withholds a slash
 command: it disappears from the briefing and is refused if the advisor asks for it anyway,
 with a reason saying the operator declined it.
 
