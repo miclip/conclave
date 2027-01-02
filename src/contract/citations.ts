@@ -199,7 +199,7 @@ export const CITED: Record<string, string> = {
   // Live-claim section in docs/NOTES.md: #156's premise and the unverified-generation guards.
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
   // though the rest of docs/** is frozen design record.
-  'src/adapters/claude.ts:3184-3197': 'containedFallback: true,',
+  'src/adapters/claude.ts:3192-3205': 'containedFallback: true,',
   'src/adapters/codex.ts:2103-2117': 'containedFallback: true,',
   'src/rotation/rotate.ts:482':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
@@ -250,7 +250,7 @@ export const CITED: Record<string, string> = {
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:410': 'export async function rotate(',
-  'src/adapters/claude.ts:2527': "#state: SessionState = 'running'",
+  'src/adapters/claude.ts:2528': "#state: SessionState = 'running'",
   'src/adapters/codex.ts:1613': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:80': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1850': 'snap.turns.map(',

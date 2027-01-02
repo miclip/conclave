@@ -12,6 +12,7 @@ import test from 'node:test'
 import { containAdapterRunDirs } from '../testkit/tempDir.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
+import { sendOutcome } from '../testkit/sendOutcome.ts'
 
 containAdapterRunDirs()
 const { dir: RUN } = installFakeClis()
@@ -46,7 +47,7 @@ test('#599 codex: denying a corrupted turn does not count as the child ending it
   const error = await session
     .send('a message the transport will mangle exactly once', { kind: 'orchestrator' })
     .then(() => undefined, (e: Error) => e)
-  assert.ok(asked, 'precondition: the corrupted turn asked and was denied')
+  assert.ok(asked, `precondition: the corrupted turn asked and was denied. ${sendOutcome({ error: error?.message })}`)
   assert.ok(error, 'nothing the child sent or wrote says that turn ended')
   assert.match(error.message, /never confirmed that turn/)
   assert.equal(session.inputLog.filter((a) => a.kind === 'submit').length, 1, 'and the message was not typed again')

@@ -724,10 +724,11 @@ export function readComposerFrom(screen: Screen): ComposerReading {
 const COMPOSER_CLEAR_MS = 3_000
 
 /**
- * How long the retry waits, after the child confirmed the turn ended, for a composer frame the
- * child drew AFTER the ESC. 2.1.358 redrew the box at once on interrupting, restored prompt
- * included; a frame from before the ESC shows the composer the submit emptied, which is exactly
- * the stale picture that would let the retry type on top of a restore still to come.
+ * How long the retry waits, after the child confirmed the turn ended, for a composer frame drawn
+ * past the ESC's mark that shows the RESTORED prompt. 2.1.358 redrew the box at once on
+ * interrupting, restored prompt included, so this is a bound for late output and not an expected
+ * wait. A frame that shows anything else is waited past rather than believed: it may be the
+ * composer the submit emptied, arriving late, with the restore still to come (#571, #649).
  */
 const COMPOSER_FRESH_MS = 4_000
 
@@ -2832,18 +2833,22 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * the ESC, the Ctrl+C and the re-send are still handled in that order, so the prompt doubles
    * only if the Ctrl+C also failed to clear.
    *
-   * An empty FIRST frame proves nothing. It may be the one the submit drew, landing past
-   * `escMark` because the child had not read the ESC yet: that is #571, where it authorised a
-   * retry that doubled the prompt. So it is refused, and only a frame past the Ctrl+C's mark --
-   * never `escMark` -- may read empty and authorise the re-send.
+   * An empty frame BEFORE the Ctrl+C proves nothing. It may be the one the submit drew, landing
+   * past `escMark` because the child had not read the ESC yet: that is #571, where it authorised a
+   * retry that doubled the prompt. Nor does one that cannot be read, which may be that same frame
+   * with its last bytes still to come. So neither authorises anything, and neither ends the wait:
+   * giving up on the first refused a retry whose restore was still to come, 700 ms later in the
+   * reproduction (#649). Only TEXT ends it, and only a frame past the Ctrl+C's mark -- never
+   * `escMark` -- may read empty and authorise the re-send.
    *
    * Every frame read must also be SETTLED: the screen quiet for `COMPOSER_SETTLE_MS` first, so it
    * is the last one of a burst and not half of one. If any of this cannot be had inside its
    * bound, the retry is refused rather than typed, and the refusal says which part was missing.
    *
-   * ## The cost: a composer that is empty on the first read is always refused
+   * ## The cost: a composer that never shows the restored text is always refused
    *
-   * Even when nothing was restored and typing would have been safe. Two cases:
+   * And only after the whole of `COMPOSER_FRESH_MS`, even when nothing was restored and typing
+   * would have been safe. Two cases:
    *
    *   - The malformed turn sent its own `Stop` before the ESC reached the child. The ESC lands on
    *     an idle composer, which 2.1.358 answers by redrawing only the footer (`esc1` in the
@@ -2860,14 +2865,17 @@ export class ClaudePtyHookAdapter implements AgentSession {
     // Behind anything already queued, so the screen read reflects every keystroke sent so far.
     await this.#input.drain()
 
-    const first = await this.#composerFrame(pty, escMark, COMPOSER_FRESH_MS, () => true)
-    if ('missing' in first) throw held(`${first.missing} after the ESC`)
+    // What the bound counts from: the ESC is earlier, by the cancellation's own wait at least.
+    const confirmed = 'the child confirmed the turn ended'
+    const first = await this.#composerFrame(pty, escMark, COMPOSER_FRESH_MS, (r) => r.state === 'text')
+    if ('missing' in first) throw held(`${first.missing} after ${confirmed}`)
     const before = first.reading
-    if (before.state === 'unknown') throw held(`the composer could not be read from the screen: ${before.why}`)
-    if (before.state === 'empty') {
+    if (before.state !== 'text') {
       throw held(
-        'the first composer frame after the ESC was empty rather than holding the cancelled prompt, and that ' +
-          'frame may have been drawn before the child handled the ESC (#571)',
+        `the cancelled prompt was not seen back in the composer ${COMPOSER_FRESH_MS} ms after ${confirmed}: ` +
+          (before.state === 'empty'
+            ? 'the last reading was an empty composer, and that frame may have been drawn before the child handled the ESC (#571)'
+            : `at the last reading the composer could not be read from the screen: ${before.why}`),
       )
     }
 
