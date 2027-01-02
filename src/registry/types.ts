@@ -230,7 +230,7 @@ export interface GradedClaim {
  * `supported: false` is `unsupported`; the two must not report the same.
  */
 export interface InstructionCapabilities {
-  /** Subagents spawned, AWAITED and reconciled inside one turn. */
+  /** Subagents spawned from a turn that CAN await them. Not that it does unless told to (#619). */
   subagents?: GradedClaim | undefined
   /** A task started without the starting call waiting for it. Says nothing about when it ends. */
   backgroundTasks?: GradedClaim | undefined

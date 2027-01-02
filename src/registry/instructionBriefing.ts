@@ -82,8 +82,10 @@ export const CAPABILITY_DESCRIPTORS = [
     key: 'subagents',
     term: 'bounded subagent delegation',
     instruction:
-      'delegate to subagents, which are spawned, awaited and reconciled INSIDE one turn, so ' +
-      'their work is part of the report that turn produces',
+      'delegate to subagents. Say in the instruction to wait for them and report what they found ' +
+      'in the SAME turn. Whether a seat waits without being told depends on its CLI: if it is not ' +
+      'told to wait, its turn can end before they answer, and an answer that comes after that is ' +
+      'not in the report you are given',
   },
   {
     key: 'backgroundTasks',
@@ -106,6 +108,9 @@ export const CAPABILITY_DESCRIPTORS = [
     instruction:
       'detach the WHOLE SESSION and reattach to it later by id. This is a property of the ' +
       'session rather than of a turn, and it is not a way to run a task in the background',
+    notInstructable:
+      'a seat that detached itself would leave the relay watching a process that is no longer ' +
+      'doing the work, and the orchestrator has no way to attach to it again',
   },
   {
     key: 'asyncPromptSubmission',

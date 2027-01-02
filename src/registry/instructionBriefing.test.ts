@@ -64,11 +64,15 @@ test('the seven canonical terms render in the descriptors’ order, not the decl
     'all seven §4a terms, with the three background rows adjacent and escalating in scope',
   )
   const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED)
-  // EVERY production row, not a filtered subset. No row of the shipped table is withheld any
-  // more (#432: `autonomousLoop` became instructable once #208 charged its turns), so marking
-  // one `notInstructable` again has to fail HERE, by name, rather than quietly shrink the set a
-  // filtered loop would iterate. The filter itself is proven from a fixture, below.
-  const at = CAPABILITY_DESCRIPTORS.map((d) => {
+  // The withheld rows are NAMED, so marking another `notInstructable` has to fail HERE rather than
+  // quietly shrink the set the loop below iterates. The filter itself is proven from a fixture, below.
+  const offered = CAPABILITY_DESCRIPTORS.filter((d) => !('notInstructable' in d))
+  assert.deepEqual(
+    CAPABILITY_DESCRIPTORS.filter((d) => 'notInstructable' in d).map((d) => d.key),
+    ['sessionBackgrounding'],
+    'the only capability no seat is offered (#619)',
+  )
+  const at = offered.map((d) => {
     const i = text.indexOf(d.instruction)
     assert.notEqual(i, -1, `${d.key} must be rendered at all`)
     return i
@@ -80,18 +84,11 @@ test('the seven canonical terms render in the descriptors’ order, not the decl
  * A descriptor table no production row is in, so the `notInstructable` filter can be proven on
  * data this file controls.
  *
- * The production table has no withheld row (#432), and inventing one there to have something to
- * test would be a false claim about a real capability. The renderer takes its descriptors as an
- * argument, so it can be handed this instead. The keys are borrowed because `key` must name an
- * `InstructionCapabilities` field; every word a block could print is invented, so a hit in the
- * text can only have come from this table.
- *
- * NO RUN-LEVEL COUNTERPART. `src/relay/capabilityBriefing.test.ts` once proved a withheld claim
- * costs a whole run nothing, using `autonomousLoop`. The relay passes the fixed production table
- * (`Relay` imports `CAPABILITY_DESCRIPTORS` and takes no other), so with no withheld production
- * row there is no honest run to build: the only way to make one would be to mark a real
- * capability withheld for the test. That test is retired rather than faked; the filter it relied
- * on is pinned here, and the relay's composition of a block is pinned by that file's others.
+ * Which production row is withheld is a judgement that can change, as `autonomousLoop`'s did
+ * (#432), and the filter has to hold whichever it is. The keys are borrowed because `key` must name
+ * an `InstructionCapabilities` field; every word a block could print is invented, so a hit in the
+ * text can only have come from this table. `src/relay/capabilityBriefing.test.ts` has the run-level
+ * counterpart, on the row production does withhold.
  */
 const FIXTURE_DESCRIPTORS: readonly CapabilityDescriptor[] = [
   { key: 'subagents', term: 'fixture term that is offered', instruction: 'do the offered fixture thing' },
@@ -440,6 +437,19 @@ test('seats that declare nothing supported compose to nothing at all', () => {
   }
 })
 
+test('#619 the subagent line asks for the wait rather than promising it', () => {
+  // It used to say subagents ARE "awaited and reconciled INSIDE one turn". Claude Code 2.1.358 in a
+  // terminal starts them in the background and ends the turn; the answer arrives in a later turn,
+  // whose report nobody collects. The seat does wait when told to, so the advisor must be told to ask.
+  const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, { subagents: claim() })
+  assert.doesNotMatch(text, /which are spawned, awaited and reconciled/, 'no seat is promised to wait by itself')
+  assert.match(text, /say in the instruction to wait for them/i)
+  assert.match(text, /if it is not told to wait, its turn can end before they answer/, 'the consequence, stated')
+  // The line is shared and the CLIs differ: OpenCode and Kimi wait unless asked not to. So it may
+  // not say what seats in general do, only that it varies.
+  assert.match(text, /Whether a seat waits without being told depends on its CLI/)
+})
+
 test('every bullet names the canonical term it is describing', () => {
   // `term` is the §4a vocabulary and was declared but never rendered, which made it decoration
   // -- a field nothing reads drifts from the thing it names and no test notices. It is the name
@@ -464,6 +474,7 @@ test('every bullet names the canonical term it is describing', () => {
   )
   const text = instructionCapabilityBriefing(CAPABILITY_DESCRIPTORS, ALL_SUPPORTED)
   for (const d of CAPABILITY_DESCRIPTORS) {
+    if ('notInstructable' in d) continue
     assert.ok(
       text.includes(`${d.term} — ${d.instruction}.`),
       `${d.key} must be rendered as its term followed by its instruction`,

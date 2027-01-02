@@ -35,8 +35,12 @@
 
 import type { InstructionCapabilities } from './types.ts'
 
-/** Verbatim `claude --version`. */
-const CLAUDE_VERSION = '2.1.340 (Claude Code)'
+/**
+ * Verbatim `claude --version`. Moved from 2.1.340 on 2027-01-01 (#619), after all four Claude claims
+ * below -- `subagents`, `backgroundTasks`, `sessionBackgrounding` and `autonomousLoop` -- were
+ * checked against 2.1.358.
+ */
+const CLAUDE_VERSION = '2.1.358 (Claude Code)'
 /**
  * Verbatim `codex --version`. Moved from 0.153.4 on 2027-01-01 (#594), after all three Codex claims
  * below -- `subagents`, `backgroundTasks` and `autonomousLoop` -- were checked against 0.180.0.
@@ -47,23 +51,30 @@ const OPENCODE_VERSION = '1.18.27'
 /** Verbatim `kimi --version`. */
 const KIMI_VERSION = 'kimi, version 1.49.0'
 
+// Each Claude claim was run once against 2.1.358 (#619), on Sonnet 5.6 with user settings left out:
+// the three in-session ones through `ClaudePtyHookAdapter`, as a seat is, and `--bg` from a shell.
+// No fixture is committed, so the grades stay.
 export const CLAUDE_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
   subagents: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    // Measured against 2.1.340: the subagent tool is named `Agent`. "To delegate work to a
-    // subagent, use the Agent tool instead", "Subagents started through the Agent tool in this
-    // session", and `tools:Agent` in the pooled tool-name list. `Task` survives only in a few
-    // older strings ("can be invoked via the Task tool", "Subagent type for Task tool
-    // subagents", a planning prompt's "Use the Task tool to spawn parallel agents"); whether it
-    // is still accepted as an alias was not established. Neither bare name discriminates:
-    // `Task` matches inside `TaskStop`, `TaskCreate`, `TaskOutput` and JSC's `SharedTask`, and
-    // the only quoted `"Agent"` is Node's `http.Agent`. So the probe is the program naming the
-    // TOOL, in the phrase it uses for it.
-    source: '`claude --help`: `--agents <json-or-file>  JSON object defining custom agents, or with --print the path to a file that holds one`; "the Agent tool" in the installed bundle',
-    // Not the `--help` line: that text is generated and its spacing shifts between builds, so a
-    // search on it fails for formatting rather than for truth.
-    probes: ['--agents', 'the Agent tool'],
+    // The tool is `Agent`, renamed from `Task` in 2.1.63; the docs say `Task(...)` still works as an
+    // alias in settings and agent definitions.
+    //
+    // NOT AWAITED BY DEFAULT. Subagents run in the background by default from 2.1.198, and fork mode,
+    // on in a terminal from 2.1.232, removes Claude's option to wait for one (`web-fetch` excepted).
+    // `CLAUDE_CODE_FORK_SUBAGENT=0` gives it back. Observed: asked to delegate and report, the seat
+    // ended its turn with "I'll tell you its reply when it finishes" and the reply came in a second
+    // turn, opened by a `<task-notification>`. Told not to end the turn without the reply, it polled
+    // the subagent's output file and reported in the same turn. One run of each; the second shows
+    // that it can be done, not that it always will be.
+    source: '`claude --help`: `--agents <json-or-file>  JSON object defining custom agents, or with --print the path to a file that holds one`; "To delegate work to a subagent, use the Agent tool" and "Subagents run in the background; you\'ll be notified when one completes" in the installed bundle',
+    // The second probe is the limit above. If it goes, the briefing's advice to ask for the wait
+    // needs measuring again.
+    probes: [
+      'To delegate work to a subagent, use the Agent tool',
+      "Subagents run in the background; you'll be notified when one completes",
+    ],
     sourceVersion: CLAUDE_VERSION,
   },
   backgroundTasks: {
@@ -71,42 +82,58 @@ export const CLAUDE_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
     evidence: 'inferred_from_documented_event',
     // Sourced from the bundle rather than from `--help`. `--help` offers only `claude agents`,
     // "Manage background agents", and those are the detached SESSIONS `--bg` starts -- which is
-    // `sessionBackgrounding` below, not this. `run_in_background` is the in-turn form, and it is
-    // the same shape as the literal kimi advertises for the same capability.
-    source: '`run_in_background` in the installed bundle',
-    probes: ['run_in_background'],
+    // `sessionBackgrounding` below, not this. `run_in_background` is the in-turn form, a Bash
+    // parameter, and it is the same shape as the literal kimi advertises for the same capability.
+    //
+    // Observed: `sleep 25` outlived the turn that started it, and its completion opened another turn.
+    // The docs give such a command no time limit in a terminal session.
+    // `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` removes the parameter.
+    source: '`run_in_background` in the installed bundle: "Set to true to run this command in the background", "A command started with run_in_background keeps running after your reply ends"',
+    probes: [
+      'Set to true to run this command in the background',
+      'A command started with run_in_background keeps running after your reply ends',
+    ],
     sourceVersion: CLAUDE_VERSION,
   },
   sessionBackgrounding: {
     supported: true,
     evidence: 'inferred_from_documented_event',
+    // A LAUNCH FLAG, and that is all that was observed: `claude --bg` returned an id in half a
+    // second, and `attach`, detach, `logs`, `stop` and `rm` each worked on it. The docs call the
+    // feature a research preview, and require the folder to be trusted already when no dialog can be
+    // shown. Detaching a session that is already running (`/background`) was not tried.
+    //
+    // NOT OFFERED TO THE ADVISOR: `notInstructable` in `./instructionBriefing.ts`. A seat that
+    // detached itself would leave the relay watching a process that is no longer doing the work, and
+    // conclave has no way to attach again. The claim stays because it is true of the CLI.
     source: '`claude --help`: `--bg, --background  Start the session in the background and return immediately. Prints the id that `claude attach`, `logs`, `stop` and `rm` take; `claude agents` lists them`, with `claude attach <id|name>`',
-    // Not the bare `--background`: 2.1.340 also carries sudo's flag list (`--askpass --bell
+    // Not the bare `--background`: the bundle also carries sudo's flag list (`--askpass --bell
     // --background --preserve-env ...`), which a bare search would pass on alone.
-    probes: ['--bg, --background'],
+    probes: ['--bg, --background', 'Start the session in the background and return immediately'],
     sourceVersion: CLAUDE_VERSION,
   },
   autonomousLoop: {
     supported: true,
     evidence: 'inferred_from_documented_event',
-    // Measured against 2.1.340. `ProposeGoalTool` is gone from the bundle. The self-paced loop is
-    // `ScheduleWakeup`, a tool: `<<autonomous-loop>>tools:ScheduleWakeup`, "Session-scoped cron
-    // tasks (CronCreate, ScheduleWakeup, /loop) that will wake this session later", "a
-    // ScheduleWakeup (dynamic /loop) wakeup has fired". The probe is the tool's own refusal
-    // message, "ScheduleWakeup refused: `prompt` is required...", not the bare name, which also
-    // occurs inside the identifier `ScheduleWakeupInputError` and would pass on that alone.
+    // The self-paced loop is `ScheduleWakeup`, a tool. Observed: a wakeup set for 60 seconds opened
+    // an unsolicited turn 72 seconds after the first one ended, and that turn did the scheduled work.
+    // Only the main conversation can schedule one: a subagent gets "ScheduleWakeup refused: Only the
+    // main conversation can schedule a wakeup in this session". A seat is the main conversation.
     //
-    // Bounds advertised: recurring/cron loops auto-expire by age -- `recurringMaxAgeMs`,
-    // "Recurring tasks auto-expire after ", "auto-expired after ", "-day limit when scheduling
-    // recurring jobs" -- and that age is configurable to off: "Age at which a recurring job ends;
-    // 0 = never". The number of days is interpolated, so it cannot be read from the string. The
-    // dynamic loop has a duration bound too: "Wakeup not scheduled. The loop reached its maximum
-    // duration — the loop has ended" (a UTF-16 string, so a UTF-8 probe cannot see it; the
-    // duration is not in it). `ScheduleWakeup`'s "Clamped to [60, 3600]" bounds the interval
-    // between iterations, not how many there are. No iteration cap like kimi's below was found.
-    // Whether these are the same kind of bound as kimi's is open: see #407.
-    source: '`ScheduleWakeup` tool ("ScheduleWakeup refused: ") and `<<autonomous-loop>>` in the installed bundle',
-    probes: ['ScheduleWakeup refused: ', 'autonomous-loop'],
+    // The probe is the event for a wakeup that FIRED. The refusal would outlive the capability, and
+    // `<<autonomous-loop>>tools:ScheduleWakeup` is two unrelated strings that happen to be adjacent
+    // in the bundle's string pool.
+    //
+    // Bounds: the docs end both kinds of loop 30 days after they start (7 before 2.1.330). In the
+    // bundle the number is interpolated, "Recurring tasks auto-expire after ", and can be off: "Age
+    // at which a recurring job ends; 0 = never". The dynamic loop's own ending, "Wakeup not
+    // scheduled. The loop reached its maximum duration", is a UTF-16 string, so a UTF-8 probe cannot
+    // see it. `ScheduleWakeup`'s "Clamped to [60, 3600]" bounds the interval between iterations, not
+    // how many there are. No iteration cap like kimi's below was found. Whether these are the same
+    // kind of bound as kimi's is open: see #407. `CLAUDE_CODE_DISABLE_CRON=1` turns off `/loop` and
+    // `CronCreate`.
+    source: '`ScheduleWakeup` tool in the installed bundle: "a ScheduleWakeup (dynamic /loop) wakeup has fired", "Seconds from now to wake up. Clamped to [60, 3600]"',
+    probes: ['a ScheduleWakeup (dynamic /loop) wakeup has fired', 'Seconds from now to wake up. Clamped to [60, 3600]'],
     sourceVersion: CLAUDE_VERSION,
   },
 }
@@ -130,6 +157,8 @@ export const CODEX_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
     // inside one parent turn. The script chose those calls, so this shows the tools work, not that
     // a model would reach for them: `spawn_agent` tells it not to unless the user or applicable
     // AGENTS.md/skill instructions explicitly ask. No fixture is committed, so the grade stays.
+    //
+    // Starting and waiting are separate tools, so waiting is the model's choice too.
     source: '`codex features list`: `multi_agent  deprecated  true`, `multi_agent_mode  removed  false`, `multi_agent_v2  stable  false`; `spawn_agent`, `wait_agent`, `close_agent` in the installed binary',
     probes: ['spawn_agent', 'wait_agent', 'close_agent'],
     sourceVersion: CODEX_VERSION,
@@ -202,6 +231,9 @@ export const OPENCODE_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
     supported: true,
     evidence: 'inferred_from_documented_event',
     source: '`opencode agent list`: `explore (subagent)` and `general (subagent)`; their descriptions "Fast agent specialized for exploring codebases." and "...Use this agent to execute multiple units of work in parallel." in the installed binary',
+    // Waits by default: the task tool is synchronous unless called with `background: true`, which is
+    // refused unless the flag in `backgroundTasks` below is set. Read from the bundle, not run.
+    //
     // No probes until 1.18.27, so #201 checked nothing about this row. `general`'s description
     // opens "General-purpose agent for researching complex questions...", which is close to a
     // description in claude's bundle; its last sentence is probed instead.
@@ -266,6 +298,8 @@ export const KIMI_INSTRUCTION_CAPABILITIES: InstructionCapabilities = {
   subagents: {
     supported: true,
     evidence: 'inferred_from_documented_event',
+    // Waits by default: the same file says "Default to foreground execution" and offers
+    // `run_in_background=true` for a task that "can continue independently". Read, not run.
     source: '`tools/agent/description.md` in the installed package: "Start a subagent instance to work on a focused task."; `subagent_type` throughout',
     sourceVersion: KIMI_VERSION,
   },

@@ -12,7 +12,7 @@
 import { strict as assert } from 'node:assert'
 import childProcess, { execFileSync } from 'node:child_process'
 import dns from 'node:dns'
-import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import net from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -181,13 +181,14 @@ function npmIdentity(command: string, real: string): DetectedIdentity | undefine
   for (let up = 0; up < 6; up++) {
     const raw = readOrUndefined(join(dir, 'package.json'))
     if (raw !== undefined) {
-      let pkg: { name?: unknown; bin?: unknown; version?: unknown }
+      let pkg: { name?: unknown; bin?: unknown; version?: unknown } | null
       try {
-        pkg = JSON.parse(raw) as { name?: unknown; bin?: unknown; version?: unknown }
+        pkg = JSON.parse(raw) as typeof pkg
       } catch {
         return undefined
       }
-      if (typeof pkg.name !== 'string') return undefined
+      // `null` is valid JSON and not a manifest.
+      if (typeof pkg?.name !== 'string') return undefined
       const bin =
         typeof pkg.bin === 'string'
           ? { [pkg.name.split('/').pop()!]: pkg.bin }
@@ -328,7 +329,7 @@ function noteKimiIdentity(t: TestContext): void {
  * `npmIdentity` and `pythonIdentity`, the lookup #387 already trusts, because the version that
  * matters is the one belonging to the distribution that declares the command. (The first
  * `.dist-info` in a venv is a confident wrong answer: kimi's has 126.) Claude's native installer
- * names its versions directory after the version, so there the resolved path IS the answer.
+ * and its Homebrew casks put the version in the resolved path, so there the path IS the answer.
  */
 type DetectedVersion = { version: string; evidence: string } | { why: string }
 
@@ -337,15 +338,58 @@ function versionIn(literal: string): string | undefined {
   return /\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/.exec(literal)?.[0]
 }
 
-/** `.../versions/<version>`, the native installer's layout. Any other path carries no version. */
-function claudePathVersion(real: string): DetectedVersion {
-  const name = real.split(/[\\/]/).pop() ?? ''
-  const parent = dirname(real).split(/[\\/]/).pop()
-  const version = versionIn(name)
-  if (parent !== 'versions' || version !== name) {
-    return { why: `${real} is not a versions/<version> path, so it names no version` }
+/**
+ * The installs whose resolved path names the version, each matched whole:
+ *
+ *   - the native installer's `claude/versions/<version>`, a plain file;
+ *   - the macOS app bundle that `versions/<version>` links into (#619). `<build>` is two hex
+ *     words; their lengths are not checked, since nothing says they are fixed;
+ *   - the Homebrew casks `claude-code` and `claude-code@latest`.
+ */
+const CLAUDE_INSTALLS = [
+  /[\\/]claude[\\/]versions[\\/]([^\\/]+)$/,
+  /[\\/]claude[\\/]versions[\\/]bundles[\\/]([^\\/@]+)@[0-9a-f]+\.[0-9a-f]+[\\/]claude\.app[\\/]Contents[\\/]MacOS[\\/]claude$/,
+  /[\\/]Caskroom[\\/]claude-code(?:@latest)?[\\/]([^\\/]+)[\\/]claude$/,
+]
+
+const CLAUDE_NPM_PACKAGE = '@anthropic-ai/claude-code'
+
+/**
+ * The version of the Claude install at `real`, an already RESOLVED path. For a bundle that is the
+ * bundle's own name, not the link's: the link is a label, and the bundle is what runs.
+ *
+ * npm is the one install whose path carries no version, so there the package's own metadata
+ * answers, and only for the official package: any package can declare a `claude` bin.
+ */
+function claudeVersion(real: string): DetectedVersion {
+  const inPath = CLAUDE_INSTALLS.map((layout) => layout.exec(real)?.[1]).find((name) => name !== undefined)
+  let found: { version: string; evidence: string }
+  if (inPath !== undefined && versionIn(inPath) === inPath) {
+    found = { version: inPath, evidence: real }
+  } else {
+    const id = npmIdentity('claude', real)
+    if (!id || 'why' in id) {
+      return {
+        why:
+          `${real} is none of claude/versions/<version>, ` +
+          'claude/versions/bundles/<version>@<build>/claude.app/Contents/MacOS/claude, ' +
+          `Caskroom/claude-code[@latest]/<version>/claude or the bin.claude of npm ${CLAUDE_NPM_PACKAGE}, ` +
+          'so it names no version',
+      }
+    }
+    if (id.package !== CLAUDE_NPM_PACKAGE) return { why: `${id.evidence} names ${id.package}, not ${CLAUDE_NPM_PACKAGE}` }
+    if (id.version === undefined) return { why: `${id.evidence} names ${id.package} but no version` }
+    if (versionIn(id.version) !== id.version) {
+      return { why: `${id.evidence} names ${id.package} at ${JSON.stringify(id.version)}, which is not a version` }
+    }
+    found = { version: id.version, evidence: `npm ${id.package}, ${id.evidence}` }
   }
-  return { version, evidence: real }
+  try {
+    if (!statSync(real).isFile()) return { why: `${real} is not a regular file, so it is not an installed claude` }
+  } catch (e) {
+    return { why: `${real} could not be read: ${String(e)}` }
+  }
+  return found
 }
 
 function detectVersion(command: string, executable: string): DetectedVersion {
@@ -355,7 +399,7 @@ function detectVersion(command: string, executable: string): DetectedVersion {
   } catch (e) {
     return { why: `${executable} could not be resolved: ${String(e)}` }
   }
-  if (command === 'claude') return claudePathVersion(real)
+  if (command === 'claude') return claudeVersion(real)
   const id = npmIdentity(command, real) ?? pythonIdentity(command, real)
   if (!id) return { why: `${real} is neither an npm bin nor a Python console script` }
   if ('why' in id) return id
@@ -438,6 +482,45 @@ test('#201 every claim can still be re-derived from the installed bundle', (t) =
     }
   }
   t.diagnostic(`${checked} probe(s) re-derived`)
+})
+
+/**
+ * Text Claude Code 2.1.358 ships that MENTIONS a capability without being evidence of it: refusals,
+ * error names, and another program's flags. Copied from the installed binary.
+ *
+ * A probe that one of these satisfies would still be found in a release that had dropped the
+ * capability and kept the message about it, which is how `run_in_background` and `the Agent tool`
+ * stayed green while what they stood for changed (#619).
+ */
+const CLAUDE_MENTIONS: Readonly<Record<string, readonly string[]>> = {
+  subagents: [
+    "This session's permission rules block the Agent tool, this agent's type, its model or a background agent.",
+    "takes the Agent tool's input",
+  ],
+  backgroundTasks: [
+    'Background agents cannot be started in this session right now. Run the agent without run_in_background.',
+  ],
+  sessionBackgrounding: ['--askpass --bell --background --preserve-env --edit --set-home'],
+  autonomousLoop: [
+    'ScheduleWakeup refused: Only the main conversation can schedule a wakeup in this session.',
+    'ScheduleWakeupInputError',
+    'Mention this is the autonomous default and that the autonomous-loop instructions are baked in.',
+  ],
+}
+
+test('#619 no Claude probe is satisfied by text that only mentions the capability', () => {
+  const claude = claims().filter((c) => c.agent === 'claude')
+  assert.deepEqual(
+    claude.map((c) => c.capability).sort(),
+    Object.keys(CLAUDE_MENTIONS).sort(),
+    'every Claude claim needs a mention to be tested against, or it passes here unexamined',
+  )
+  const weak = claude.flatMap(({ capability, claim }) =>
+    (claim.probes ?? [])
+      .filter((probe) => CLAUDE_MENTIONS[capability]!.some((mention) => mention.includes(probe)))
+      .map((probe) => `${capability}: ${probe}`),
+  )
+  assert.deepEqual(weak, [], 'these probes would outlive the capability they are evidence for')
 })
 
 test('#201 a claim that is graded on evidence carries something to re-derive it from', () => {
@@ -704,6 +787,292 @@ test('#401 the Claude version is read off the versions/<version> path it resolve
   assert.ok(!/DRIFT/.test(result.match), 'a match reports a match and nothing else')
 })
 
+/**
+ * The native installer's macOS layout since #619: `versions/<version>` is itself a link, into the
+ * app bundle under `versions/bundles`. Copied from a 2.1.358 install, including which link is
+ * absolute and which is relative. One entry per version; `bin/claude` points at `active` only.
+ */
+const BUNDLE_EXECUTABLE = join('claude.app', 'Contents', 'MacOS', 'claude')
+
+function bundledClaude(
+  root: string,
+  installed: ReadonlyArray<{ link: string; bundle: string }>,
+  active: string,
+): { bin: string; executable: (bundle: string) => string } {
+  const versions = join(root, 'share', 'claude', 'versions')
+  for (const { link, bundle } of installed) {
+    mkdirSync(join(versions, 'bundles', bundle, dirname(BUNDLE_EXECUTABLE)), { recursive: true })
+    writeFileSync(join(versions, 'bundles', bundle, BUNDLE_EXECUTABLE), '')
+    symlinkSync(join('bundles', bundle, BUNDLE_EXECUTABLE), join(versions, link))
+  }
+  mkdirSync(join(root, 'bin'))
+  const bin = join(root, 'bin', 'claude')
+  symlinkSync(join(versions, active), bin)
+  return { bin, executable: (bundle) => join(versions, 'bundles', bundle, BUNDLE_EXECUTABLE) }
+}
+
+const OLDER = { link: '3.4.4', bundle: '3.4.4@72a7498efce8.8432e5fe' }
+const ACTIVE = { link: '3.4.5', bundle: '3.4.5@2e91923ba1d1.d4fece9a' }
+/** Installed but not linked from `bin`: what "take the highest version present" would report. */
+const NEWER_INACTIVE = { link: '3.5.0', bundle: '3.5.0@ba0af4e8fa90.c04b0e04' }
+
+test('#619 a bundled Claude that differs from the recorded version is drift, read off the active bundle', (t) => {
+  const root = realpathSync(tempDir(t, 'source-version'))
+  const { bin, executable } = bundledClaude(root, [OLDER, ACTIVE, NEWER_INACTIVE], ACTIVE.link)
+  const { result, attempts } = offline(() => ({
+    older: sourceVersionNotice('claude', '3.4.4 (Claude Code)', bin),
+    // Recorded at the inactive install's version: its presence on disk must not read as a match.
+    inactive: sourceVersionNotice('claude', '3.5.0 (Claude Code)', bin),
+  }))
+  assert.deepEqual(attempts, [], 'detection must not leave the machine')
+  const drift = (was: string) =>
+    `CLAUDE VERSION DRIFT: installed claude is 3.4.5 (${executable(ACTIVE.bundle)}); its claims were read from ` +
+    `"${was} (Claude Code)". Every green in this file about claude is evidence about 3.4.5, not ${was}. ` +
+    `Re-derive the claude claims against 3.4.5 and update its sourceVersion.`
+  assert.deepEqual(result, { older: drift('3.4.4'), inactive: drift('3.5.0') })
+})
+
+test('#619 a bundled Claude at the recorded version reports the match', (t) => {
+  const root = realpathSync(tempDir(t, 'source-version'))
+  const { bin, executable } = bundledClaude(root, [OLDER, ACTIVE, NEWER_INACTIVE], ACTIVE.link)
+  const { result: notice, attempts } = offline(() => sourceVersionNotice('claude', '3.4.5 (Claude Code)', bin))
+  assert.deepEqual(attempts, [], 'detection must not leave the machine')
+  assert.equal(
+    notice,
+    `claude version: checked against installed 3.4.5 (${executable(ACTIVE.bundle)}), the recorded "3.4.5 (Claude Code)"`,
+  )
+})
+
+test('#619 a versions/<version> link into another version\'s bundle reports the bundle that runs', (t) => {
+  // The link's name is a label; the bundle is what executes. Believing the label would be a
+  // confident match against a program that is not the one installed.
+  const root = realpathSync(tempDir(t, 'source-version'))
+  const { bin, executable } = bundledClaude(root, [{ link: '3.4.5', bundle: NEWER_INACTIVE.bundle }], '3.4.5')
+  const { result: notice, attempts } = offline(() => sourceVersionNotice('claude', '3.5.0 (Claude Code)', bin))
+  assert.deepEqual(attempts, [], 'detection must not leave the machine')
+  assert.equal(
+    notice,
+    `claude version: checked against installed 3.5.0 (${executable(NEWER_INACTIVE.bundle)}), the recorded "3.5.0 (Claude Code)"`,
+  )
+})
+
+test('#619 a versions/<version> link whose bundle is gone is not detected, whatever its name says', (t) => {
+  const root = realpathSync(tempDir(t, 'source-version'))
+  const { bin } = bundledClaude(root, [NEWER_INACTIVE], ACTIVE.link)
+  symlinkSync(join('bundles', ACTIVE.bundle, BUNDLE_EXECUTABLE), join(root, 'share', 'claude', 'versions', ACTIVE.link))
+  const { result: notice, attempts } = offline(() => sourceVersionNotice('claude', '3.4.5 (Claude Code)', bin))
+  assert.deepEqual(attempts, [], 'detection must not leave the machine')
+  // Node words the error and has changed which path it names; everything around it is ours.
+  const before = `claude version: not detected (${bin} could not be resolved: Error: ENOENT: `
+  const after = '); the claims were read from "3.4.5 (Claude Code)"'
+  assert.equal(notice.slice(0, before.length), before)
+  assert.equal(notice.slice(-after.length), after)
+})
+
+/** What every path that is no known Claude install is answered with. */
+function notAClaudeInstall(real: string): string {
+  return (
+    `${real} is none of claude/versions/<version>, ` +
+    'claude/versions/bundles/<version>@<build>/claude.app/Contents/MacOS/claude, ' +
+    'Caskroom/claude-code[@latest]/<version>/claude or the bin.claude of npm @anthropic-ai/claude-code, ' +
+    'so it names no version'
+  )
+}
+
+/** The notice for `path` (under a fresh root) reached through a `claude` link, as PATH would. */
+function claudeNoticeFor(t: TestContext, recorded: string, path: string, build: (target: string) => void) {
+  const root = tempDir(t, 'source-version')
+  const target = join(root, path)
+  mkdirSync(dirname(target), { recursive: true })
+  build(target)
+  const bin = join(root, 'claude')
+  symlinkSync(target, bin)
+  const { result: notice, attempts } = offline(() => sourceVersionNotice('claude', recorded, bin))
+  assert.deepEqual(attempts, [], 'detection must not leave the machine')
+  return { notice, target, root }
+}
+
+const emptyFile = (target: string): void => writeFileSync(target, '')
+
+const CLAUDE_VERSIONS = join('share', 'claude', 'versions')
+const BUNDLES = join(CLAUDE_VERSIONS, 'bundles')
+
+/**
+ * Paths with a version in them that are NOT a native Claude install. Each differs from a real one
+ * in a single respect, so a detector that stops checking that respect reports 3.4.5 for it.
+ */
+const NOT_A_NATIVE_INSTALL: ReadonlyArray<readonly [string, string]> = [
+  ["another program's versions/<version>", join('share', 'other', 'versions', '3.4.5')],
+  ['a versions directory whose owner only ends in claude', join('share', 'not-claude', 'versions', '3.4.5')],
+  ['a versions/<version> with a suffix', join(CLAUDE_VERSIONS, '3.4.5.old')],
+  ["another program's bundle", join('share', 'other', 'versions', 'bundles', ACTIVE.bundle, BUNDLE_EXECUTABLE)],
+  ['a bundle whose owner only ends in claude', join('share', 'not-claude', 'versions', 'bundles', ACTIVE.bundle, BUNDLE_EXECUTABLE)],
+  ['a bundle outside versions', join('share', 'claude', 'bundles', ACTIVE.bundle, BUNDLE_EXECUTABLE)],
+  ['a bundle nested below where the installer puts it', join(BUNDLES, 'latest', ACTIVE.bundle, BUNDLE_EXECUTABLE)],
+  ['a bundle named with no version', join(BUNDLES, 'latest@2e91923ba1d1.d4fece9a', BUNDLE_EXECUTABLE)],
+  ['a bundle named with a partial version', join(BUNDLES, '3.4@2e91923ba1d1.d4fece9a', BUNDLE_EXECUTABLE)],
+  ['a bundle named with a prefixed version', join(BUNDLES, 'v3.4.5@2e91923ba1d1.d4fece9a', BUNDLE_EXECUTABLE)],
+  ['a bundle named with no build', join(BUNDLES, '3.4.5', BUNDLE_EXECUTABLE)],
+  ['a bundle named with an empty build', join(BUNDLES, '3.4.5@', BUNDLE_EXECUTABLE)],
+  ['a bundle named with half a build', join(BUNDLES, '3.4.5@2e91923ba1d1', BUNDLE_EXECUTABLE)],
+  ['a bundle named with a build that is not hex', join(BUNDLES, '3.4.5@nightly.build', BUNDLE_EXECUTABLE)],
+  ['a bundle named with a suffix', join(BUNDLES, `${ACTIVE.bundle}.tmp`, BUNDLE_EXECUTABLE)],
+  ['a different executable in the bundle', join(BUNDLES, ACTIVE.bundle, 'claude.app', 'Contents', 'MacOS', 'claude-helper')],
+  ['a claude outside MacOS', join(BUNDLES, ACTIVE.bundle, 'claude.app', 'Contents', 'Resources', 'claude')],
+  ['a different app in the bundle', join(BUNDLES, ACTIVE.bundle, 'other.app', 'Contents', 'MacOS', 'claude')],
+  ['a file below the executable path', join(BUNDLES, ACTIVE.bundle, BUNDLE_EXECUTABLE, 'claude')],
+]
+
+for (const [what, path] of NOT_A_NATIVE_INSTALL) {
+  test(`#619 ${what} names no Claude version`, (t) => {
+    const { notice, target } = claudeNoticeFor(t, '3.4.5 (Claude Code)', path, emptyFile)
+    assert.equal(
+      notice,
+      `claude version: not detected (${notAClaudeInstall(target)}); the claims were read from "3.4.5 (Claude Code)"`,
+    )
+  })
+}
+
+for (const token of ['claude-code', 'claude-code@latest']) {
+  test(`#619 the ${token} cask version is read off its Caskroom path`, (t) => {
+    const path = join('Caskroom', token, '3.4.5', 'claude')
+    const drift = claudeNoticeFor(t, '3.4.4 (Claude Code)', path, emptyFile)
+    assert.equal(
+      drift.notice,
+      `CLAUDE VERSION DRIFT: installed claude is 3.4.5 (${drift.target}); its claims were read from ` +
+        '"3.4.4 (Claude Code)". Every green in this file about claude is evidence about 3.4.5, not 3.4.4. ' +
+        'Re-derive the claude claims against 3.4.5 and update its sourceVersion.',
+    )
+    const match = claudeNoticeFor(t, '3.4.5 (Claude Code)', path, emptyFile)
+    assert.equal(
+      match.notice,
+      `claude version: checked against installed 3.4.5 (${match.target}), the recorded "3.4.5 (Claude Code)"`,
+    )
+  })
+}
+
+/** As `NOT_A_NATIVE_INSTALL`: one respect away from a real cask path, each. */
+const NOT_A_CASK: ReadonlyArray<readonly [string, string]> = [
+  ["another cask's claude", join('Caskroom', 'other', '3.4.5', 'claude')],
+  ['a cask token that only starts with claude-code', join('Caskroom', 'claude-code-extra', '3.4.5', 'claude')],
+  ['a cask token that only ends in claude-code', join('Caskroom', 'not-claude-code', '3.4.5', 'claude')],
+  ['an unknown claude-code channel', join('Caskroom', 'claude-code@beta', '3.4.5', 'claude')],
+  ['a claude-code directory outside Caskroom', join('opt', 'claude-code', '3.4.5', 'claude')],
+  ['a directory that only ends in Caskroom', join('OldCaskroom', 'claude-code', '3.4.5', 'claude')],
+  ['a cask directory with no version', join('Caskroom', 'claude-code', 'latest', 'claude')],
+  ['a cask version with a suffix', join('Caskroom', 'claude-code', '3.4.5.upgrading', 'claude')],
+  ['a different executable in the cask', join('Caskroom', 'claude-code', '3.4.5', 'claude-helper')],
+  ['a file nested below the cask version', join('Caskroom', 'claude-code', '3.4.5', 'bin', 'claude')],
+  ['a cask path with a directory above the version', join('Caskroom', 'claude-code', '.metadata', '3.4.5', 'claude')],
+]
+
+for (const [what, path] of NOT_A_CASK) {
+  test(`#619 ${what} names no Claude version`, (t) => {
+    const { notice, target } = claudeNoticeFor(t, '3.4.5 (Claude Code)', path, emptyFile)
+    assert.equal(
+      notice,
+      `claude version: not detected (${notAClaudeInstall(target)}); the claims were read from "3.4.5 (Claude Code)"`,
+    )
+  })
+}
+
+/** `npm install -g @anthropic-ai/claude-code`: where the 2.1.358 package puts its one executable. */
+const NPM_CLAUDE_DIR = join('lib', 'node_modules', '@anthropic-ai', 'claude-code')
+const NPM_CLAUDE = join(NPM_CLAUDE_DIR, 'bin', 'claude.exe')
+const NPM_MANIFEST = { name: '@anthropic-ai/claude-code', version: '3.4.5', bin: { claude: 'bin/claude.exe' } }
+
+/** An npm Claude whose `package.json` is exactly `manifest`, or is not written at all. */
+function npmClaude(manifest: string | undefined): (target: string) => void {
+  return (target) => {
+    writeFileSync(target, '')
+    if (manifest !== undefined) writeFileSync(join(dirname(dirname(target)), 'package.json'), manifest)
+  }
+}
+
+test('#619 the npm Claude version is read from the package that declares the executable', (t) => {
+  const build = npmClaude(JSON.stringify(NPM_MANIFEST))
+  const evidence = (root: string) => `npm @anthropic-ai/claude-code, ${join(root, NPM_CLAUDE_DIR, 'package.json')} bin.claude`
+  const drift = claudeNoticeFor(t, '3.4.4 (Claude Code)', NPM_CLAUDE, build)
+  assert.equal(
+    drift.notice,
+    `CLAUDE VERSION DRIFT: installed claude is 3.4.5 (${evidence(drift.root)}); its claims were read from ` +
+      '"3.4.4 (Claude Code)". Every green in this file about claude is evidence about 3.4.5, not 3.4.4. ' +
+      'Re-derive the claude claims against 3.4.5 and update its sourceVersion.',
+  )
+  const match = claudeNoticeFor(t, '3.4.5 (Claude Code)', NPM_CLAUDE, build)
+  assert.equal(
+    match.notice,
+    `claude version: checked against installed 3.4.5 (${evidence(match.root)}), the recorded "3.4.5 (Claude Code)"`,
+  )
+})
+
+// No manifest here declares this file as npm's `claude`, so nothing says what the file is.
+for (const [what, manifest] of [
+  ['no package.json', undefined],
+  ['a package.json that is not JSON', '{"name": "@anthropic-ai/claude-code", "version": "3.4.5"'],
+  ['a package.json that is null', 'null'],
+  ['a package.json whose name is not a string', JSON.stringify({ ...NPM_MANIFEST, name: 7 })],
+  ['no bin', JSON.stringify({ ...NPM_MANIFEST, bin: undefined })],
+  ['a bin that is another file', JSON.stringify({ ...NPM_MANIFEST, bin: { claude: 'cli-wrapper.cjs' } })],
+  ['a bin that is not a string', JSON.stringify({ ...NPM_MANIFEST, bin: { claude: 7 } })],
+  ['the file as a different command', JSON.stringify({ ...NPM_MANIFEST, bin: { 'claude-code': 'bin/claude.exe' } })],
+] as const) {
+  test(`#619 an npm Claude with ${what} names no Claude version`, (t) => {
+    const { notice, target } = claudeNoticeFor(t, '3.4.5 (Claude Code)', NPM_CLAUDE, npmClaude(manifest))
+    assert.equal(
+      notice,
+      `claude version: not detected (${notAClaudeInstall(target)}); the claims were read from "3.4.5 (Claude Code)"`,
+    )
+  })
+}
+
+// The manifest does declare the file, so the answer can name what is wrong with the manifest.
+for (const [what, manifest, why] of [
+  ['an impostor scope', { ...NPM_MANIFEST, name: '@other/claude-code' }, 'names @other/claude-code, not @anthropic-ai/claude-code'],
+  ['the unscoped name', { ...NPM_MANIFEST, name: 'claude-code' }, 'names claude-code, not @anthropic-ai/claude-code'],
+  ['no version', { ...NPM_MANIFEST, version: undefined }, 'names @anthropic-ai/claude-code but no version'],
+  ['a version that is not a string', { ...NPM_MANIFEST, version: 3 }, 'names @anthropic-ai/claude-code but no version'],
+  ['a version that is not one', { ...NPM_MANIFEST, version: 'v3.4.5' }, 'names @anthropic-ai/claude-code at "v3.4.5", which is not a version'],
+] as const) {
+  test(`#619 an npm Claude with ${what} says what its package.json lacks`, (t) => {
+    const { notice, root } = claudeNoticeFor(t, '3.4.5 (Claude Code)', NPM_CLAUDE, npmClaude(JSON.stringify(manifest)))
+    assert.equal(
+      notice,
+      `claude version: not detected (${join(root, NPM_CLAUDE_DIR, 'package.json')} bin.claude ${why}); ` +
+        'the claims were read from "3.4.5 (Claude Code)"',
+    )
+  })
+}
+
+test('#619 an install that vanishes after it was resolved is not detected, and does not throw', (t) => {
+  // `realpathSync` succeeded and `statSync` did not: an update removing the old version between
+  // the two. Asked of the step after resolution, since the race itself cannot be staged.
+  const real = join(tempDir(t, 'source-version'), CLAUDE_VERSIONS, '3.4.5')
+  const detected = claudeVersion(real)
+  assert.ok('why' in detected, `a file that is not there has no version: ${JSON.stringify(detected)}`)
+  const before = `${real} could not be read: Error: ENOENT: `
+  assert.equal(detected.why.slice(0, before.length), before)
+})
+
+for (const [form, path] of [
+  ['versions/<version>', join(CLAUDE_VERSIONS, '3.4.5')],
+  ['bundle executable', join(BUNDLES, ACTIVE.bundle, BUNDLE_EXECUTABLE)],
+  ['cask executable', join('Caskroom', 'claude-code', '3.4.5', 'claude')],
+  ['npm bin', NPM_CLAUDE],
+] as const) {
+  test(`#619 a directory at the ${form} path is not an install`, (t) => {
+    const { notice, target } = claudeNoticeFor(t, '3.4.5 (Claude Code)', path, (at) => {
+      mkdirSync(at)
+      if (path === NPM_CLAUDE) writeFileSync(join(dirname(dirname(at)), 'package.json'), JSON.stringify(NPM_MANIFEST))
+    })
+    assert.equal(
+      notice,
+      `claude version: not detected (${target} is not a regular file, so it is not an installed claude); ` +
+        'the claims were read from "3.4.5 (Claude Code)"',
+    )
+  })
+}
+
 test('#401 a matching version reports the match, read from the dist-info that declares the command', (t) => {
   // The trap from #401: a decoy distribution that declares no `kimi` and, since `pythonIdentity`
   // walks dist-infos in sorted order, is the FIRST one it reads. Reading "the first .dist-info"
@@ -738,7 +1107,10 @@ test('#401 a layout with no readable version says where it looked and claims non
   assert.deepEqual(attempts, [], 'detection must not leave the machine')
   assert.match(result.unversioned, /^codex version: not detected \(\S+@openai\/codex\/package\.json bin\.codex names @openai\/codex but no version\)/)
   assert.match(result.wrapper, /^opencode version: not detected \(\S+wrapper\/bin\/opencode is neither an npm bin nor a Python console script\)/)
-  assert.match(result.elsewhere, /^claude version: not detected \(\S+opt\/3\.4\.5 is not a versions\/<version> path, so it names no version\)/)
+  assert.equal(
+    result.elsewhere,
+    `claude version: not detected (${notAClaudeInstall(join(root, 'claude', 'opt', '3.4.5'))}); the claims were read from "3.4.5 (Claude Code)"`,
+  )
   assert.match(result.absent, /^kimi version: not detected \(`kimi` is not on PATH, so no install was examined\); the claims were read from "kimi, version 9\.1\.0"$/)
   for (const notice of Object.values(result)) {
     assert.ok(!/DRIFT|checked against|installed \S+ is/.test(notice), `not detected is the absence of an answer: ${notice}`)
