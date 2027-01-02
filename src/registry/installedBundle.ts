@@ -106,17 +106,17 @@ export function installedBundle(command: string): { bytes: Buffer; at: string } 
 
   let at = real
   try {
-    const { size } = statSync(at)
-    if (size < MIN_BUNDLE_BYTES) {
-      if (command === 'claude') {
-        return {
-          why: `${real} is ${size} bytes, so it launches Claude Code rather than being it, and nothing here says which release it launches`,
-        }
+    // Read once and measured from what was read: a size asked for separately can be another file's.
+    const bytes = readFileSync(at)
+    if (bytes.byteLength >= MIN_BUNDLE_BYTES) return { bytes, at }
+    if (command === 'claude') {
+      return {
+        why: `${real} is ${bytes.byteLength} bytes, so it launches Claude Code rather than being it, and nothing here says which release it launches`,
       }
-      const deeper = descend(packageRoot(real), command, 6)
-      if (!deeper) return { why: `${real} is a shim and no bundle was found beneath its package` }
-      at = deeper
     }
+    const deeper = descend(packageRoot(real), command, 6)
+    if (!deeper) return { why: `${real} is a shim and no bundle was found beneath its package` }
+    at = deeper
     return { bytes: readFileSync(at), at }
   } catch (e) {
     return { why: `${at} could not be read: ${String(e)}` }

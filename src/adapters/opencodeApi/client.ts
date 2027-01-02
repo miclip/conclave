@@ -62,8 +62,8 @@ export class OpenCodeClient {
   }
 
   /** Create a session and return its id. */
-  async createSession(): Promise<string> {
-    const body = await this.#json<{ id?: unknown }>('POST', '/session', {})
+  async createSession(signal?: AbortSignal): Promise<string> {
+    const body = await this.#json<{ id?: unknown }>('POST', '/session', {}, signal)
     const id = body?.id
     if (typeof id !== 'string' || id === '') {
       throw new OpenCodeApiError('refused', '/session', undefined, 'the server created a session with no id')
@@ -79,13 +79,13 @@ export class OpenCodeClient {
    * prompt route would make `send` block for the length of a turn and there would be nothing to
    * observe in the meantime.
    */
-  async promptAsync(sessionId: string, text: string, model?: string, messageId?: string): Promise<void> {
+  async promptAsync(sessionId: string, text: string, model?: string, messageId?: string, signal?: AbortSignal): Promise<void> {
     await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/prompt_async`, {
       // Kept by the server as the user message's id, and quoted as `parentID` by every reply.
       ...(messageId === undefined ? {} : { messageID: messageId }),
       parts: [{ type: 'text', text }],
       ...(model === undefined ? {} : { model: splitModel(model) }),
-    })
+    }, signal)
   }
 
   /**
@@ -129,8 +129,8 @@ export class OpenCodeClient {
    * path that has to stay responsive. An unknown name answers 500 rather than 404, so a failure
    * here cannot be read as "no such command" without checking `commands()` first.
    */
-  async command(sessionId: string, command: string, args = ''): Promise<void> {
-    await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/command`, { command, arguments: args })
+  async command(sessionId: string, command: string, args = '', signal?: AbortSignal): Promise<void> {
+    await this.#json('POST', `/session/${encodeURIComponent(sessionId)}/command`, { command, arguments: args }, signal)
   }
 
   /**
@@ -140,9 +140,10 @@ export class OpenCodeClient {
    * else throws, an empty 200 included: only `wasRefused` then means it was not done. `true` comes
    * back for a session with nothing to stop as well.
    */
-  async abort(sessionId: string, withinMs: number): Promise<boolean> {
+  async abort(sessionId: string, withinMs: number, signal?: AbortSignal): Promise<boolean> {
     const route = `/session/${encodeURIComponent(sessionId)}/abort`
-    const answer = await this.#json<unknown>('POST', route, {}, AbortSignal.timeout(withinMs))
+    const bound = AbortSignal.timeout(withinMs)
+    const answer = await this.#json<unknown>('POST', route, {}, signal ? AbortSignal.any([bound, signal]) : bound)
     if (typeof answer === 'boolean') return answer
     throw new OpenCodeApiError('refused', route, undefined, `${route} did not say whether it aborted`)
   }

@@ -120,6 +120,8 @@ test('#609 an OpenCode seat’s reasoning reaches neither the other seat, the co
   const activity = events.filter((e) => e['type'] === 'activity')
   const report = advisor.prompts.find((p) => p.includes('kettle')) ?? ''
 
+  const cli = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, '../../bin/conclave.ts'), 'events'], { cwd: dir, encoding: 'utf8' })
+
   const places: Record<string, string> = {
     'messages the seats emitted': JSON.stringify(activity.filter((e) => e['event'].type === 'message')),
     'messages the relay routed': runs.map((f) => readFileSync(f, 'utf8')).join('\n'),
@@ -127,6 +129,7 @@ test('#609 an OpenCode seat’s reasoning reaches neither the other seat, the co
     'the instruction sent to the implementer': implementer.prompts.find((p) => p.includes('notes.txt')) ?? '',
     'the console': shown,
     'events.ndjson': eventsText,
+    '`conclave events`': cli,
     'every file of the run': filesUnder(join(dir, '.conclave')).map((f) => readFileSync(f, 'utf8')).join('\n'),
   }
   // A search that could not have found anything would pass, so each place must hold something said.
@@ -139,15 +142,17 @@ test('#609 an OpenCode seat’s reasoning reaches neither the other seat, the co
         Object.entries(SECRET).flatMap(([seat, word]) => (text.includes(word) ? [`${seat} in ${place}`] : [])),
       ),
       outcome: events.findLast((e) => e['type'] === 'run_end')?.['reason'],
-      // Whole, and a line of its own after what was said before the tool.
-      reportIntact: /Reading the notes now\.\n+The kettle is blue\.\n\nNothing else was touched\./.test(report),
+      // The closing message, and not the remark before the tool, which the operator still has (#612).
+      report: report.split('\n\n').slice(-2).join('\n\n'),
+      remarkReached: Object.keys(places).filter((place) => places[place]!.includes(BEFORE_TOOL)),
       thoughtBy: [...new Set(thinking.map((e) => e['participant']))].sort(),
       thinkingCarries: [...new Set(thinking.flatMap((e) => Object.keys(e['event'])))].sort(),
     },
     {
       leaks: [],
       outcome: 'done',
-      reportIntact: true,
+      report: ANSWER,
+      remarkReached: ['messages the seats emitted', 'the console', 'events.ndjson', '`conclave events`', 'every file of the run'],
       thoughtBy: ['advisor', 'implementer'],
       thinkingCarries: ['at', 'provisional', 'seq', 'turnKey', 'type'],
     },

@@ -14,7 +14,7 @@
  *     implemented here.
  */
 
-import type { AgentEvent, AgentSession, RevisionEvent, SessionSnapshot, TurnBudget, TurnEndEvent, TurnStartEvent } from '../contract/session.ts'
+import type { AgentEvent, AgentSession, RevisionEvent, SessionSnapshot, TurnBudget, TurnEndEvent, TurnRecord, TurnStartEvent } from '../contract/session.ts'
 import { formatVerdict, type Verdict } from '../contract/outcome.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import {
@@ -61,7 +61,7 @@ import {
   type MessageKind,
   type Rank,
   type RelayMessage,
-  type Visibility,
+  type Visibility, narrationNotice,
 } from './message.ts'
 import { activeTurn, describeActiveTurn } from '../outcomes/activeTurn.ts'
 import { RelayEventStream, type ObserveOptions, type RelayEvent, type RunReason } from './observe.ts'
@@ -836,11 +836,11 @@ export interface TurnResult {
   changedDuringTurn: string[]
   /**
    * Whether the prose was rebuilt from streamed narration rather than read from the transcript's
-   * closing message. A reconstructed report is narration, not the participant's final statement,
-   * and a reader deciding how much to trust an instruction built on it should know which one
-   * they have (#218).
+   * closing message: narration, and not the participant's final statement (#218). `narration` is
+   * the same of text that WAS in the snapshot, in the snapshot's own word, and why (#612).
    */
   reconstructed?: boolean
+  narration?: TurnRecord['narrationOnly']
 }
 
 /**
@@ -5054,7 +5054,7 @@ export class Relay {
     // be told which one they have.
     let reconstructed = false
     if (prose.trim() === '') {
-      const streamed = p.events
+      const streamed = (turnOf(snap)?.textWithdrawn ? [] : p.events) // taken back is not lost (#612)
         .slice(before)
         .filter((e): e is Extract<AgentEvent, { type: 'message' }> => e.type === 'message' && e.role === 'assistant')
         .map((e) => e.text.trim())
@@ -5089,7 +5089,7 @@ export class Relay {
           to: [],
           kind: 'note',
           text:
-            `${p.id}'s transcript yielded no report and nothing was streamed during the turn, ` +
+            `${p.id}'s transcript yielded no report and ${turnOf(snap)?.textWithdrawn ? 'all that was streamed was withdrawn' : 'nothing was streamed'} during the turn, ` +
             `so there is nothing to rebuild one from`,
         })
       }
@@ -5106,7 +5106,7 @@ export class Relay {
     // it would shift every flag position in this turn by one, and those positions are what
     // `restated` pairs on.
     this.#noteUnexpectedWrite(p, turnRoot, changedDuringTurn)
-    return { prose, end, unsettled, emittedSinceSend: p.events.length - before, emittedBefore: before, changedDuringTurn, reconstructed }
+    return { prose, end, unsettled, emittedSinceSend: p.events.length - before, emittedBefore: before, changedDuringTurn, reconstructed, narration: reconstructed ? undefined : turnOf(snap)?.narrationOnly }
   }
 
   /**
@@ -7074,7 +7074,7 @@ export class Relay {
    * dependency: a rule that only starts running once there is something to test it with is a
    * rule nobody has tested.
    */
-  #admit(instruction: string, target: TaskTarget, origin: number, purpose: TaskPurpose, parent?: string, reconstructed?: boolean, budgetMin?: number): Task {
+  #admit(instruction: string, target: TaskTarget, origin: number, purpose: TaskPurpose, parent?: string, from?: Pick<TurnResult, 'reconstructed' | 'narration'>, budgetMin?: number): Task {
     const task: Task = {
       id: `t-${++this.#taskSeq}`,
       seq: this.#taskSeq,
@@ -7097,7 +7097,7 @@ export class Relay {
       // Why the instruction is marked reconstructed at all: the advisor's turn was rebuilt from
       // narration because its closing statement never settled, and a repeat of the last dispatch
       // built on that reconstruction is suppressed rather than sent (#218).
-      ...(reconstructed ? { reconstructed: true } : {}),
+      ...(from?.reconstructed ? { reconstructed: true } : from?.narration ? { narration: from.narration } : {}),
     }
     this.#queue.push(task)
     this.#taskRuntime.set(task.id, { state: 'admitted', marks: [] })
@@ -8197,7 +8197,7 @@ export class Relay {
       const provPrefix =
         task.reconstructed
           ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\nthe instruction below was produced by a turn reconstructed from streamed narration — it is narration, not the advisor's closing statement, and may be less precise than the original would have been`
-          : ''
+          : task.narration ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${narrationNotice(lead.id, 'instruction', task.narration)}` : ''
       if (provPrefix !== '') {
         this.#record({
           from: 'orchestrator',
@@ -8205,7 +8205,7 @@ export class Relay {
           to: [seat.id],
           kind: 'note',
           text:
-            `the instruction to ${seat.id} came from a turn reconstructed from streamed narration ` +
+            task.narration ? narrationNotice(lead.id, 'instruction', task.narration) : `the instruction to ${seat.id} came from a turn reconstructed from streamed narration ` +
             `(narration, not the advisor's closing statement); it may be less precise than the original`,
         })
       }
@@ -9366,15 +9366,15 @@ export class Relay {
               const extraProv =
                 extra.reconstructed
                   ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${seat.id}'s report below was lost and reconstructed from streamed narration — it is narration, not a closing statement, and may be less precise than the original would have been`
-                  : ''
-              if (extra.reconstructed) {
+                  : extra.narration ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${narrationNotice(seat.id, 'report', extra.narration)}` : ''
+              if (extraProv) {
                 this.#record({
                   from: 'orchestrator',
                   fromRank: 'human',
                   to: [lead.id],
                   kind: 'note',
                   text:
-                    `${seat.id}'s report to the advisor was lost and reconstructed from streamed ` +
+                    extra.narration ? narrationNotice(seat.id, 'report', extra.narration) : `${seat.id}'s report to the advisor was lost and reconstructed from streamed ` +
                     `narration (narration, not a closing statement); it may be less precise than the original`,
                 })
               }
@@ -9614,7 +9614,7 @@ export class Relay {
             // exists whether or not it survives adjudication. Admission logs nothing: the task
             // record is the dispatcher's account of the schedule, and the routing log stays the
             // account of what actually moved between participants.
-            const task = this.#admit(admitting.instruction, admitting.target, next.end.seq, purposeFor(admitting.target), undefined, next.reconstructed, admitting.budgetMin)
+            const task = this.#admit(admitting.instruction, admitting.target, next.end.seq, purposeFor(admitting.target), undefined, next, admitting.budgetMin)
 
             // BEFORE delivery, not after. The point of the pause is that the human adjudicates
             // while the instruction is still a proposal. Once per admission rather than once per
@@ -10049,15 +10049,15 @@ export class Relay {
         const reportProvNote =
           report.reconstructed
             ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${seat.id}'s report below was lost and reconstructed from streamed narration — it is narration, not a closing statement, and may be less precise than the original would have been`
-            : ''
-        if (report.reconstructed) {
+            : report.narration ? `[ORCHESTRATOR — mechanical, not a participant speaking]\n\n${narrationNotice(seat.id, 'report', report.narration)}` : ''
+        if (reportProvNote) {
           this.#record({
             from: 'orchestrator',
             fromRank: 'human',
             to: [lead.id],
             kind: 'note',
             text:
-              `${seat.id}'s report to the advisor was lost and reconstructed from streamed narration ` +
+              report.narration ? narrationNotice(seat.id, 'report', report.narration) : `${seat.id}'s report to the advisor was lost and reconstructed from streamed narration ` +
               `(narration, not a closing statement); it may be less precise than the original`,
           })
         }

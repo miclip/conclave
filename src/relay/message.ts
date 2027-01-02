@@ -141,3 +141,10 @@ export function envelope(
   // lines is not worth sending either way.
   return `${header}\n\n${m.text}`.trimEnd()
 }
+
+/** Tells a reader that a seat's words, which were not lost, are still not its closing statement (#612). */
+export function narrationNotice(from: string, what: 'report' | 'instruction', why: 'unfinished' | 'withheld'): string {
+  return why === 'unfinished'
+    ? `${from}'s turn had not finished when the ${what} below was read — it is what ${from} had said by then, narration and not a closing statement`
+    : `some of what ${from} said could not be identified and was withheld, so the ${what} below may be incomplete — it is narration, not a closing statement`
+}

@@ -368,6 +368,11 @@ extent of it.
   events identical to a reply's, and only the type of the part each belongs to tells them
   apart, so text whose part has not been identified is held, within a limit, rather than shown
   on a guess. If it never is, it is withheld and the operator is told so, without quoting it.
+- One seat receives the other's closing message, not its narration. Remarks made before a tool call
+  go to the operator: they are on the console, in the session record and in `conclave events`. An
+  OpenCode seat follows this since #612. Until then the other seat was sent everything it had said,
+  cut wherever the stream was flushed and marked as reconstructed. What a turn had said when it
+  timed out, was cancelled or failed is not a closing message, and is still marked as narration.
 
 `--operator agent` tells the advisor a machine is answering escalations: ask readily, but
 about premises and unobservable criteria rather than permission — and treat the answer as an
@@ -599,7 +604,12 @@ defensible in isolation and wrong in context.**
   delivered. The brief's own §7a says the human outranks that.
 - `close('abandoned')` recorded that observation was lost and walked away *without
   terminating the child*. The epistemic caution was about the turns; the code applied it to
-  cleanup, and a rolled-back replacement outlived its test by 26 minutes.
+  cleanup, and a rolled-back replacement outlived its test by 26 minutes. The OpenCode adapter,
+  written later, made the same mistake (#607). Both modes of close now stop the turn and then the
+  server. Stopping the turn matters because a tool runs in a process group of its own and outlives
+  the server, so OpenCode is asked to end it first (#629). Two things can still be left running: the
+  tool of a server that is stuck and never answers, and a process that detached itself. Conclave
+  does not search for either, because that is how the wrong process gets killed.
 - A replacement reported `...before doing any work.CHECK 1: exit 0` and was told it had
   reported nothing, because the parser required a line start. A newline the model does not
   control decided that a correct answer was no answer.
