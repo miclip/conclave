@@ -455,6 +455,39 @@ test('#201 a claim that is graded on evidence carries something to re-derive it 
   }
 })
 
+/**
+ * The multi-agent rows of `codex features list`, recorded from codex-cli 0.180.0 run with an
+ * empty HOME and CODEX_HOME, so no user config could have moved a value.
+ *
+ * A recording, not a live read: it says what 0.180.0 printed and nothing about a later version.
+ */
+const CODEX_0_180_0_MULTI_AGENT_ROWS = `
+multi_agent                              deprecated         true
+multi_agent_mode                         removed            false
+multi_agent_v2                           stable             false
+`
+
+/** Each `name  stage  enabled` row, sorted. Columns are two or more spaces apart. */
+function featureRows(text: string): string[] {
+  const row = /(?<![\w.])([a-z][\w.]*) {2,}(stable|deprecated|removed|experimental|under development) {2,}(true|false)\b/g
+  return [...text.matchAll(row)].map(([, name, stage, enabled]) => `${name}  ${stage}  ${enabled}`).sort()
+}
+
+test('#594 codex.subagents quotes exactly the multi-agent feature rows the CLI printed', () => {
+  // What the probes cannot see. They search for tool names, and `spawn_agent` is still in the
+  // binary whatever stage the feature that exposes it has reached, so `multi_agent` went from
+  // `stable` to `deprecated` with #201 green.
+  //
+  // All three rows, not only the one the claim rests on: the other two are why it rests there.
+  const printed = featureRows(CODEX_0_180_0_MULTI_AGENT_ROWS)
+  assert.equal(printed.length, 3, 'every recorded row must parse, or two empty lists would compare equal')
+  assert.deepEqual(
+    featureRows(CODEX_INSTRUCTION_CAPABILITIES.subagents?.source ?? ''),
+    printed,
+    'codex.subagents must quote every multi-agent row codex-cli 0.180.0 printed, and no other',
+  )
+})
+
 test('a gap is spelled by absence, never by a declared false', () => {
   // Nothing searched establishes that any of these four CANNOT do one of these things -- an
   // absent literal proves a capability is not advertised, not that it is missing. A
