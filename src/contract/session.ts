@@ -415,6 +415,18 @@ export interface TurnRecord {
    */
   report?: string | undefined
   /**
+   * Why there is no `report`, when `assistantText` is known not to end in one: the turn had not
+   * finished, or some of what it said was withheld. A reader it is passed to is told which.
+   *
+   * Set by OpenCode only, as is `textWithdrawn`. Their absence on another adapter says nothing.
+   */
+  narrationOnly?: 'unfinished' | 'withheld' | undefined
+  /**
+   * There is no text because the server took back all that was streamed, and not because it could
+   * not be read. So it must not be rebuilt from the stream.
+   */
+  textWithdrawn?: true | undefined
+  /**
    * `args` is the tool's input, serialized. Retained because it is the only per-participant
    * evidence of which files a session touched: no adapter emits `tool_use`, and
    * `PermissionRequest` does not fire for in-workspace writes. See `relay/authority.ts`.
@@ -690,8 +702,9 @@ export interface AgentSession {
    * teardown -- see the brief, §7a.
    *
    *   graceful   we are finished with it; reconcile, then SIGTERM and wait
-   *   abandoned  we are walking away from the transport; asserts nothing about the child,
-   *              which may still be running
+   *   abandoned  we are walking away from the transport; asserts nothing about how its turns
+   *              went. The child is stopped all the same: this is about what is claimed, and
+   *              an adapter that read it as leaving the process running leaked it (#607)
    *
    * Always SIGTERM and wait before escalating: SIGKILL leaves no transcript at all, while
    * SIGTERM leaves a truncated but real one, and discarding the transcript discards the

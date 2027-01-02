@@ -7,9 +7,9 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import test from 'node:test'
-import { startOpenCodeServer } from './server.ts'
+import { STOP_GRACE_MS, startOpenCodeServer } from './server.ts'
 
 /** A child that says what a test tells it to, on the stream a test chooses. */
 function fakeChild(): EventEmitter & Record<string, unknown> {
@@ -91,4 +91,159 @@ test('a server that never says anything fails with what it did not say', async (
   const child = fakeChild()
   const started = startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child), readyMs: 40 })
   await assert.rejects(started, (e: unknown) => /did not announce a port/.test((e as Error).message) && /\(nothing\)/.test((e as Error).message))
+})
+
+// --- #607: stopping the child, and only the child ----------------------------------------------
+
+type FakeChild = ReturnType<typeof fakeChild>
+
+/** A child that records what it is sent and does as `react` says. */
+function stoppable(react: (signal: string, leave: () => void) => boolean = (_s, leave) => (leave(), true)): { child: FakeChild; signals: string[]; leave: () => void } {
+  const child = fakeChild()
+  const signals: string[] = []
+  const leave = (): void => {
+    child['exitCode'] = 0
+    child.emit('exit', 0)
+  }
+  child['pid'] = 4242
+  child['kill'] = (signal: string) => {
+    signals.push(signal)
+    return react(signal, leave)
+  }
+  return { child, signals, leave }
+}
+
+async function running(child: FakeChild) {
+  const started = startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child) })
+  ;(child['stdout'] as EventEmitter).emit('data', Buffer.from('listening on http://127.0.0.1:1\n'))
+  return started
+}
+
+/** Lets what is already resolved run, without letting any time pass. */
+const turnOver = (): Promise<void> => new Promise((r) => setImmediate(r))
+
+test('#607 a server that leaves is asked once, however many times it is stopped', async () => {
+  const { child, signals } = stoppable()
+  const server = await running(child)
+  await Promise.all([server.stop(), server.stop()])
+  await server.stop()
+  assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('#607 stops that overlap are one stop', async () => {
+  const { child, signals, leave } = stoppable(() => true)
+  const server = await running(child)
+  const stops = [server.stop(), server.stop()]
+  leave()
+  await Promise.all(stops)
+  assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('#607 an error from a server that is running, as when a signal fails, is not its exit', async () => {
+  const { child, signals } = stoppable()
+  const server = await running(child)
+  child.emit('error', new Error('kill EPERM'))
+  await turnOver()
+  assert.deepEqual({ signals, exited: server.hasExited() }, { signals: [], exited: false }, 'nor a start that failed')
+  await server.stop()
+  assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('#607 a server known to have ended is sent nothing, even before it is announced', async () => {
+  for (const [field, value] of [['exitCode', 0], ['signalCode', 'SIGKILL']] as const) {
+    const { child, signals } = stoppable()
+    const server = await running(child)
+    child[field] = value
+    await server.stop()
+    assert.deepEqual({ signals, exited: server.hasExited() }, { signals: [], exited: true }, field)
+  }
+})
+
+test('#607 a server that leaves as it is killed was stopped, whatever the signal reports', async (t) => {
+  const { child, signals } = stoppable((signal, leave) => (signal === 'SIGKILL' ? (leave(), false) : true))
+  const server = await running(child)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const stopping = server.stop()
+  t.mock.timers.tick(STOP_GRACE_MS)
+  await stopping
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+})
+
+test('#607 a start that is over no longer listens to its signal', async () => {
+  const { child } = stoppable()
+  const { signal } = new AbortController()
+  const started = startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child), signal })
+  assert.equal(getEventListeners(signal, 'abort').length, 1)
+  ;(child['stdout'] as EventEmitter).emit('data', Buffer.from('listening on http://127.0.0.1:1\n'))
+  await started
+  assert.equal(getEventListeners(signal, 'abort').length, 0)
+})
+
+test('#607 a server that ignores SIGTERM is killed when its time is up, and not before', async (t) => {
+  const { child, signals } = stoppable((signal, leave) => (signal === 'SIGKILL' && leave(), true))
+  const server = await running(child)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const stopping = server.stop()
+  t.mock.timers.tick(STOP_GRACE_MS - 1)
+  await turnOver()
+  assert.deepEqual(signals, ['SIGTERM'])
+  t.mock.timers.tick(1)
+  await stopping
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+})
+
+test('#607 a server that has exited is sent nothing, since its pid may be another process’s', async (t) => {
+  const before = stoppable()
+  const gone = await running(before.child)
+  before.leave()
+  await gone.stop()
+  assert.deepEqual(before.signals, [])
+
+  // And no SIGKILL follows one that left during its grace.
+  const during = stoppable(() => true)
+  const leaving = await running(during.child)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const stopping = leaving.stop()
+  during.leave()
+  await stopping
+  t.mock.timers.tick(STOP_GRACE_MS * 2)
+  await turnOver()
+  assert.deepEqual(during.signals, ['SIGTERM'])
+})
+
+test('#607 a server that fails to start and ignores SIGTERM is killed before the failure is reported', async (t) => {
+  const { child, signals } = stoppable((signal, leave) => (signal === 'SIGKILL' && leave(), true))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const failed = assert.rejects(startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child), readyMs: 40 }), /did not announce a port/)
+  t.mock.timers.tick(40)
+  await turnOver()
+  t.mock.timers.tick(STOP_GRACE_MS)
+  await failed
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+})
+
+test('#607 a failed start that cannot be cleaned up reports both', async (t) => {
+  const { child } = stoppable(() => false)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const failed = assert.rejects(
+    startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child), readyMs: 40 }),
+    (e: Error) => {
+      assert.match(e.message, /did not announce a port.*pid 4242\) could not be killed/s)
+      assert.match(String(e.cause), /^Error: opencode serve did not announce a port/)
+      return true
+    },
+  )
+  t.mock.timers.tick(40)
+  await turnOver()
+  t.mock.timers.tick(STOP_GRACE_MS)
+  await failed
+})
+
+test('#607 a command that cannot be run is reported at once, and nothing is signalled', async () => {
+  const { child, signals } = stoppable()
+  delete child['pid']
+  const started = startOpenCodeServer({ cwd: '/tmp', spawnFn: spawnReturning(child) })
+  child.emit('error', new Error('spawn opencode ENOENT'))
+  await assert.rejects(started, /ENOENT/)
+  assert.deepEqual(signals, [])
 })

@@ -718,7 +718,7 @@ what was proposed, and what is still only proposal.
   (`src/relay/seatRotation.test.ts:252`). The seat-scoped reads that make this so are listed in
   the `rotateImplementer()` section below.
 - **`rotation_pending` is a real scheduler state.** It is a member of `SchedulerState`
-  (`src/relay/dispatch.ts:278`). `#rotating` sets it for the length of the transfer
+  (`src/relay/dispatch.ts:280`). `#rotating` sets it for the length of the transfer
   (`src/relay/relay.ts:10546`) and then restores the state the seat had before, rather than
   assuming one (`src/relay/relay.ts:10550`). `src/relay/seatRotation.test.ts:373` reads the seat
   table from inside the transaction and asserts `{ state: 'rotation_pending', graded: true }`.

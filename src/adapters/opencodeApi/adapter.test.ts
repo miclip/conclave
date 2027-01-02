@@ -15,11 +15,14 @@
 import { strict as assert } from 'node:assert'
 import { EventEmitter } from 'node:events'
 import { createServer, type Server, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
 import test from 'node:test'
 import type { AgentEvent, TurnEndEvent } from '../../contract/session.ts'
 import { activeTurn } from '../../outcomes/activeTurn.ts'
-import { OpenCodeApiAdapter } from './adapter.ts'
-import { partAdds, partCloses, partOpens, streamed, type PartPlace } from './fakeServer.ts'
+import { rotate } from '../../rotation/rotate.ts'
+import { CLOSE_WAIT_MS, OpenCodeApiAdapter } from './adapter.ts'
+import { OpenCodeClient } from './client.ts'
+import { answeredPrompt, partAdds, partCloses, partOpens, streamed, type PartPlace } from './fakeServer.ts'
 
 /** A stand-in OpenCode server: sessions, prompts, and an SSE stream a test can push into. */
 function fakeOpenCode(): {
@@ -73,24 +76,36 @@ function fakeOpenCode(): {
   }
 }
 
-/** A `spawnFn` that announces a port the adapter should connect to, and spawns nothing. */
-function spawnAnnouncing(port: number): NonNullable<Parameters<typeof OpenCodeApiAdapter.start>[0]['spawnFn']> {
-  const child = new EventEmitter() as EventEmitter & Record<string, unknown>
-  child['stdout'] = new EventEmitter()
-  child['stderr'] = new EventEmitter()
-  child['exitCode'] = null
-  child['signalCode'] = null
-  // Leaves when told to, as a real server does. One that never exits costs every test the whole
-  // of `stop`'s two-second grace.
-  child['kill'] = () => {
-    setImmediate(() => {
-      child['exitCode'] = 0
+type SpawnFn = NonNullable<Parameters<typeof OpenCodeApiAdapter.start>[0]['spawnFn']>
+type Child = EventEmitter & { kill: (signal: unknown) => boolean; signals: unknown[]; leave: () => void }
+
+/** A server process that is not one. Keeps what it is sent, and leaves when told to, as a real
+ *  one does: one that never exits costs every test the whole of `STOP_GRACE_MS`. */
+function fakeChild(): Child {
+  const signals: unknown[] = []
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    exitCode: null as number | null,
+    signalCode: null,
+    signals,
+    leave: () => {
+      child.exitCode = 0
       child.emit('exit', 0)
-    })
-    return true
-  }
-  setTimeout(() => (child['stdout'] as EventEmitter).emit('data', Buffer.from(`listening on http://127.0.0.1:${port}\n`)), 1)
-  return (() => child) as unknown as NonNullable<Parameters<typeof OpenCodeApiAdapter.start>[0]['spawnFn']>
+    },
+    kill: (signal: unknown) => {
+      signals.push(signal)
+      setImmediate(child.leave)
+      return true
+    },
+  })
+  return child
+}
+
+/** A `spawnFn` that announces a port the adapter should connect to, and spawns nothing. */
+function spawnAnnouncing(port: number, child = fakeChild()): SpawnFn {
+  setTimeout(() => (child as unknown as { stdout: EventEmitter }).stdout.emit('data', Buffer.from(`listening on http://127.0.0.1:${port}\n`)), 1)
+  return (() => child) as unknown as SpawnFn
 }
 
 /**
@@ -117,10 +132,11 @@ async function agrees(adapter: OpenCodeApiAdapter, seen: AgentEvent[]): Promise<
 
 async function seat(
   extra: Partial<Parameters<typeof OpenCodeApiAdapter.start>[0]> = {},
-): Promise<{ adapter: OpenCodeApiAdapter; fake: ReturnType<typeof fakeOpenCode>; seen: AgentEvent[]; stop: () => Promise<void> }> {
+): Promise<{ adapter: OpenCodeApiAdapter; fake: ReturnType<typeof fakeOpenCode>; seen: AgentEvent[]; child: Child; reading: Promise<void>; stop: () => Promise<void> }> {
   const fake = fakeOpenCode()
   const port = await fake.ready
-  const adapter = await OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', spawnFn: spawnAnnouncing(port), ...extra })
+  const child = fakeChild()
+  const adapter = await OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', spawnFn: spawnAnnouncing(port, child), ...extra })
   const seen: AgentEvent[] = []
   const reading = (async () => {
     for await (const e of adapter.events()) seen.push(e)
@@ -129,7 +145,15 @@ async function seat(
     adapter,
     fake,
     seen,
+    child,
+    reading,
     stop: async () => {
+      // Teardown, and not what is being tested: a server that says no is not waited for.
+      fake.hooks.onPost = (route, res) => {
+        if (route !== 'abort') return false
+        res.writeHead(200, { 'content-type': 'application/json' }).end('false')
+        return true
+      }
       await adapter.close('graceful')
       await reading
       try {
@@ -1389,6 +1413,608 @@ test('#597 an abandoned close claims nothing about a turn still running', async 
   })
 })
 
+// --- #607, #629: what a close stops, and what it says ------------------------------------------
+
+type Answer = (route: string, res: ServerResponse) => boolean
+const json = (res: ServerResponse, body: string, status = 200): true => {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(body)
+  return true
+}
+/** What 1.18.27 sends when a turn is aborted. */
+const STOPPED = [event('session.error', { error: ABORTED }), ...IDLE]
+const onAbort = (s: Seat, answer: (res: ServerResponse) => boolean): void => {
+  s.fake.hooks.onPost = ((route, res) => route === 'abort' && answer(res)) satisfies Answer
+}
+const aborts = (s: Seat): number => s.fake.posted.filter((p) => p.endsWith('/abort')).length
+async function timed(work: Promise<unknown>): Promise<number> {
+  const from = Date.now()
+  await work
+  return Date.now() - from
+}
+/** Well under `CLOSE_WAIT_MS`, so a close this quick did not wait it out. */
+const PROMPT_MS = CLOSE_WAIT_MS / 2
+
+for (const [mode, ending] of [['graceful', ['cancelled/proven']], ['abandoned', []]] as const) {
+  test(`#629 a ${mode} close has the turn stopped before the server, and says ${ending.length ? 'so' : 'nothing of it'}`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      let signalsAtAbort: unknown[] | undefined
+      onAbort(s, (res) => {
+        signalsAtAbort = [...s.child.signals]
+        pushAll(s.fake, STOPPED)
+        return json(res, 'true')
+      })
+      const took = await timed(s.adapter.close(mode))
+      await s.reading
+      assert.deepEqual(
+        { signalsAtAbort, signals: s.child.signals, aborts: aborts(s), endings: endings(s.seen, key) },
+        { signalsAtAbort: [], signals: ['SIGTERM'], aborts: 1, endings: ending },
+      )
+      assert.deepEqual(s.seen.filter((e) => e.type === 'error'), [], 'its own abort is not news')
+      assert.ok(took < PROMPT_MS, `took ${took} ms`)
+    })
+  })
+
+  test(`#629 a ${mode} close waits for both the answer and the idle, whichever is last`, async () => {
+    for (const last of ['answer', 'idle']) {
+      await withSeat({}, async (s) => {
+        await s.adapter.send('one', SEND)
+        let release = (): void => {}
+        onAbort(s, (res) => {
+          const answer = (): unknown => json(res, 'true')
+          const idle = (): void => pushAll(s.fake, STOPPED)
+          ;(last === 'answer' ? idle : answer)()
+          release = last === 'answer' ? answer : idle
+          return true
+        })
+        const closing = s.adapter.close(mode)
+        await until('the abort', () => aborts(s) === 1)
+        await settle(200)
+        assert.deepEqual(s.child.signals, [], `the server is not stopped before the ${last}`)
+        release()
+        assert.ok((await timed(closing)) < PROMPT_MS, `and is once the ${last} is in`)
+        assert.deepEqual(s.child.signals, ['SIGTERM'])
+      })
+    }
+  })
+
+  test(`#629 a ${mode} close gives up on a server that does not answer, and stops it`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      onAbort(s, () => true)
+      const took = await timed(s.adapter.close(mode))
+      await s.reading
+      assert.ok(took >= CLOSE_WAIT_MS - 50 && took < CLOSE_WAIT_MS + 1_000, `took ${took} ms`)
+      assert.deepEqual({ signals: s.child.signals, endings: endings(s.seen, key) }, { signals: ['SIGTERM'], endings: [] })
+    })
+  })
+
+  test(`#629 a ${mode} close does not wait for a turn the server refused to abort, or for none`, async () => {
+    for (const refuse of [(res: ServerResponse) => json(res, 'false'), (res: ServerResponse) => json(res, '{}', 500), undefined]) {
+      await withSeat({}, async (s) => {
+        if (refuse) await s.adapter.send('one', SEND)
+        if (refuse) onAbort(s, refuse)
+        const took = await timed(s.adapter.close(mode))
+        assert.ok(took < PROMPT_MS, `took ${took} ms`)
+        assert.deepEqual({ aborts: aborts(s), signals: s.child.signals }, { aborts: refuse ? 1 : 0, signals: ['SIGTERM'] })
+      })
+    }
+  })
+
+  test(`#629 a ${mode} close after a deadline leaves it a timeout`, async () => {
+    await pastDeadline(async (s, key) => {
+      onAbort(s, (res) => {
+        pushAll(s.fake, STOPPED)
+        return json(res, 'true')
+      })
+      await s.adapter.close(mode)
+      await s.reading
+      assert.deepEqual(endings(s.seen, key), mode === 'graceful' ? [OPEN, 'withdraws 0', 'timed_out/uncertain'] : [OPEN])
+    })
+  })
+
+  test(`#607 a prompt still unanswered when a ${mode} close is over fails then, and adds nothing`, async () => {
+    await withSeat({}, async (s) => {
+      s.fake.hooks.onPost = (route, res) => route === 'prompt_async' || (route === 'abort' && json(res, 'false'))
+      const sent = s.adapter.send('one', SEND).then(() => 'accepted', () => 'failed')
+      await until('the prompt', () => s.fake.posted.some((p) => p.endsWith('/prompt_async')))
+      await s.adapter.close(mode)
+      assert.equal(await sent, 'failed')
+      await s.reading
+      assert.deepEqual(endings(s.seen, turnKeys(s.seen)[0]), [])
+      assert.deepEqual(await snapshotOf(s), ['in_progress/undefined'])
+    })
+  })
+}
+
+test('#607 a prompt that is refused, and an idle, during an abandoned close end nothing', async () => {
+  await withSeat({}, async (s) => {
+    let refuse = (): void => {}
+    s.fake.hooks.onPost = (route, res) => {
+      if (route === 'abort') return true
+      if (route === 'prompt_async') refuse = () => void json(res, '{}', 500)
+      return route === 'prompt_async'
+    }
+    const sent = s.adapter.send('one', SEND).then(() => 'accepted', () => 'failed')
+    await until('the prompt', () => s.fake.posted.some((p) => p.endsWith('/prompt_async')))
+    const closing = s.adapter.close('abandoned')
+    await until('the abort', () => aborts(s) === 1)
+    refuse()
+    assert.equal(await sent, 'failed')
+    pushAll(s.fake, IDLE)
+    await closing
+    await s.reading
+    assert.deepEqual(endings(s.seen, turnKeys(s.seen)[0]), [])
+    assert.deepEqual(await snapshotOf(s), ['in_progress/undefined'])
+  })
+})
+
+test('#629 an earlier turn’s idle does not pass for the one a close is waiting for', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    onAbort(s, (res) => json(res, 'true'))
+    await s.adapter.cancel()
+    await s.adapter.send('two', SEND)
+    const closing = s.adapter.close('abandoned')
+    await until('the abort', () => aborts(s) === 2)
+    pushAll(s.fake, IDLE)
+    await settle(200)
+    assert.deepEqual(s.child.signals, [], 'still waiting')
+    pushAll(s.fake, [...takenUp(s.fake, 1), ...STOPPED])
+    assert.ok((await timed(closing)) < PROMPT_MS)
+  })
+})
+
+test('#629 a seat that lost its stream is not waited on for an idle it cannot hear', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    s.fake.endStream()
+    await until('the loss', () => endings(s.seen, key).length > 0)
+    const took = await timed(s.adapter.close('abandoned'))
+    assert.ok(took < PROMPT_MS, `took ${took} ms`)
+    assert.deepEqual({ aborts: aborts(s), signals: s.child.signals }, { aborts: 1, signals: ['SIGTERM'] })
+  })
+})
+
+test('#607 closes that overlap are one close, in the mode of the first', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    onAbort(s, (res) => {
+      setTimeout(() => {
+        pushAll(s.fake, STOPPED)
+        json(res, 'true')
+      }, 100)
+      return true
+    })
+    const first = s.adapter.close('abandoned')
+    let secondDone = false
+    const second = s.adapter.close('graceful').then(() => (secondDone = true))
+    await settle(30)
+    assert.equal(secondDone, false, 'the second does not return while the first is still at it')
+    await Promise.all([first, second])
+    await s.reading
+    assert.deepEqual(
+      { aborts: aborts(s), signals: s.child.signals, endings: endings(s.seen, key) },
+      { aborts: 1, signals: ['SIGTERM'], endings: [] },
+    )
+  })
+})
+
+test('#607 a close that cannot stop the server says so to every caller, and still ends the stream', async () => {
+  const s = await seat()
+  s.child.kill = () => {
+    throw new Error('not permitted')
+  }
+  const results = await Promise.allSettled([s.adapter.close('abandoned'), s.adapter.close('abandoned')])
+  await s.reading
+  assert.deepEqual(results.map((r) => r.status === 'rejected' && (r.reason as Error).message), ['not permitted', 'not permitted'])
+  s.fake.server.closeAllConnections()
+  s.fake.server.close()
+})
+
+test('#607 a server that has already gone is sent nothing', async () => {
+  await withSeat({}, async (s) => {
+    s.child.leave()
+    await s.adapter.close('abandoned')
+    assert.deepEqual(s.child.signals, [])
+  })
+})
+
+test('#607 a command still unanswered when the seat closes fails then', async () => {
+  await withSeat({}, async (s) => {
+    s.fake.hooks.onPost = (route) => route === 'command'
+    const ran = s.adapter.submitRaw('review').then(() => 'done', () => 'failed')
+    await until('the command', () => s.fake.posted.some((p) => p.endsWith('/command')))
+    await s.adapter.close('graceful')
+    assert.equal(await ran, 'failed')
+  })
+})
+
+test('#607 a server that never creates the session, or refuses to, is stopped, and the failure is kept', async () => {
+  for (const [answer, says] of [
+    [() => true, /not answering/],
+    [(res: ServerResponse) => json(res, 'no room', 500), /no room/],
+  ] as const) {
+    const fake = fakeOpenCode()
+    fake.hooks.onPost = (route, res) => route === 'session' && answer(res)
+    const child = fakeChild()
+    const start = OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', readyMs: 200, spawnFn: spawnAnnouncing(await fake.ready, child) })
+    await assert.rejects(start, says)
+    assert.deepEqual(child.signals, ['SIGTERM'])
+    fake.server.closeAllConnections()
+    fake.server.close()
+  }
+})
+
+// --- #607: a start that is called off ----------------------------------------------------------
+
+const CALLED_OFF = new Error('called off')
+
+/** Starts a seat, calls it off when `when` says to, and reports what became of it and its child. */
+async function calledOff(when: (abort: () => void, fake: Seat['fake'], child: Child) => SpawnFn | void | Promise<SpawnFn | void>) {
+  const fake = fakeOpenCode()
+  const port = await fake.ready
+  const child = fakeChild()
+  const off = new AbortController()
+  let spawned = 0
+  const spawnFn = (await when(() => off.abort(CALLED_OFF), fake, child)) ?? spawnAnnouncing(port, child)
+  const result = await OpenCodeApiAdapter.start({
+    cwd: '/tmp',
+    role: 'implementer',
+    signal: off.signal,
+    spawnFn: (...args) => (spawned++, spawnFn(...args)),
+  }).then(() => 'started', (e: unknown) => e)
+  fake.server.closeAllConnections()
+  fake.server.close()
+  return { result, spawned, signals: child.signals, posted: fake.posted }
+}
+
+test('#607 a start called off beforehand spawns nothing', async () => {
+  assert.deepEqual(await calledOff((abort) => abort()), { result: CALLED_OFF, spawned: 0, signals: [], posted: [] })
+})
+
+test('#607 a start called off while waiting for the port stops the server', async () => {
+  const silent = (abort: () => void, _fake: unknown, child: Child): SpawnFn => {
+    setImmediate(abort)
+    return (() => child) as unknown as SpawnFn
+  }
+  assert.deepEqual(await calledOff(silent), { result: CALLED_OFF, spawned: 1, signals: ['SIGTERM'], posted: [] })
+})
+
+test('#607 a start called off while the server is being spawned stops it at once', async () => {
+  // Before there is anything to hear it: the signal has fired by the time it is listened to.
+  const inSpawn = (abort: () => void, _fake: unknown, child: Child): SpawnFn => (() => (abort(), child)) as unknown as SpawnFn
+  let result: Awaited<ReturnType<typeof calledOff>> | undefined
+  const took = await timed(calledOff(inSpawn).then((r) => (result = r)))
+  assert.deepEqual(result, { result: CALLED_OFF, spawned: 1, signals: ['SIGTERM'], posted: [] })
+  assert.ok(took < PROMPT_MS, `took ${took} ms, and not the time a server has to start`)
+})
+
+test('#607 a start called off while the session is being created stops the server', async () => {
+  const { posted, ...rest } = await calledOff((abort, fake) => {
+    fake.hooks.onPost = (route) => route === 'session' && (abort(), true)
+  })
+  assert.deepEqual(rest, { result: CALLED_OFF, spawned: 1, signals: ['SIGTERM'] })
+  assert.deepEqual(posted, ['POST /session'])
+})
+
+test('#607 a start called off once the session exists, but before the seat is handed over, stops the server', async (t) => {
+  const create = OpenCodeClient.prototype.createSession
+  const { posted, ...rest } = await calledOff((abort) => {
+    t.mock.method(OpenCodeClient.prototype, 'createSession', async function (this: OpenCodeClient, signal?: AbortSignal) {
+      const id = await create.call(this, signal)
+      abort()
+      return id
+    })
+  })
+  assert.deepEqual(rest, { result: CALLED_OFF, spawned: 1, signals: ['SIGTERM'] })
+  assert.deepEqual(posted, ['POST /session'], 'and never listened to')
+})
+
+test('#607 calling off a start that has finished does nothing to the seat', async () => {
+  const off = new AbortController()
+  await withSeat({ signal: off.signal }, async (s) => {
+    off.abort(CALLED_OFF)
+    await settle()
+    assert.deepEqual({ signals: s.child.signals, state: s.adapter.state }, { signals: [], state: 'running' })
+  })
+})
+
+test('#607 a seat that cannot be built stops the server it was for', async () => {
+  const fake = fakeOpenCode()
+  // The client, which is refused this address, and then the adapter.
+  const badAddress = fakeChild()
+  const bad = (() => {
+    setImmediate(() => (badAddress as unknown as { stdout: EventEmitter }).stdout.emit('data', Buffer.from('listening on http://127.0.0.1:99999\n')))
+    return badAddress
+  }) as unknown as SpawnFn
+  await assert.rejects(OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', spawnFn: bad }))
+  assert.deepEqual(badAddress.signals, ['SIGTERM'])
+
+  const child = fakeChild()
+  const extraNotices = { [Symbol.iterator]: () => { throw new Error('no notices') } } as unknown as string[]
+  await assert.rejects(
+    OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', extraNotices, spawnFn: spawnAnnouncing(await fake.ready, child) }),
+    /no notices/,
+  )
+  assert.deepEqual(child.signals, ['SIGTERM'])
+  fake.server.closeAllConnections()
+  fake.server.close()
+})
+
+test('#607 once the server has exited nothing is posted to its port, which may be another server’s', async () => {
+  for (const how of ['close', 'cancel'] as const) {
+    await withSeat({}, async (s) => {
+      await s.adapter.send('one', SEND)
+      // The fake goes on listening where the server was, as whatever took the port would.
+      s.child.leave()
+      const took = await timed(how === 'close' ? s.adapter.close('graceful') : s.adapter.cancel())
+      assert.ok(took < PROMPT_MS, `took ${took} ms`)
+      assert.deepEqual({ aborts: aborts(s), signals: s.child.signals }, { aborts: 0, signals: [] })
+    })
+  }
+})
+
+/** Ends a close whose waits a test held, so that one that fails says why and not that it hung. */
+const letGo = (s: Seat, held: Array<() => void>): void => {
+  s.child.leave()
+  for (const go of held) go()
+}
+
+test('#629 a close is bounded at 2 s for the turn and then 2 s for the server, and by nothing else', async (t) => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    onAbort(s, () => true)
+    s.child.kill = (signal) => {
+      s.child.signals.push(signal)
+      if (signal === 'SIGKILL') s.child.leave()
+      return true
+    }
+    // Only the close's own waits are held. `fetch` keeps time by the same clock, and a stopped one
+    // breaks it.
+    const real = globalThis.setTimeout
+    const held: Array<() => void> = []
+    t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number, ...args: []) =>
+      ms === 2_000 ? (held.push(fn), undefined) : real(fn, ms, ...args)) as typeof setTimeout)
+    try {
+      let done = false
+      const closing = s.adapter.close('abandoned').then(() => (done = true))
+      await until('the abort', () => aborts(s) === 1)
+      const now = async () => {
+        await settle()
+        return { waits: held.length, signals: [...s.child.signals], done }
+      }
+      assert.deepEqual(await now(), { waits: 1, signals: [], done: false }, 'for the turn')
+      held[0]!()
+      assert.deepEqual(await now(), { waits: 2, signals: ['SIGTERM'], done: false }, 'then for the server')
+      held[1]!()
+      await closing
+      assert.deepEqual(await now(), { waits: 2, signals: ['SIGTERM', 'SIGKILL'], done: true })
+    } finally {
+      t.mock.restoreAll()
+      letGo(s, held)
+    }
+  })
+})
+
+test('#629 the abort a close sends has 2 s of its own, and does not wait for a server that is slow to leave', async (t) => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    let open = false
+    onAbort(s, (res) => {
+      open = true
+      res.on('close', () => (open = false))
+      return true
+    })
+    s.child.kill = (signal) => (s.child.signals.push(signal), true)
+    const real = globalThis.setTimeout
+    const held: Array<() => void> = []
+    const clock = new AbortController()
+    const asked: number[] = []
+    t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number, ...args: []) =>
+      ms === 2_000 ? (held.push(fn), undefined) : real(fn, ms, ...args)) as typeof setTimeout)
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => (asked.push(ms), clock.signal))
+    try {
+      let done = false
+      const closing = s.adapter.close('abandoned').then(() => (done = true))
+      await until('the abort', () => open)
+      held[0]!()
+      await until('the server to be told to leave', () => s.child.signals.length > 0)
+      assert.deepEqual({ asked, open, done }, { asked: [CLOSE_WAIT_MS], open: true, done: false })
+      clock.abort()
+      await until('the request to end', () => !open)
+      assert.deepEqual({ signals: s.child.signals, done }, { signals: ['SIGTERM'], done: false }, 'with the server still there')
+      s.child.leave()
+      await closing
+    } finally {
+      t.mock.restoreAll()
+      letGo(s, held)
+    }
+  })
+})
+
+test('#607 a close is bounded when the event stream does not end as it is told to', { timeout: 8_000 }, async (t) => {
+  const s = await seat()
+  t.mock.method(AbortController.prototype, 'abort', () => {})
+  try {
+    const took = await timed(s.adapter.close('graceful'))
+    assert.ok(took >= CLOSE_WAIT_MS - 50 && took < CLOSE_WAIT_MS * 2, `took ${took} ms`)
+    assert.deepEqual(s.child.signals, ['SIGTERM'])
+  } finally {
+    t.mock.restoreAll()
+    s.fake.server.closeAllConnections()
+    s.fake.server.close()
+  }
+})
+
+test('#607 a close that is quick leaves no timer to hold the process open', async (t) => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    onAbort(s, (res) => (pushAll(s.fake, STOPPED), json(res, 'true')))
+    const [set, clear] = [globalThis.setTimeout, globalThis.clearTimeout]
+    const waits = new Set<unknown>()
+    let made = 0
+    t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number, ...args: []) => {
+      const timer = set(fn, ms, ...args)
+      if (ms === 2_000) (waits.add(timer), made++)
+      return timer
+    }) as typeof setTimeout)
+    t.mock.method(globalThis, 'clearTimeout', ((timer?: NodeJS.Timeout) => (waits.delete(timer), clear(timer))) as typeof clearTimeout)
+    try {
+      await s.adapter.close('graceful')
+      assert.deepEqual({ made, left: waits.size }, { made: 2, left: 0 })
+    } finally {
+      t.mock.restoreAll()
+    }
+  })
+})
+
+test('#607 whatever goes wrong while the turn is being stopped, the server is stopped', async (t) => {
+  const s = await seat()
+  const real = globalThis.setTimeout
+  let broken = true
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number, ...args: []) => {
+    if (ms !== 2_000 || !broken) return real(fn, ms, ...args)
+    broken = false
+    throw new Error('no timer')
+  }) as typeof setTimeout)
+  try {
+    await assert.rejects(s.adapter.close('graceful'), /no timer/)
+    assert.deepEqual(s.child.signals, ['SIGTERM'])
+    await s.reading
+  } finally {
+    t.mock.restoreAll()
+    s.fake.server.closeAllConnections()
+    s.fake.server.close()
+  }
+})
+
+test('#607 a cancel still unanswered when a close is over fails then', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    onAbort(s, () => true)
+    const cancelling = s.adapter.cancel().catch(() => {})
+    await until('the cancel', () => aborts(s) === 1)
+    await s.adapter.close('abandoned')
+    const took = await timed(cancelling)
+    assert.ok(took < 500, `took ${took} ms more, and it had about 1,000 of its own left`)
+  })
+})
+
+test('#629 a turn seen to stop while a cancel is unanswered is not waited for again', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    onAbort(s, (res) => aborts(s) === 1 || json(res, 'true'))
+    const cancelling = s.adapter.cancel().catch(() => {})
+    await until('the cancel', () => aborts(s) === 1)
+    pushAll(s.fake, IDLE)
+    await settle()
+    const took = await timed(s.adapter.close('abandoned'))
+    assert.ok(took < PROMPT_MS, `took ${took} ms`)
+    assert.equal(aborts(s), 2)
+    await cancelling
+  })
+})
+
+test('#629 a prompt refused during a close leaves no turn to wait for', async () => {
+  await withSeat({}, async (s) => {
+    let refuse = (): void => {}
+    s.fake.hooks.onPost = (route, res) => {
+      if (route === 'abort') return json(res, 'true')
+      if (route === 'prompt_async') refuse = () => void json(res, '{}', 500)
+      return route === 'prompt_async'
+    }
+    const sent = s.adapter.send('one', SEND).catch(() => {})
+    await until('the prompt', () => s.fake.posted.some((p) => p.endsWith('/prompt_async')))
+    const closing = s.adapter.close('graceful')
+    await until('the abort', () => aborts(s) === 1)
+    await settle()
+    refuse()
+    const took = await timed(closing)
+    assert.ok(took < PROMPT_MS, `took ${took} ms`)
+    await sent
+  })
+})
+
+test('#629 the error an abort brings is news when a cancel asked for it', async () => {
+  await withSeat({}, async (s) => {
+    await s.adapter.send('one', SEND)
+    let answer = (): void => {}
+    onAbort(s, (res) => ((answer = () => void json(res, 'true')), true))
+    const cancelling = s.adapter.cancel()
+    await until('the abort', () => aborts(s) === 1)
+    pushAll(s.fake, STOPPED)
+    await settle()
+    const errors = s.seen.flatMap((e) => (e.type === 'error' ? [e.message] : []))
+    answer()
+    await cancelling
+    assert.deepEqual(errors, ['MessageAbortedError: Aborted'])
+  })
+})
+
+test('#607 the time a server has to start is the caller’s to set', async () => {
+  const child = fakeChild()
+  const start = OpenCodeApiAdapter.start({ cwd: '/tmp', role: 'implementer', readyMs: 50, spawnFn: (() => child) as unknown as SpawnFn })
+  await assert.rejects(start, /did not announce a port within 50ms/)
+})
+
+test('#597 a cancel gives the server 3 s to answer, and no more', async (t) => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    onAbort(s, () => true)
+    const clock = new AbortController()
+    const asked: number[] = []
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => (asked.push(ms), clock.signal))
+    let done = false
+    const cancelling = s.adapter.cancel().then(() => (done = true))
+    await until('the abort', () => aborts(s) === 1)
+    await settle()
+    assert.deepEqual({ asked, done }, { asked: [3_000], done: false })
+    clock.abort()
+    await cancelling
+    await settle()
+    assert.deepEqual(endings(s.seen, key), ['cancelled/assumed open'])
+    t.mock.restoreAll()
+  })
+})
+
+test('#607 a rotation that rolls back stops the replacement, mid-turn, and gives the original back', async () => {
+  const handoff = ['BRIEF', 'STATE', 'DECISIONS', 'EVIDENCE', 'FILES', 'DISAGREEMENT', 'NEXT'].map((h) => `## ${h}\n- none`).join('\n\n')
+  await withSeat({}, async (old) => {
+    await withSeat({}, async (replacement) => {
+      onAbort(replacement, (res) => {
+        pushAll(replacement.fake, STOPPED)
+        return json(res, 'true')
+      })
+      const result = await rotate({
+        old: old.adapter,
+        advisor: old.adapter,
+        reason: 'a test',
+        deps: {
+          root: tmpdir(),
+          checks: [],
+          startReplacement: async () => replacement.adapter,
+          exchange: async (session) => {
+            if (session !== replacement.adapter) return handoff
+            await session.send('prove it', SEND)
+            throw new Error('no answer')
+          },
+        },
+      })
+      await replacement.reading
+      assert.equal(result.status, 'rolled_back')
+      assert.deepEqual(
+        {
+          replacement: [replacement.adapter.state, aborts(replacement), replacement.child.signals, endings(replacement.seen, turnKeys(replacement.seen)[0])],
+          original: [old.adapter.state, aborts(old), old.child.signals],
+        },
+        { replacement: ['terminated', 1, ['SIGTERM'], []], original: ['running', 0, []] },
+      )
+      await old.adapter.send('carry on', SEND)
+    })
+  })
+})
+
 test('#597 an old turn’s tools do not keep the next turn from being found silent', async () => {
   await withSeat(GO_QUIET, async (s) => {
     await s.adapter.send('one', SEND)
@@ -2371,5 +2997,194 @@ test('#609 each command starts afresh: its reasoning is reported, and nothing gi
       { thinking: thinkingOf(s.seen, undefined).length, text: allText(s.seen), leaks: leaks(s.seen) },
       { thinking: 2, text: 'looks fine', leaks: false },
     )
+  })
+})
+
+// --- #612: what was said, in the snapshot --------------------------------------------------------
+
+type Parts = ReadonlyArray<readonly [type: string, ...deltas: string[]]>
+/** Prompt `n` answered in full, one message per step, as 1.18.27 sends it. */
+const stepsOf = (fake: Seat['fake'], n: number, steps: readonly Parts[]): unknown[] =>
+  answeredPrompt('ses_fake', { id: promptId(fake, n), text: 'one' }, steps)
+
+/** What the last turn's snapshot has of what was said. */
+async function textOf({ adapter }: Seat): Promise<Record<string, unknown>> {
+  const { assistantText, report, narrationOnly, textWithdrawn } = (await adapter.snapshot()).turns.at(-1)!
+  return Object.fromEntries(Object.entries({ assistantText, report, narrationOnly, textWithdrawn }).filter(([, v]) => v !== undefined))
+}
+
+const TOOL = ['tool'] as const
+for (const [what, steps, expected] of [
+  ['one part in many deltas', [[['text', 'I changed the par', 'ser and', ' its tests.']]], { assistantText: 'I changed the parser and its tests.', report: 'I changed the parser and its tests.' }],
+  ['two parts of one message', [[['text', 'One.'], ['text', 'Two.']]], { assistantText: 'One.\n\nTwo.', report: 'One.\n\nTwo.' }],
+  ['a remark, a tool, then the reply', [[['text', 'Reading it now.'], TOOL], [['text', 'DONE']]], { assistantText: 'Reading it now.\n\nDONE', report: 'DONE' }],
+  ['a last message that is only a tool', [[['text', 'The answer is 4.']], [TOOL]], { assistantText: 'The answer is 4.', report: 'The answer is 4.' }],
+  ['a last message of blank space', [[['text', 'The answer is 4.']], [['text', ' \n', '\n']]], { assistantText: 'The answer is 4.', report: 'The answer is 4.' }],
+  ['reasoning around the reply', [[['reasoning', 'Secret. '], ['text', 'Four.'], ['reasoning', 'More.']], [['reasoning', 'Last.']]], { assistantText: 'Four.', report: 'Four.' }],
+  ['nothing but reasoning and a tool', [[['reasoning', 'Secret. '], TOOL]], {}],
+] as Array<[string, Parts[], Record<string, string>]>) {
+  test(`#612 a snapshot has what was said: ${what}`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      pushAll(s.fake, stepsOf(s.fake, 0, steps))
+      await until('the end', () => endings(s.seen, key).length > 0)
+      assert.deepEqual(await textOf(s), expected)
+    })
+  })
+}
+
+test('#612 parts that stream in turns are each kept whole', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    const [a, b] = [at(0, 'prt_a'), at(0, 'prt_b')]
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0), partOpens(a, 'text'), partOpens(b, 'text'),
+      partAdds(a, 'fir'), partAdds(b, 'sec'), partAdds(a, 'st'), partAdds(b, 'ond'), finished(s.fake, 0), ...IDLE,
+    ])
+    await until('the end', () => endings(s.seen, key).length > 0)
+    assert.equal((await textOf(s))['report'], 'first\n\nsecond')
+  })
+})
+
+test('#612 the server’s own text of a finished part replaces what its deltas came to, and is not added to', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [
+      ...takenUp(s.fake, 0), partOpens(at(0), 'text'), partAdds(at(0), 'The anser'), partCloses(at(0), 'text', 'The answer.'),
+      partAdds(at(0), ' late'), finished(s.fake, 0), ...IDLE,
+    ])
+    await until('the end', () => endings(s.seen, key).length > 0)
+    assert.equal((await textOf(s))['report'], 'The answer.')
+  })
+})
+
+/** Room for a slow machine to deliver what the turn says before its deadline. */
+const SPEAKS_THEN_QUIET = { idleMs: 2_000, watchdogMs: 60_000 }
+const SPOKE = (s: Seat): unknown[] => [...takenUp(s.fake, 0), ...says(0, 'Half of ', 'it')]
+for (const [what, end] of [
+  ['is still running', async () => {}],
+  ['timed out', async (s: Seat, key: unknown) => until('the deadline', () => endings(s.seen, key).length > 0)],
+  ['was cancelled', async (s: Seat) => void (await s.adapter.cancel())],
+  ['failed', async (s: Seat, key: unknown) => {
+    pushAll(s.fake, [event('session.error', { error: { name: 'APIError', data: { message: 'no' } } }), ...IDLE])
+    await until('the end', () => endings(s.seen, key).length > 0)
+  }],
+  ['lost its stream', async (s: Seat, key: unknown) => {
+    s.fake.endStream()
+    await until('the end', () => endings(s.seen, key).length > 0)
+  }],
+  ['was abandoned', async (s: Seat) => s.adapter.close('abandoned')],
+] as Array<[string, (s: Seat, key: unknown) => Promise<unknown>]>) {
+  test(`#612 what a turn that ${what} had said is not its closing statement`, async () => {
+    await withSeat(what === 'timed out' ? SPEAKS_THEN_QUIET : {}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      pushAll(s.fake, SPOKE(s))
+      await settle()
+      await end(s, key)
+      assert.deepEqual(await textOf(s), { assistantText: 'Half of it', narrationOnly: 'unfinished' })
+    })
+  })
+}
+
+test('#612 a deadline that is withdrawn because the turn finished gives it its closing statement', async () => {
+  await withSeat(SPEAKS_THEN_QUIET, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, SPOKE(s))
+    await until('the deadline', () => endings(s.seen, key).length > 0)
+    assert.deepEqual(await textOf(s), { assistantText: 'Half of it', narrationOnly: 'unfinished' })
+    pushAll(s.fake, [...streamed(at(0, 'prt_b'), 'text', 'The rest.'), finished(s.fake, 0), ...IDLE])
+    await until('the revision', () => endings(s.seen, key).length > 2)
+    assert.deepEqual(await textOf(s), { assistantText: 'Half of it\n\nThe rest.', report: 'Half of it\n\nThe rest.' })
+  })
+})
+
+test('#612 a turn some of whose output was withheld claims no closing statement', async () => {
+  // What is missing may be the last thing it said, and the remark before it would stand in.
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, [...takenUp(s.fake, 0), ...says(0, 'Looking.'), partAdds(at(0, 'prt_untyped'), 'DONE'), finished(s.fake, 0), ...IDLE])
+    await until('the end', () => endings(s.seen, key).length > 0)
+    assert.deepEqual(await textOf(s), { assistantText: 'Looking.', narrationOnly: 'withheld' })
+  })
+})
+
+type Revision = [what: string, events: (s: Seat) => unknown[], expected: Record<string, unknown>, shown: string]
+const THE_ANSWER = { assistantText: 'The answer.', report: 'The answer.' }
+const JUST_FOUR = { assistantText: 'Four.', report: 'Four.' }
+const [a, b] = [at(0, 'prt_a'), at(0, 'prt_b')]
+const revisions: Revision[] = [
+  // Of something already said.
+  ['to nothing', (s) => [...takenUp(s.fake, 0), partOpens(a, 'text'), partAdds(a, 'Never mind.'), partCloses(a, 'text', '')], { textWithdrawn: true }, 'Never mind.'],
+  ['to nothing, twice', (s) => [...takenUp(s.fake, 0), partOpens(a, 'text'), partAdds(a, 'Never mind.'), partCloses(a, 'text', ''), partCloses(a, 'text', '')], { textWithdrawn: true }, 'Never mind.'],
+  ['to nothing, of what was nothing but space', (s) => [...takenUp(s.fake, 0), partOpens(a, 'text'), partAdds(a, ' \n'), partCloses(a, 'text', '')], {}, ' \n'],
+  ['to blank space', (s) => [...takenUp(s.fake, 0), partOpens(a, 'text'), partAdds(a, 'Never mind.'), partCloses(a, 'text', ' \n')], { textWithdrawn: true }, 'Never mind.'],
+  ['to nothing, of one part beside another', (s) => [...takenUp(s.fake, 0), ...says(0, 'Four.'), partOpens(b, 'text'), partAdds(b, 'Never mind.'), partCloses(b, 'text', '')], JUST_FOUR, 'Four.Never mind.'],
+  // Of something held, because nothing has yet said whose message it is in.
+  ['of held text', (s) => [partOpens(a, 'text'), partAdds(a, 'The an'), partAdds(a, 'ser'), partCloses(a, 'text', 'The answer.'), partAdds(a, ' late'), ...takenUp(s.fake, 0)], THE_ANSWER, 'The answer.'],
+  ['of held text, to nothing', (s) => [partOpens(a, 'text'), partAdds(a, 'Never mind.'), partCloses(a, 'text', ''), ...takenUp(s.fake, 0)], {}, ''],
+  ['of held text, with more of it after', (s) => [partOpens(a, 'text'), partAdds(a, 'The anser'), partCloses(a, 'text', 'The answer.'), ...takenUp(s.fake, 0), partAdds(a, ' later')], THE_ANSWER, 'The answer. later'],
+  // Of something held because nothing had said what it is, until this did.
+  ['that is the first to say it is text', (s) => [...takenUp(s.fake, 0), partAdds(a, 'The anser'), partCloses(a, 'text', 'The answer.')], THE_ANSWER, 'The answer.'],
+  // Of something known, but waiting behind what is not.
+  ['of text waiting behind another part', (s) => [...takenUp(s.fake, 0), partAdds(a, 'First.'), partOpens(b, 'text'), partAdds(b, 'Secnd'), partCloses(b, 'text', 'Second.'), partCloses(a, 'text', 'First.')], { assistantText: 'First.\n\nSecond.', report: 'First.\n\nSecond.' }, 'First.Second.'],
+  ['of text half said and half waiting', (s) => [...takenUp(s.fake, 0), partOpens(a, 'text'), partAdds(a, 'The an'), partAdds(b, 'hm'), partAdds(a, 'ser'), partCloses(a, 'text', 'The answer.'), partOpens(b, 'reasoning')], THE_ANSWER, 'The anser'],
+  // What must get through no more than it did.
+  ['of reasoning is not text', (s) => [...takenUp(s.fake, 0), partAdds(a, 'Secret'), partCloses(a, 'reasoning', 'Secret.'), ...says(0, 'Four.')], JUST_FOUR, 'Four.'],
+  ['of the prompt is not a reply', (s) => [...takenUp(s.fake, 0), partCloses({ ...a, messageID: promptId(s.fake, 0) }, 'text', 'one'), ...says(0, 'Four.')], JUST_FOUR, 'Four.'],
+  ['of a message never placed is withheld', (s) => [...takenUp(s.fake, 0), ...says(0, 'Four.'), partAdds({ ...b, messageID: 'msg_x' }, 'Secret'), partCloses({ ...b, messageID: 'msg_x' }, 'text', 'Secret.')], { assistantText: 'Four.', narrationOnly: 'withheld' }, 'Four.'],
+]
+for (const [what, events, expected, shown] of revisions) {
+  test(`#612 the server’s own text for a part: a revision ${what}`, async () => {
+    await withSeat({}, async (s) => {
+      const key = await s.adapter.send('one', SEND)
+      pushAll(s.fake, [...events(s), finished(s.fake, 0), ...IDLE])
+      await until('the end', () => endings(s.seen, key).length > 0)
+      assert.deepEqual(await textOf(s), expected)
+      assert.equal(s.seen.flatMap((e) => (e.type === 'message' ? [e.text] : [])).join(''), shown, 'what was streamed')
+    })
+  })
+}
+
+test('#612 a revision that comes after the turn has ended is to that turn', async () => {
+  await withSeat({}, async (s) => {
+    const key = await s.adapter.send('one', SEND)
+    pushAll(s.fake, answered(s.fake, 0, 'The anser'))
+    await until('the end', () => endings(s.seen, key).length > 0)
+    s.fake.push(partCloses(at(0), 'text', 'The answer.'))
+    await settle()
+    assert.deepEqual(await textOf(s), THE_ANSWER)
+  })
+})
+
+test('#612 text is the same wherever it was cut', { timeout: 60_000 }, async (t) => {
+  const samples = [
+    'Ran it:\n\n```ts\nconst a = 1\n\n  return `${a}`\n```\n\nPassed.',
+    '| a | b |\n|---|---|\n| 1 | `x|y` |\n\nThat is all.',
+    '- one\n  - two\n\n1. three\n   four',
+    '@seat impl-1:\nDo this.\n\n@role reviewer: Read it.\nFLAG: one thing',
+    '\n  lead \t and   trail\r\n\r\n end  \n',
+    'naïve café 👩‍💻 日本語 é ✓',
+  ]
+  await withSeat({}, async (s) => {
+    let n = 0
+    const say = async (deltas: string[]): Promise<void> => {
+      const key = await s.adapter.send('one', SEND)
+      // Never closed: the closing event has the whole text, and would hide what the deltas came to.
+      pushAll(s.fake, [...takenUp(s.fake, n), partOpens(at(n), 'text'), ...deltas.map((d) => partAdds(at(n), d)), finished(s.fake, n), ...IDLE])
+      n++
+      while (endings(s.seen, key).length === 0) await new Promise((r) => setImmediate(r))
+      const whole = deltas.join('')
+      assert.deepEqual(await textOf(s), { assistantText: whole, report: whole }, JSON.stringify(deltas))
+    }
+    // By UTF-16 unit, so an emoji is cut in half as well.
+    for (const text of samples) for (let i = 1; i < text.length; i++) await say([text.slice(0, i), text.slice(i)])
+    let seed = 612
+    const random = (): number => (seed = (seed * 48271) % 2147483647) / 2147483647
+    for (let round = 0; round < 60; round++) {
+      const text = samples[round % samples.length]!
+      const cuts = [0, ...Array.from({ length: 6 }, () => Math.floor(random() * text.length)), text.length].sort((a, b) => a - b)
+      await say(cuts.slice(1).map((c, i) => text.slice(cuts[i], c)).filter(Boolean))
+    }
+    t.diagnostic(`${n} turns`)
   })
 })
