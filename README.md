@@ -99,7 +99,7 @@ later releases render the same bytes.
 Node 24 or newer.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/miclip/conclave/v0.5.79/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/miclip/conclave/v0.5.80/scripts/install.sh | sh
 ```
 
 Clones the repository into `~/.local/share/conclave`, checks the newest tagged release out
