@@ -737,8 +737,12 @@ export class RunHandle {
    * a later, distinct pause object raised for the same `verdictOf` can carry the same
    * unexpired decision forward — otherwise a repeatedly firing watchdog `timed_out` would
    * re-ask the same judgement, which is what issue #49 is about.
+   *
+   * Per session, because `endSeq` restarts with each and a seat can hold several (#621). This is
+   * the current pause's; `#waitsOf` finds it again for a later pause about the same session.
    */
   #waitMemory = new Map<string, PauseWait>()
+  #waitsOf = new WeakMap<object, Map<string, PauseWait>>()
   /**
    * Forced resumes, recorded at the moment they are applied so the record can tell a force
    * that overrode a refusal from one that did not. See `ForceRecord`.
@@ -1182,8 +1186,11 @@ export class RunHandle {
    *
    * Widening `Decision` with a third variant would have done the same job and cost more: every
    * front end that switches on a decision would have to handle a case that is not one.
+   *
+   * @param stream what `verdictOf.endSeq` is a number in, by identity: one object per session. Not
+   * in the pause, because it only decides which earlier waits this one may inherit.
    */
-  pauseAt(pause: PauseRequest): Promise<Decision | undefined> {
+  pauseAt(pause: PauseRequest, stream: object = this): Promise<Decision | undefined> {
     // ENDED IS TERMINAL, and this is the line that makes it so.
     //
     // The loop is not stopped by `settle()`, only unblocked by it. `relay.stop()` can settle a
@@ -1214,6 +1221,8 @@ export class RunHandle {
     this.hold(PAUSE_HOLD)
     // A later pause for the same turn inherits an unexpired wait decision so the operator
     // is not asked again until their stated deadline. Different turns or expired waits do not.
+    this.#waitMemory = this.#waitsOf.get(stream) ?? new Map()
+    this.#waitsOf.set(stream, this.#waitMemory)
     if (full.verdictOf) {
       const stored = this.#waitMemory.get(this.#verdictKey(full.verdictOf))
       if (stored && stored.until > Date.now()) {

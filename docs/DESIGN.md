@@ -154,6 +154,11 @@ Rotation verifies **continuity, not health**: a check failing identically before
 is a reproduced state, and refusing over it would strand exactly the session that most
 needs replacing.
 
+**A seat outlives its sessions; a session's numbers do not.** Event numbers restart with each
+session, and turn keys may repeat. The seat's history joins every session it has held, for anyone
+reading back. Whatever asks a live question by number or key asks the session that said it: which
+verdict was withdrawn, whether a turn is still open, whether the operator already chose to wait.
+
 **Degradation is mechanical; the complaint is a claim.** Compaction is observable and
 already parsed. An implementer asking for a fresh session may be reporting exhaustion or
 reflexing, so the complaint is checked against the signal rather than believed or
