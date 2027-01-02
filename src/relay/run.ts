@@ -497,7 +497,8 @@ export interface RunPause {
   /**
    * Present on `turn_incomplete`: the `turn_end` this pause rests on. Adapters withdraw a
    * verdict BY SEQUENCE NUMBER, so this is what lets a later revision be matched to this
-   * pause exactly, rather than guessed at from timing.
+   * pause exactly, rather than guessed at from timing. The number is that session's own, and a
+   * replacement in the same seat starts again.
    */
   verdictOf?: { participant: string; endSeq: number } | undefined
   /**

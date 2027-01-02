@@ -67,6 +67,7 @@ test('#591 a second prompt joins the running turn, and the next turn is its own'
 
   assert.deepEqual(story(A), ['start one', 'message answer A', 'end completed'])
   assert.deepEqual(story(B), ['start three', 'message answer B', 'end completed'])
+  assert.deepEqual(seen.filter((e) => e.type === 'revision'), [], 'and nothing said of either was taken back')
   assert.deepEqual(
     (await session.snapshot()).turns.map((x) => [String(x.key), x.prompt, x.state, x.assistantText]),
     [

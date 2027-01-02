@@ -43,6 +43,7 @@ import { CodexPtyHookAdapter } from './codex.ts'
 import { installFakeClis } from './fakeCli.ts'
 import { MODEL_REFUSAL_ERROR, UNRELATED_400_ERROR } from '../transcript/modelRefusal.fixture.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { assertWithdraws } from '../testkit/withdrawals.ts'
 
 /**
  * The run directories the adapters this file boots make for themselves, contained.
@@ -168,8 +169,7 @@ test('codex: a deadline on a turn the transcript shows COMPLETE is superseded by
     assert.equal(first.verdict.outcome, 'timed_out', 'the clock reports what it sees, which is silence')
     assert.equal(first.transportOpen, true, 'and says the child was never seen to stop')
 
-    const revision = revisionsOf(events).find((r) => r.replaces.includes(first.seq))
-    assert.ok(revision, `the deadline verdict must be withdrawn: ${JSON.stringify(events.map((e) => e.type))}`)
+    const revision = assertWithdraws(events, first, 'the deadline verdict must be withdrawn')
     assert.equal(revision.reason, 'late_signal')
 
     const last = ends.at(-1)!
@@ -213,8 +213,7 @@ test('codex: a deadline on a turn whose task_complete carried an ERROR is supers
     assert.equal(first.verdict.outcome, 'timed_out')
     assert.equal(first.transportOpen, true)
 
-    const revision = revisionsOf(events).find((r) => r.replaces.includes(first.seq))
-    assert.ok(revision, 'the clock verdict must be withdrawn, not left standing beside the truth')
+    const revision = assertWithdraws(events, first, 'the clock verdict must be withdrawn')
     assert.equal(revision.reason, 'late_signal')
 
     const last = ends.at(-1)!
@@ -369,11 +368,7 @@ test('codex: EXTERNAL input ownership still recovers a turn the transcript prove
     assert.equal(first.verdict.confidence, 'uncertain')
     assert.equal(first.transportOpen, true)
 
-    const revision = revisionsOf(events).find((r) => r.replaces.includes(first.seq))
-    assert.ok(
-      revision,
-      `the degraded verdict must be withdrawn too: ${JSON.stringify(events.map((e) => e.type))}`,
-    )
+    const revision = assertWithdraws(events, first, 'the degraded verdict must be withdrawn')
     assert.equal(revision.reason, 'late_signal')
 
     const last = ends.at(-1)!

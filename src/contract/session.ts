@@ -71,7 +71,13 @@ export function guaranteesFor(ownership: InputOwnership): Guarantees {
 
 export interface EventBase {
   turnKey?: TurnKey | undefined
-  /** Adapter-local monotonic sequence. Not comparable across adapters. */
+  /**
+   * This event's place in its session's stream: strictly increasing in the order events are
+   * delivered, and never repeated. Gaps are allowed, and where it starts is the adapter's business.
+   *
+   * It means nothing outside that session. Another seat has its own, and so does the session that
+   * replaces this one in the same seat, so a reader holding both must not match across them.
+   */
   seq: number
   at: number
   /**
@@ -263,7 +269,7 @@ export interface TurnEndEvent extends EventBase {
 
 /**
  * Emitted when earlier events are no longer true: compaction rewrote history, or a
- * late signal contradicts an inference. `replaces` names the events being withdrawn.
+ * late signal contradicts an inference.
  *
  * The common case is a turn we called `timed_out` that a late `Stop` proves was
  * `completed` all along.
@@ -284,6 +290,14 @@ export interface RevisionEvent extends EventBase {
    * nine "compactions" in an afternoon were nine of these, and none of them happened.
    */
   reason: 'compaction' | 'rewrite' | 'late_signal' | 'resync'
+  /**
+   * The `seq` of each event withdrawn. Every one was delivered earlier on this same stream, and
+   * names that event alone.
+   *
+   * It can be empty: nothing was withdrawn, or what was had never been delivered. A transcript
+   * rewrite withdraws only what was read from the transcript. An ending it leaves without evidence
+   * is withdrawn by a `late_signal` of its own.
+   */
   replaces: number[]
   supersededBy?: AgentEvent | undefined
   provenance: Provenance[]
@@ -306,6 +320,12 @@ export type AgentEvent =
   | TurnEndEvent
   | RevisionEvent
   | AdapterErrorEvent
+
+/** Distributive, so that each member of the union keeps its own fields. */
+type WithoutSeq<E> = E extends unknown ? Omit<E, 'seq'> : never
+
+/** An event that has not been put on a stream, and so has no number. */
+export type UnnumberedEvent = WithoutSeq<AgentEvent>
 
 /**
  * Whether this event is evidence that the CHILD produced something.
@@ -332,7 +352,7 @@ export type AgentEvent =
  * rather than evidence for one. None of the four distinguishes a child that is working from one
  * that has never said a word, and each can be emitted while the child is hung.
  */
-export function isChildOutput(e: AgentEvent): boolean {
+export function isChildOutput(e: AgentEvent | UnnumberedEvent): boolean {
   if (e.replay) return false
   switch (e.type) {
     case 'message':

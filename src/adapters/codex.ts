@@ -30,10 +30,11 @@
 
 import { TurnTools } from './claude.ts'
 import { sendHookTimeoutDiagnostic } from './sendHookTimeout.ts'
+import { StreamNumbering } from './streamNumbering.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord } from '../contract/session.ts'
+import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord, UnnumberedEvent } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
 import { SEND_TURN_IN_FLIGHT } from '../outcomes/activeTurn.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
@@ -51,7 +52,7 @@ import { composerHasCursor, frameOpen, screenLines } from './codexComposer.ts'
 import { CODEX_PERMISSION_ENCODING, InputQueue } from '../process/input.ts'
 import { describeListenerFailure, HookReceiver } from '../hooks/receiver.ts'
 import type { HookDelivery } from '../hooks/journal.ts'
-import { TranscriptSessionView } from '../transcript/reconcile.ts'
+import { TranscriptSessionView, type ViewEvent } from '../transcript/reconcile.ts'
 import { findRollout, isForeignRollout } from '../transcript/codexRollout.ts'
 import { REVIEW_ENDED, TASK_COMPLETE_ERROR } from '../transcript/parse.ts'
 import { AsyncQueue } from './asyncQueue.ts'
@@ -90,6 +91,8 @@ interface TurnState {
   tracker: TurnVerdictTracker
   /** Seq of the last `turn_end` emitted, so a revision can withdraw it by number. */
   endSeq: number | undefined
+  /** A `turn_end` stands for it, or is being held (#447), when it has no number yet. */
+  ended: boolean
   assistantText: string | undefined
   /** Tool calls started and not seen to finish, so the idle clock can tell blocked from stopped. */
   tools: TurnTools
@@ -488,7 +491,7 @@ export class CodexPtyHookAdapter implements AgentSession {
    */
   #foreignRollout: string | undefined
   #locating: Promise<void> | undefined
-  #seq = 0
+  readonly #numbering = new StreamNumbering()
   #interactive = false
   #closed = false
   #closeMode: 'graceful' | 'abandoned' | undefined
@@ -614,7 +617,6 @@ export class CodexPtyHookAdapter implements AgentSession {
         type: 'error',
         message: describeListenerFailure(f),
         fatal: false,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       }),
@@ -624,7 +626,6 @@ export class CodexPtyHookAdapter implements AgentSession {
         type: 'error',
         message: `replayed hook delivery ${d.deliveryId} (${d.event}); ignored`,
         fatal: false,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       }),
@@ -740,10 +741,6 @@ export class CodexPtyHookAdapter implements AgentSession {
     return false
   }
 
-  #next(): number {
-    return ++this.#seq
-  }
-
   /**
    * Tail the transcript while a turn is in flight, so its events exist while they matter.
    *
@@ -771,7 +768,8 @@ export class CodexPtyHookAdapter implements AgentSession {
     this.#polling = (async () => {
       try {
         await this.#locateTranscript()
-        for (const e of (await this.#view?.poll()) ?? []) {
+        const view = this.#view
+        for (const e of view ? await view.poll() : []) {
           // CONTENT ONLY. The view also derives `turn_start` and `turn_end` from the
           // transcript, and those are the hooks' job: `Stop` proves completion, a parsed
           // `stop_reason` merely suggests it. Emitting both put two lifecycle events in one
@@ -782,7 +780,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           // Until this poller existed the view's events were never emitted at all, so the
           // duplication had nowhere to show up.
           if (e.type === 'turn_start' || e.type === 'turn_end') continue
-          this.#emit(e)
+          this.#emit(e, view!)
         }
         // After the loop, so what the review said is out before it is over.
         for (const ended of this.#endedReviews()) this.#settleFromRecord(ended.turn, ended.record)
@@ -806,7 +804,11 @@ export class CodexPtyHookAdapter implements AgentSession {
     this.#tailTimer = undefined
   }
 
-  #emit(e: AgentEvent): void {
+  /** Put an event on the stream, and say what number it was given there. */
+  #emit(e: UnnumberedEvent): number
+  /** One that `view` derived, numbered by it. */
+  #emit(e: ViewEvent, view: TranscriptSessionView): number
+  #emit(e: UnnumberedEvent | ViewEvent, view?: TranscriptSessionView): number {
     // The child SPOKE, as opposed to the turn merely existing. `isChildOutput` owns which events
     // count and why -- it is the contract's answer rather than this adapter's, because #82's
     // launch diagnosis asks the same question of the same events.
@@ -860,7 +862,9 @@ export class CodexPtyHookAdapter implements AgentSession {
         this.#producedBeforeTurn = true
       }
     }
-    this.#events.push(e)
+    const numbered = view ? this.#numbering.fromView(view, e as ViewEvent) : this.#numbering.own(e)
+    this.#events.push(numbered)
+    return numbered.seq
   }
 
   /**
@@ -922,7 +926,7 @@ export class CodexPtyHookAdapter implements AgentSession {
         // is what the relay matches a command on. The rollout has both, and so does `snapshot()`.
         const known = this.#turns.get(String(key))
         if (known) {
-          if (known.endSeq === undefined) known.tracker.observeHook('UserPromptSubmit', d.payload)
+          if (!known.ended) known.tracker.observeHook('UserPromptSubmit', d.payload)
           if (known.prompts.includes(prompt)) return
           known.prompts.push(prompt)
           // It may be ours: a raw command, or the send behind one, that landed in the turn an
@@ -945,6 +949,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           startedAt: Date.now(),
           tracker,
           endSeq: undefined,
+          ended: false,
           assistantText: undefined,
           tools: new TurnTools(),
           // The turn's own absolute budget, when the caller asked for one (#193). Per turn, so
@@ -984,7 +989,6 @@ export class CodexPtyHookAdapter implements AgentSession {
           type: 'turn_start',
           prompt: turn.prompt,
           turnKey: key,
-          seq: this.#next(),
           at: turn.startedAt,
           provisional: false,
           ...(unsolicited ? { unsolicited: true } : {}),
@@ -1001,7 +1005,6 @@ export class CodexPtyHookAdapter implements AgentSession {
           tool: String(d.payload['tool_name'] ?? 'unknown'),
           input: d.payload['tool_input'],
           turnKey: turn?.key,
-          seq: this.#next(),
           at: Date.now(),
           provisional: false,
         })
@@ -1322,19 +1325,18 @@ export class CodexPtyHookAdapter implements AgentSession {
           },
           ...(update.verdict?.provenance ?? []),
         ],
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       })
       turn.endSeq = undefined
+      turn.ended = false
       if (this.#openEnding === turn) this.#openEnding = undefined
     }
 
     if (!update.verdict) return
 
-    const seq = this.#next()
-    turn.endSeq = seq
-    const end: TurnEndEvent = {
+    turn.ended = true
+    const end: Omit<TurnEndEvent, 'seq'> = {
       type: 'turn_end',
       verdict: update.verdict,
       synthesized,
@@ -1346,7 +1348,6 @@ export class CodexPtyHookAdapter implements AgentSession {
       // `TurnEndEvent.transportOpen`.
       ...(this.#openTurnKey === String(turn.key) ? { transportOpen: true } : {}),
       turnKey: turn.key,
-      seq,
       at: Date.now(),
       provisional: false,
     }
@@ -1355,7 +1356,7 @@ export class CodexPtyHookAdapter implements AgentSession {
       // Not when another turn is open: a review can be read as over after the next prompt was
       // taken, and that turn still needs its tail (#586).
       if (this.#openTurnKey === undefined || this.#openTurnKey === String(turn.key)) this.#stopTailing()
-      this.#emit(end)
+      turn.endSeq = this.#emit(end)
     }
     if (!drain) {
       announce()
@@ -1619,7 +1620,6 @@ export class CodexPtyHookAdapter implements AgentSession {
         type: 'error',
         message: `child exited unexpectedly (${reason})`,
         fatal: true,
-        seq: this.#next(),
         at: Date.now(),
         provisional: false,
       })
@@ -1858,7 +1858,6 @@ export class CodexPtyHookAdapter implements AgentSession {
         `#174: the child accepted a corrupted prompt (${bad.mismatch.shape}, ${bad.mismatch.lostBytes} of ` +
         `${bad.mismatch.sentBytes} bytes lost). Cancelling turn ${bad.turnKey} and sending the message once more.`,
       fatal: false,
-      seq: this.#next(),
       at: Date.now(),
       provisional: false,
     })

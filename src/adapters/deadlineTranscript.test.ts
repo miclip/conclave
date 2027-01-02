@@ -46,6 +46,7 @@ import type { AgentEvent, AgentSession, TurnEndEvent } from '../contract/session
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { installFakeClis } from './fakeCli.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { assertWithdraws } from '../testkit/withdrawals.ts'
 
 /**
  * The run directories the adapters this file boots make for themselves, contained.
@@ -176,10 +177,7 @@ test('claude: a deadline on a turn the transcript shows FINISHED is superseded b
 
     // Withdrawn by number, through the ordinary late-signal path -- the same road a late `Stop`
     // takes, because it is the same fact arriving by a different route.
-    const revision = events.find((e) => e.type === 'revision' && e.replaces.includes(first.seq)) as
-      | Extract<AgentEvent, { type: 'revision' }>
-      | undefined
-    assert.ok(revision, `the deadline verdict must be withdrawn: ${JSON.stringify(events.map((e) => e.type))}`)
+    const revision = assertWithdraws(events, first, 'the deadline verdict must be withdrawn')
     assert.equal(revision.reason, 'late_signal')
 
     const last = ends.at(-1)!
@@ -300,13 +298,7 @@ test('claude: EXTERNAL input ownership still recovers a turn the transcript prov
     assert.equal(first.verdict.confidence, 'uncertain')
     assert.equal(first.transportOpen, true)
 
-    const revision = events.find((e) => e.type === 'revision' && e.replaces.includes(first.seq)) as
-      | Extract<AgentEvent, { type: 'revision' }>
-      | undefined
-    assert.ok(
-      revision,
-      `the degraded verdict must be withdrawn too: ${JSON.stringify(events.map((e) => e.type))}`,
-    )
+    const revision = assertWithdraws(events, first, 'the degraded verdict must be withdrawn')
     assert.equal(revision.reason, 'late_signal')
 
     const last = ends.at(-1)!

@@ -96,7 +96,7 @@ export interface Task {
   readonly id: string
   /** Admission order. An identity and an audit key, **not** a scheduling priority. */
   readonly seq: number
-  /** The advisor turn (`TurnEndEvent.seq`) whose reply produced this task. */
+  /** The `seq` of the advisor's `turn_end` whose reply produced this task. A label, not a count of turns. */
   readonly origin: number
   /** The prose the seat will receive, notes already split off. */
   readonly instruction: string

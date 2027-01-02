@@ -82,9 +82,9 @@ export const CITED: Record<string, string> = {
   // The two spellings of a compaction revision, pinned because a doc comment on
   // `withdrawReason` rests on the difference between them: only one withdraws anything. Cited by
   // line because the claim is about these exact two emissions, not about `Tracker` in general.
-  'src/transcript/reconcile.ts:595': "reason: fresh > 0 ? 'compaction' : 'rewrite',",
-  'src/transcript/reconcile.ts:596': 'replaces: replaced,',
-  'src/transcript/reconcile.ts:681': 'replaces: [],',
+  'src/transcript/reconcile.ts:605': "reason: fresh > 0 ? 'compaction' : 'rewrite',",
+  'src/transcript/reconcile.ts:606': 'replaces: replaced,',
+  'src/transcript/reconcile.ts:693': 'replaces: [],',
   // The two per-command flag helpers are gone (#81), and with them the four citations that
   // pinned their bodies and the one that pinned `value.startsWith('--')` -- the line recording
   // why the console could not be passed `--model x` through `--implementer-args`. Deleted
@@ -168,7 +168,7 @@ export const CITED: Record<string, string> = {
   // The pause is amended IN PLACE while it is held. #101's report read a repeated status as a
   // second pause replaying the first one's samples; this is the line that says it cannot be
   // one, because there is only ever the one object.
-  'src/relay/run.ts:1279': 'this.#pause.superseded = info',
+  'src/relay/run.ts:1280': 'this.#pause.superseded = info',
   'src/relay/subagents.ts:113': 'export function worktreePaths',
   'src/repl/session.ts:291-303': 'turnWatchdogMs?: number | undefined',
   // The console's liveness seam, cited by the relay's own copy of it (#101). Two front-ends
@@ -236,8 +236,8 @@ export const CITED: Record<string, string> = {
     "    return halted ?? this.#acknowledge(impl, (await impl.session.snapshot()).compactionGeneration)",
   'src/relay/relay.ts:9869':
     'const rotated = await this.#considerRotation(seat, report.prose, handle)',
-  'src/adapters/codex.ts:1119-1131': 'this.#view = new TranscriptSessionView({',
-  'src/adapters/claude.ts:1751-1755': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/codex.ts:1122-1134': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/claude.ts:1755-1759': 'this.#view = new TranscriptSessionView({',
   'src/relay/relay.ts:2849':
     'const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }',
   'src/relay/report.ts:330-340': 'const snap = await p.session.snapshot()',
@@ -250,7 +250,7 @@ export const CITED: Record<string, string> = {
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:412': 'export async function rotate(',
-  'src/adapters/claude.ts:2512': "#state: SessionState = 'running'",
+  'src/adapters/claude.ts:2509': "#state: SessionState = 'running'",
   'src/adapters/codex.ts:1633': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:80': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1850': 'snap.turns.map(',

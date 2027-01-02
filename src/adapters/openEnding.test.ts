@@ -7,14 +7,17 @@
  */
 
 import { strict as assert } from 'node:assert'
-import { appendFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { AgentEvent } from '../contract/session.ts'
 import { activeTurn } from '../outcomes/activeTurn.ts'
+import { TurnVerdictTracker } from '../outcomes/tracker.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { assertWithdraws, selectedBy, streamOf } from '../testkit/withdrawals.ts'
 import { TranscriptSessionView } from '../transcript/reconcile.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
+import { CLOSING_DRAIN_MS } from './closingDrain.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { event, MAIN, until } from './codexByHand.fixture.ts'
 import { installFakeClis } from './fakeCli.ts'
@@ -72,11 +75,14 @@ async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded =
       hookPid: 1,
     })
   }
-  /** Endings and withdrawals of the turn under test, in order. */
+  /** Endings of the turn under test, and every withdrawal with all that it selects, in order. */
   const endings = () => {
     const ends = seen.filter((e) => e.type === 'turn_end' && String(e.turnKey) === TURN)
     return seen.flatMap((e) => {
-      if (e.type === 'revision') return [`withdraws ${ends.findIndex((x) => e.replaces.includes(x.seq))}`]
+      if (e.type === 'revision') {
+        const selected = selectedBy(seen, e).flat()
+        return [`withdraws ${selected.map((x) => (ends.includes(x) ? ends.indexOf(x) : streamOf([x])[0])).join(' and ')}`]
+      }
       return e.type === 'turn_end' && String(e.turnKey) === TURN
         ? [`${e.verdict.outcome}${e.transportOpen ? ' open' : ''}`]
         : []
@@ -89,9 +95,53 @@ async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded =
   return { session, seen, reading, hook, endings, details, transcript }
 }
 
+const row = (record: Record<string, unknown>): string => JSON.stringify({ isSidechain: false, ...record }) + '\n'
+
+/** What each transcript holds for a turn opening, for something said in it, and for its end. */
+const RECORD: Record<Agent, { prompt: (turn: string, text: string) => string; said: (text: string, over?: boolean) => string; end: (turn: string) => string }> = {
+  claude: {
+    // Worded as the hook words it, which is how Claude's record is matched to its turn.
+    prompt: (turn, content) => row({ type: 'user', promptId: turn, message: { role: 'user', content } }),
+    said: (text, over = false) =>
+      row({ type: 'assistant', message: { content: [{ type: 'text', text }], stop_reason: over ? 'end_turn' : null } }),
+    // The `stop_reason` of the last thing said is the end.
+    end: () => '',
+  },
+  codex: {
+    prompt: (turn, message) => event({ type: 'task_started', turn_id: turn }) + event({ type: 'user_message', message }),
+    said: (message) => event({ type: 'agent_message', message }),
+    end: (turn) => event({ type: 'task_complete', turn_id: turn }),
+  },
+}
+
+/** Messages, in order. Each carries the blank line that parts it from the one before. */
+const spoken = (events: readonly AgentEvent[]): string[] =>
+  events.flatMap((e) => (e.type === 'message' ? [e.text.trim()] : []))
+
+/** Those not numbered above the one delivered before them. */
+const outOfOrder = (events: readonly AgentEvent[]): string[] =>
+  streamOf(events).filter((_, i) => i > 0 && events[i]!.seq <= events[i - 1]!.seq)
+
+/** The history replaced by one that differs in its first prompt, as a compaction leaves it. */
+function rewrite(transcript: string): void {
+  const before = readFileSync(transcript, 'utf8')
+  const after = before.replace('say it', 'a summary')
+  assert.notEqual(after, before, 'precondition: the prefix changed')
+  writeFileSync(transcript, after)
+}
+
 /** A turn the silence clock has given up on, with the transport still open. */
-async function deadline(t: TestContext, agent: Agent, { asking = false, ...over }: { recorded?: boolean; asking?: boolean } = {}) {
+async function deadline(t: TestContext, agent: Agent, { asking = false, said, ...over }: { recorded?: boolean; asking?: boolean; said?: string[]; budgetMs?: number } = {}) {
   const b = await boot(t, agent, { idleMs: 700, ...over })
+  // Something read from the transcript, which a withdrawal of the ending could take with it.
+  said ??= over.recorded === false ? [] : ['on it']
+  // Codex's transcript opens its turn in `boot`.
+  if (said.length > 0 && agent === 'claude') appendFileSync(b.transcript, RECORD.claude.prompt(TURN, 'say it'))
+  // One at a time, or what is read together is one message.
+  for (const text of said) {
+    appendFileSync(b.transcript, RECORD[agent].said(text))
+    await until(text, () => spoken(b.seen).includes(text))
+  }
   if (asking) b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
   // Typed and not submitted, so Claude's terminal is showing something when the clock fires. Not
   // Codex's, which quotes no terminal: its close would submit this with the `/quit` it types.
@@ -182,6 +232,110 @@ for (const agent of ['claude', 'codex'] as const) {
     assert.deepEqual(endings(), REPLACED)
   })
 
+  test(`#596 ${agent}: one numbering covers the stream, so a withdrawal names only the ending`, async (t) => {
+    const { session, seen, reading, endings } = await deadline(t, agent, { said: ['on it'] })
+    assert.deepEqual(spoken(seen), ['on it'], 'precondition: the transcript was read before the ending')
+    await session.close('graceful')
+    await reading
+    assert.deepEqual(endings(), REPLACED)
+
+    assert.deepEqual(outOfOrder(seen), [], streamOf(seen).join(' | '))
+  })
+
+  test(`#596 ${agent}: a rewritten transcript withdraws the messages read from it and nothing else`, async (t) => {
+    const { seen, hook, transcript } = await boot(t, agent)
+    const { prompt, said, end } = RECORD[agent]
+    const ends = () => seen.filter((e) => e.type === 'turn_end').length
+    if (agent === 'claude') appendFileSync(transcript, prompt(TURN, 'say it'))
+    appendFileSync(transcript, said('first'))
+    await until('the first message', () => spoken(seen).includes('first'))
+    hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+    // `Stop` comes before the closing message is written, so the ending is held while it is read.
+    hook('Stop', TURN, { last_assistant_message: 'second' })
+    const stopped = Date.now()
+    appendFileSync(transcript, said('second', true) + end(TURN))
+    await until('the ending', () => ends() > 0)
+    assert.ok(Date.now() - stopped < CLOSING_DRAIN_MS, 'precondition: the message released it, and not the bound')
+    hook('UserPromptSubmit', 'turn-2', { prompt: 'and then' })
+    appendFileSync(transcript, prompt('turn-2', 'and then') + said('third'))
+    await until('the third message', () => spoken(seen).includes('third'))
+    assert.deepEqual(
+      seen.map((e) => e.type),
+      ['turn_start', 'message', 'permission_requested', 'message', 'turn_end', 'turn_start', 'message'],
+      'precondition: the two sources alternate',
+    )
+
+    rewrite(transcript)
+    await until('the history again', () => spoken(seen).length >= 5)
+    const at = seen.findIndex((e) => e.type === 'revision')
+    const revision = seen[at]
+    assert.ok(revision?.type === 'revision')
+    const before = seen.slice(0, at)
+    assert.deepEqual(
+      {
+        outOfOrder: outOfOrder(seen),
+        // The list itself: a number nobody was given is as wrong as somebody else's.
+        replaces: revision.replaces,
+        selects: streamOf(before.filter((e) => revision.replaces.includes(e.seq))),
+      },
+      {
+        outOfOrder: [],
+        replaces: before.flatMap((e) => (e.type === 'message' ? [e.seq] : [])),
+        selects: streamOf(before.filter((e) => e.type === 'message')),
+      },
+      streamOf(seen).join(' | '),
+    )
+  })
+
+  test(`#596 ${agent}: a rewritten transcript does not reopen a turn that is over`, async (t) => {
+    const { session, seen, transcript } = await deadline(t, agent, { said: ['one', 'two', 'three'], budgetMs: 300 })
+    // The deadline reads the transcript too. A rewrite under that read is one `cancel()` never sees.
+    await sleep(500)
+    rewrite(transcript)
+    await session.cancel()
+    await until('the rewrite', () => seen.some((e) => e.type === 'revision' && e.reason === 'rewrite'))
+    const last = seen.findLastIndex((e) => e.type === 'turn_end')
+    assert.ok(seen.findIndex((e) => e.type === 'revision' && e.reason === 'rewrite') > last, 'precondition: it came after the ending')
+    assert.equal(activeTurn(seen.slice(0, last + 1)), undefined, 'precondition: the turn was over')
+    assert.equal(activeTurn(seen), undefined, streamOf(seen).join(' | '))
+  })
+
+  test(`#596 ${agent}: a prompt delivered again while its ending is held is not evidence`, async (t) => {
+    const { seen, hook, transcript } = await boot(t, agent)
+    await until('the turn', () => seen.length > 0)
+    const { mock } = t.mock.method(TurnVerdictTracker.prototype, 'observeHook')
+    hook('Stop', TURN, { last_assistant_message: 'done' })
+    hook('UserPromptSubmit', TURN, { prompt: 'say it' })
+    assert.ok(!seen.some((e) => e.type === 'turn_end'), 'precondition: the ending is held, and has no number')
+    assert.deepEqual(mock.calls.map((c) => c.arguments[0]), ['Stop'])
+    const { prompt, said, end } = RECORD[agent]
+    appendFileSync(transcript, (agent === 'claude' ? prompt(TURN, 'say it') : '') + said('done', true) + end(TURN))
+    await until('the ending', () => seen.some((e) => e.type === 'turn_end'))
+    assert.deepEqual(seen.map((e) => `${e.seq} ${e.type}`), ['1 turn_start', '2 message', '3 turn_end'])
+  })
+
+  test(`#596 ${agent}: a prompt delivered again is evidence once its ending is withdrawn for nothing`, async (t) => {
+    const { seen, hook, endings, transcript } = await boot(t, agent, { idleMs: 700 })
+    const { prompt, said, end } = RECORD[agent]
+    const opening = agent === 'claude' ? prompt(TURN, 'say it') : readFileSync(transcript, 'utf8')
+    // A tool still running holds this turn's own silence clock. With no `Stop` either, its ending
+    // rests on the transcript alone, which each later turn's deadline reads again.
+    hook('PreToolUse', TURN, { tool_name: 'Bash', tool_use_id: 'call-1' })
+    writeFileSync(transcript, opening + said('done', true) + end(TURN))
+    hook('UserPromptSubmit', 'turn-2', { prompt: 'and then' })
+    await until('the ending', () => endings().length > 0)
+    writeFileSync(transcript, opening)
+    hook('UserPromptSubmit', 'turn-3', { prompt: 'and last' })
+    const ending = seen.find((e) => e.type === 'turn_end' && String(e.turnKey) === TURN)!
+    await until('the withdrawal', () => seen.some((e) => e.type === 'revision' && e.replaces.includes(ending.seq)))
+    assert.equal(assertWithdraws(seen, ending, 'the ending').reason, 'late_signal')
+    assert.deepEqual(endings().filter((x) => !x.startsWith('withdraws')), ['completed'], 'precondition: nothing took its place')
+
+    const { mock } = t.mock.method(TurnVerdictTracker.prototype, 'observeHook')
+    hook('UserPromptSubmit', TURN, { prompt: 'say it' })
+    assert.deepEqual(mock.calls.map((c) => c.arguments[0]), ['UserPromptSubmit'])
+  })
+
   test(`#592 ${agent}: it is left alone once the next turn has opened`, async (t) => {
     const { session, reading, hook, endings } = await deadline(t, agent)
     hook('UserPromptSubmit', 'turn-2', { prompt: 'and then' })
@@ -202,10 +356,40 @@ test('#592 claude: what the terminal showed at a deadline is not repeated on a l
   assert.deepEqual(details().map((ds) => ds.some((d) => d.startsWith('terminal showed'))), [true, false, false])
 })
 
+// Codex binds one transcript for the life of the session.
+test('#596 claude: a read that lands after its transcript was replaced is numbered as that transcript', async (t) => {
+  const { seen, hook, transcript } = await boot(t, 'claude')
+  const { prompt, said } = RECORD.claude
+  appendFileSync(transcript, prompt(TURN, 'say it') + said('old'))
+  await until('the first message', () => spoken(seen).includes('old'))
+
+  let parked = false
+  let release!: () => void
+  const released = new Promise<void>((r) => { release = r })
+  const poll = TranscriptSessionView.prototype.poll
+  t.mock.method(TranscriptSessionView.prototype, 'poll', async function (this: TranscriptSessionView) {
+    const events = await poll.call(this)
+    if (!parked && events.some((e) => e.type === 'revision')) {
+      parked = true
+      await released
+    }
+    return events
+  })
+  rewrite(transcript)
+  await until('the read of the old one', () => parked)
+  const next = join(tempDir(t, 'orch-open-ending'), 'next.jsonl')
+  writeFileSync(next, prompt(TURN, 'say it') + said('new'))
+  hook('SessionStart', TURN, { transcript_path: next })
+  release()
+  await until('the new one', () => spoken(seen).includes('new'))
+  const old = seen.find((e) => e.type === 'message')!
+  assert.deepEqual(seen.flatMap((e) => (e.type === 'revision' ? [e.replaces] : [])), [[old.seq]], streamOf(seen).join(' | '))
+  assert.deepEqual(outOfOrder(seen), [])
+})
+
 // --- A denial whose turn ends in the transcript and nowhere else (#599) -------------------
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const row = (record: Record<string, unknown>): string => JSON.stringify({ isSidechain: false, ...record }) + '\n'
 
 const FOR_TOOL_USE = '[Request interrupted by user for tool use]'
 
@@ -224,7 +408,7 @@ const DENIED_TURN =
   row({ type: 'user', promptId: TURN, message: { role: 'user', content: 'say it' } }) +
   row({
     type: 'assistant',
-    message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } }], stop_reason: 'tool_use' },
+    message: { content: [{ type: 'text', text: 'on it' }, { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } }], stop_reason: 'tool_use' },
   }) +
   row({
     type: 'user',
@@ -246,7 +430,16 @@ type Booted = Awaited<ReturnType<typeof boot>>
 /** A denied turn with nothing written yet about how it ended. */
 async function denied(t: TestContext, agent: Agent, over: { budgetMs?: number; lateMs?: number } = {}) {
   const b = await boot(t, agent, over)
+  // Two things read from the transcript. The view also numbers a `turn_start` of its own, so the
+  // second is its third, as the ending is the adapter's: what a second counter would confuse (#596).
+  const read = () => b.seen.filter((e) => e.type === 'tool_use' || e.type === 'message').length
   if (agent === 'claude') appendFileSync(b.transcript, DENIED_TURN)
+  else {
+    appendFileSync(b.transcript, RECORD.codex.said('on it'))
+    await until('the first to be read', () => read() === 1)
+    appendFileSync(b.transcript, RECORD.codex.said('nearly'))
+  }
+  await until('both to be read', () => read() === 2)
   b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
   const refusing = b.session.decidePermission('deny')
   let done = false

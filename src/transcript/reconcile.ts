@@ -45,6 +45,16 @@ function canonicalJson(value: unknown): string {
   )
 }
 
+/**
+ * An event as a view hands it over, numbered by that view.
+ *
+ * `endsHistory` is set on the revision for a full rewrite, which withdraws everything the view had
+ * said and starts again. The view will never name a number lower than that revision's own again,
+ * so whoever is translating its numbers can let go of them there. It travels with the event because
+ * the view is ahead of its reader: two rewrites can be banked before either is delivered (#596).
+ */
+export type ViewEvent = AgentEvent & { endsHistory?: true }
+
 interface EmittedTurn {
   seqs: number[]
   textLength: number
@@ -333,7 +343,7 @@ export class TranscriptSessionView {
    * Drained destructively by `poll()`, which is what keeps delivery exactly-once across any
    * number of readers: the first to ask takes them, and everybody else gets what arrived after.
    */
-  #undelivered: AgentEvent[] = []
+  #undelivered: ViewEvent[] = []
 
   /** Callers currently attached to `#inflight`. */
   #attached = new Set<Waiter>()
@@ -466,7 +476,7 @@ export class TranscriptSessionView {
    * operation do not each get a copy of its events, because a record announced twice is a turn
    * the relay believes happened twice.
    */
-  #drain(): AgentEvent[] {
+  #drain(): ViewEvent[] {
     if (this.#undelivered.length === 0) return []
     const events = this.#undelivered
     this.#undelivered = []
@@ -483,7 +493,7 @@ export class TranscriptSessionView {
    * Rejects with `TranscriptReadAbandoned` if the read outlives its lease. That is a non-answer
    * and not an empty poll: callers must not read it as "nothing changed".
    */
-  async poll(): Promise<AgentEvent[]> {
+  async poll(): Promise<ViewEvent[]> {
     // Deliver before reading. Events reach `#undelivered` because a read committed them while
     // the caller that would have taken them was already gone, and until they are handed to
     // somebody they exist nowhere else -- `#emitFor` is a watermark and will not produce them
@@ -509,7 +519,7 @@ export class TranscriptSessionView {
    * that overruns here is simply a slow read whose records nobody else has, and discarding them
    * would mean asking the same filesystem for them again.
    */
-  async #pollAdmitted(): Promise<AgentEvent[]> {
+  async #pollAdmitted(): Promise<ViewEvent[]> {
     const res = await this.#tail.poll()
     // This read has an answer, whether or not that answer contains any records. Stamped before
     // the branches below so every one of them counts, including the `appended.length === 0`
@@ -519,7 +529,7 @@ export class TranscriptSessionView {
     // was given, and this view gives it none: a read it cannot cancel is a read it should have
     // the value of.
     this.#lastReadAt = Date.now()
-    const events: AgentEvent[] = []
+    const events: ViewEvent[] = []
 
     if (res.rewritten) {
       const all = res.all ?? []
@@ -594,6 +604,8 @@ export class TranscriptSessionView {
         // churn look like a seat losing its context, all the way through to rotation.
         reason: fresh > 0 ? 'compaction' : 'rewrite',
         replaces: replaced,
+        // `#emitted` was cleared above, and it is the only place a `replaces` is drawn from.
+        endsHistory: true,
         provenance,
         seq: this.#next(),
         at: this.#builtAt,

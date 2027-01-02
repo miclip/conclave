@@ -83,7 +83,7 @@ export interface BoundaryMeta {
   taskId: string
   /** `Task.seq` — admission order, an audit key rather than a priority. */
   seq: number
-  /** `Task.origin` — the advisor turn whose reply produced this task. */
+  /** `Task.origin` — the `seq` of the `turn_end` whose reply produced this task, not a turn count. */
   advisorTurn: number
   /**
    * How the turn that produced this work ended, already resolved through supersession.
