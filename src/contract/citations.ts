@@ -95,14 +95,14 @@ export const CITED: Record<string, string> = {
   //
   // The three below moved twice over, once for #81 and once for #80's integration work in the
   // same file, and are pinned against the merged tree rather than against either side of it.
-  'bin/conclave.ts:1517': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
-  'bin/conclave.ts:2659-2661': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
-  'bin/conclave.ts:2768': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms })',
+  'bin/conclave.ts:1520': '{ ...s.status, alive: s.alive, abandoned: s.abandoned }',
+  'bin/conclave.ts:2663-2665': "    const relay = await Relay.start({\n      registry,\n      cwd: process.cwd(),",
+  'bin/conclave.ts:2772': 'runReport(relay, { goal, outcome, startedAt: runStartedAt, build, checkTimeoutMs: checkTimeout?.ms })',
   // One flag for every implementer seat, which is the RUN-WIDE half of the launch args. The
   // per-seat half is no longer missing (#77): it rides inside each `--implementers` entry and
   // is appended after this, so a seat's own spelling wins. This citation still pins what it
   // always pinned -- the flag that applies to all of them.
-  'bin/conclave.ts:2429-2432': "...extraArgs(flag('implementer-args', ''))",
+  'bin/conclave.ts:2433-2436': "...extraArgs(flag('implementer-args', ''))",
   'src/config/project.ts:445-448': 'export function launchArgsFor',
   'src/registry/roles.ts:15': 'export type RoleId = string',
   // The relay.ts citations below moved together when `launch` was added to RelayParticipant
@@ -199,7 +199,7 @@ export const CITED: Record<string, string> = {
   // Live-claim section in docs/NOTES.md: #156's premise and the unverified-generation guards.
   // These citations assert current fact in a section marked `## LIVE:`, so they are checked even
   // though the rest of docs/** is frozen design record.
-  'src/adapters/claude.ts:3168-3181': 'containedFallback: true,',
+  'src/adapters/claude.ts:3184-3197': 'containedFallback: true,',
   'src/adapters/codex.ts:2103-2117': 'containedFallback: true,',
   'src/rotation/rotate.ts:482':
     'const generation = snap.containedFallback ? UNKNOWN_GENERATION : snap.compactionGeneration',
@@ -237,7 +237,7 @@ export const CITED: Record<string, string> = {
   'src/relay/relay.ts:9893':
     'const rotated = await this.#considerRotation(seat, report.prose, handle)',
   'src/adapters/codex.ts:1099-1111': 'this.#view = new TranscriptSessionView({',
-  'src/adapters/claude.ts:1755-1759': 'this.#view = new TranscriptSessionView({',
+  'src/adapters/claude.ts:1773-1777': 'this.#view = new TranscriptSessionView({',
   'src/relay/relay.ts:2865':
     'const p: RelayParticipant = { id: spec.id, agent: spec.agent, rank, role: spec.role, launch, session, events: [], baselineGeneration: 0, degradationCursor: 0 }',
   'src/relay/report.ts:330-340': 'const snap = await p.session.snapshot()',
@@ -250,7 +250,7 @@ export const CITED: Record<string, string> = {
   // #397's test composes the hook-mode event as this line does, to count `kimi:` in it.
   'src/adapters/kimi.ts:255': '`kimi: hook mode unavailable (${err instanceof Error ? err.message : String(err)}); `',
   'src/rotation/rotate.ts:410': 'export async function rotate(',
-  'src/adapters/claude.ts:2509': "#state: SessionState = 'running'",
+  'src/adapters/claude.ts:2527': "#state: SessionState = 'running'",
   'src/adapters/codex.ts:1613': "#state: SessionState = 'running'",
   'src/rotation/handoff.ts:80': 'compactionGeneration: CompactionGeneration',
   'src/workspace/sessionRecord.ts:1850': 'snap.turns.map(',

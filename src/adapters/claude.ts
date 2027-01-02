@@ -29,7 +29,7 @@ import { sendHookTimeoutDiagnostic } from './sendHookTimeout.ts'
 import { StreamNumbering } from './streamNumbering.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord, UnnumberedEvent } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
 import { SEND_TURN_IN_FLIGHT } from '../outcomes/activeTurn.ts'
@@ -42,6 +42,7 @@ import { ClosingDrain, closingRecordLanded } from './closingDrain.ts'
 // The same function the run record reads, rather than a second parse of the same argv: what the
 // diagnosis names must be what the report says this seat was launched with.
 import { modelFromArgs } from '../registry/launch.ts'
+import { claudeDirs } from '../deployment/claudeConfigDir.ts'
 import { sanitizedCopy } from '../process/childenv.ts'
 import { plainScreen, PtyProcess, type ExitInfo } from '../process/pty.ts'
 import { exitStatusPhrase, lastShowed, terminalTail } from './bootDiagnostics.ts'
@@ -1020,7 +1021,10 @@ export function bootFailureMessage(state: {
   exit?: ExitInfo | undefined
   /** SessionStart had arrived (#508). Meaningful only when dead. */
   ready?: boolean | undefined
+  /** Where this child keeps folder trust, as `claudeDirs` names it (#617). */
+  configFile?: string | undefined
 }): string {
+  const configFile = state.configFile ?? '~/.claude.json'
   const tail = terminalTail(state.screen)
   if (state.ready && !state.alive) {
     // NOT `conclave config check`. SessionStart arrived, so the registration worked; naming it
@@ -1047,14 +1051,14 @@ export function bootFailureMessage(state: {
       `it (sent ${state.trust.keys.map((k) => (k === '\r' ? 'Enter' : k)).join(' then ')}), but ` +
       'the session still never reported SessionStart, so the acceptance did not take. Run ' +
       `\`claude\` in that directory once and accept it by hand, or set projects["${state.cwd}"]` +
-      '.hasTrustDialogAccepted to true in ~/.claude.json. ' +
+      `.hasTrustDialogAccepted to true in ${configFile}. ` +
       notATest
     )
   }
   if (folderTrustDialogVisible(state.screen)) {
     const remedy =
       'run `claude` in that directory once and accept, or set ' +
-      `projects["${state.cwd}"].hasTrustDialogAccepted to true in ~/.claude.json. ${notATest}`
+      `projects["${state.cwd}"].hasTrustDialogAccepted to true in ${configFile}. ${notATest}`
     // Nothing was typed, and saying so is the point. The signature requires the menu it is about
     // to press a key on -- `1. Yes, ... trust this folder` and `2. No` -- precisely so that an
     // unfamiliar screen produces this message instead of a keystroke of unknown meaning.
@@ -1100,7 +1104,7 @@ export function bootFailureMessage(state: {
     'claude started and stayed alive but never reported SessionStart, so the run has no ' +
     'turn-completion signal. This is NOT necessarily a registration problem -- if `conclave ' +
     'config check` reports healthy, believe it and look at the CLI\'s own first-run state ' +
-    'instead: an install with no ~/.claude.json comes up in onboarding and never reaches ' +
+    `instead: an install with no ${configFile} comes up in onboarding and never reaches ` +
     'SessionStart. Running `claude -p "say OK"` once initialises it. Raise the window with ' +
     `--ready-timeout SECONDS if the seat is merely slow.${showed}`
   )
@@ -1147,6 +1151,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
   #opts: ClaudeAdapterOptions
   #folderTrust: FolderTrustAcceptance | undefined
   #notices: string[] = []
+  /** Where this seat keeps folder trust, for `bootFailureMessage` to name. */
+  #configFile: string | undefined
   /**
    * What boot's interactive-terminal wait found and how long it was given (#511). `undefined`
    * until boot reaches that wait. Kept only to word the notice and the refusal: `acceptsInput`
@@ -1298,6 +1304,16 @@ export class ClaudePtyHookAdapter implements AgentSession {
     // is kept on purpose, as margin for a cold CI runner on a fresh install (#271 came from one),
     // and not because a healthy seat comes anywhere near it.
     const deadline = Date.now() + (this.#opts.readyTimeoutMs ?? 60_000)
+    // Before anything is created or spawned, and from the environment the child will be given: a
+    // directory Claude could not use, or would only half use, is refused here (#617).
+    //
+    // ONE OBJECT, checked here and launched with below. Built again after the waits between, it could
+    // name a directory nothing had looked at.
+    const env = sanitizedCopy(process.env as Record<string, string>)
+    const dirs = claudeDirs(env, this.#opts.cwd, this.#opts.args)
+    this.#configFile = dirs.configFile
+    if (dirs.split !== undefined) this.#notices.push(dirs.split)
+
     const runDir = mkdtempSync(join(tmpdir(), 'orch-claude-'))
     this.#runDir = runDir
 
@@ -1371,15 +1387,13 @@ export class ClaudePtyHookAdapter implements AgentSession {
     const settingsPath = join(runDir, 'settings.json')
     writeFileSync(settingsPath, JSON.stringify(this.#hookSettings(), null, 2))
 
-    const env = sanitizedCopy(process.env as Record<string, string>, {
-      extra: {
-        ORCH_HOOK_URL: url,
-        ORCH_HOOK_ATTEMPT_JOURNAL: join(runDir, 'attempts.ndjson'),
-        // Recorded on the instance so the diagnostic can name it (#41).
-        ORCH_HOOK_TIMEOUT_MS: '5000',
-        // The seat registers its own hooks; the project's stand aside for it. See above.
-        [PINNED_HOOKS_VAR]: this.agent,
-      },
+    Object.assign(env, {
+      ORCH_HOOK_URL: url,
+      ORCH_HOOK_ATTEMPT_JOURNAL: join(runDir, 'attempts.ndjson'),
+      // Recorded on the instance so the diagnostic can name it (#41).
+      ORCH_HOOK_TIMEOUT_MS: '5000',
+      // The seat registers its own hooks; the project's stand aside for it. See above.
+      [PINNED_HOOKS_VAR]: this.agent,
     })
 
     this.#pty = await PtyProcess.spawn({
@@ -1491,6 +1505,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
       trust: this.#folderTrust,
       exit: this.#pty?.exitInfo,
       ready: this.#ready,
+      configFile: this.#configFile,
     })
   }
 
@@ -1753,7 +1768,10 @@ export class ClaudePtyHookAdapter implements AgentSession {
     switch (d.event) {
       case 'SessionStart': {
         this.#sessionId = d.sessionId ?? ''
-        this.#transcriptPath = d.payload.transcript_path
+        // Relative when `CLAUDE_CONFIG_DIR` is relative in user settings, and then relative to the
+        // CHILD's directory. Opened as it came, it named a file under conclave's own (#617).
+        const reported = d.payload.transcript_path
+        this.#transcriptPath = reported && !isAbsolute(reported) ? join(this.#opts.cwd, reported) : reported
         if (this.#transcriptPath) {
           this.#view = new TranscriptSessionView({
             path: this.#transcriptPath,

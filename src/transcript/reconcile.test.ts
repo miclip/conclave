@@ -20,9 +20,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { claudeDirs } from '../deployment/claudeConfigDir.ts'
 import { codexHome, codexHomeProblem } from '../deployment/codexHome.ts'
 import { isChildOutput } from '../contract/session.ts'
 import { suiteTempDir, tempDir } from '../testkit/tempDir.ts'
@@ -66,7 +66,7 @@ function findRealClaudeTranscript(): string | undefined {
   // resolving the moment the directory is renamed -- and this test then silently skips
   // rather than failing. Derive it instead: every non-alphanumeric character becomes `-`.
   const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, '-')
-  const dir = join(homedir(), '.claude', 'projects', slug)
+  const dir = join(claudeDirs().configDir, 'projects', slug)
   if (!existsSync(dir)) return undefined
   const files = readdirSync(dir)
     .filter((f) => f.endsWith('.jsonl'))
