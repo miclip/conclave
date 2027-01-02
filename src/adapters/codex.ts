@@ -55,6 +55,7 @@ import { findRollout, isForeignRollout } from '../transcript/codexRollout.ts'
 import { REVIEW_ENDED, TASK_COMPLETE_ERROR } from '../transcript/parse.ts'
 import { AsyncQueue } from './asyncQueue.ts'
 import { BoundedSingleFlight, type Abandonment } from './boundedReconcile.ts'
+import { LATE_EVIDENCE_MS, watchForEnding } from './lateEvidence.ts'
 import {
   CorruptedPromptError,
   describePromptMismatch,
@@ -170,6 +171,13 @@ export interface CodexAdapterOptions {
    * merely slow, which turns a recoverable corruption into a refusal.
    */
   promptRecoveryMs?: number | undefined
+  /**
+   * Overrides `LATE_EVIDENCE_MS`, how long a refused turn is watched for the record that ends it.
+   *
+   * Not for production use. Short of the relay's wait for a busy seat, a record the seat is being
+   * held for is never read.
+   */
+  lateEvidenceMs?: number | undefined
   /**
    * How long a turn may run in total before the watchdog calls it uncertain.
    *
@@ -1211,8 +1219,9 @@ export class CodexPtyHookAdapter implements AgentSession {
    *   SessionEnd      the session is over, so no turn in it is running
    *   child exit      the strongest form of the same statement
    *   cancel()        ESC typed and the input queue drained -- a completed cancellation
-   *   the transcript  recording an ending: when something reconciles, and live for a `/review`,
-   *                   which raises no `Stop` (`#endedReviews`)
+   *   the transcript  recording an ending: when something reconciles, as a refused permission
+   *                   does until it is read, and live for a `/review`, which raises no `Stop`
+   *                   (`#endedReviews`)
    *
    * A deadline expiring closes none of them, which is the whole point.
    *
@@ -1224,13 +1233,13 @@ export class CodexPtyHookAdapter implements AgentSession {
    * decision that turns on the child actually having stopped -- the #174 retry is the one that
    * does -- reads `TurnState.childClosure` instead, which only the child's own signals set. On
    * Claude that is now reachable: the child writes `[Request interrupted by user]` into its
-   * transcript, and `#recoverForRetry` reads it (#225). It reaches `childClosure` and nothing
-   * else, so this rule is unchanged.
+   * transcript, and `#recoverForRetry` reads it (#225).
    *
-   * The consequence is deliberate and worth stating: a turn whose `Stop` is LOST stays open here
-   * until something cancels it, and sends to that seat are refused meanwhile. That is the same
-   * answer `Relay#awaitSendable` already gives a busy seat -- cancel it and close it rather than
-   * send into it -- and the recovery is the same call, so the state is escapable.
+   * The consequence is deliberate and worth stating: a turn whose `Stop` is LOST, or whose refusal
+   * is never recorded, stays open here until something cancels it, and sends to that seat are
+   * refused meanwhile. That is the same answer `Relay#awaitSendable` already gives a busy seat --
+   * cancel it and close it rather than send into it -- and the recovery is the same call, so the
+   * state is escapable.
    */
   #openTurnKey: string | undefined
 
@@ -1577,6 +1586,8 @@ export class CodexPtyHookAdapter implements AgentSession {
       record.state === 'unknown_abnormal_end'
     ) {
       this.#closeTransport(String(turn.key))
+      // And it is about this turn by name, which is what a #174 retry needs.
+      turn.childClosure ??= `the transcript records how it ended (${record.state})`
     }
     if (record.assistantText) turn.assistantText = record.assistantText
     this.#apply(turn, turn.tracker.resetTranscript(state), true)
@@ -1951,7 +1962,7 @@ export class CodexPtyHookAdapter implements AgentSession {
     // The child writes turn_aborted asynchronously, so poll rather than reconcile once.
     // Until it lands the verdict rests on our own ESC record (`assumed`); once it does,
     // the transcript upgrades it to `proven`. A single fixed sleep raced the write.
-    await this.#awaitTranscriptEvidence(turn, this.#cancelEvidenceBudgetMs)
+    await this.#awaitTranscriptEvidence(() => turn.childClosure !== undefined, this.#cancelEvidenceBudgetMs)
     return turn.key
   }
 
@@ -2024,17 +2035,34 @@ export class CodexPtyHookAdapter implements AgentSession {
     }
     // A denial ends the turn via turn_aborted; an allow lets it continue to Stop, which
     // arrives through the hook channel and needs no transcript polling.
-    if (decision === 'deny') {
-      const turnToWatch = turn
-      if (turnToWatch) await this.#awaitTranscriptEvidence(turnToWatch, this.#cancelEvidenceBudgetMs)
+    if (decision === 'deny' && turn) {
+      const over = (): boolean => this.#refusalOver(turn)
+      await this.#awaitTranscriptEvidence(over, this.#cancelEvidenceBudgetMs)
+      // Given up on, and not over: a record that lands later still has to free the seat (#599).
+      // With none at all it stays shut until `cancel()`, because our keystroke is not evidence
+      // that the child stopped and a send into a running turn is #117.
+      void watchForEnding({
+        over,
+        look: () => this.#reconcileFromTranscript(),
+        firstMs: this.#cancelEvidencePollMs,
+        windowMs: this.#opts.lateEvidenceMs ?? LATE_EVIDENCE_MS,
+      })
     }
   }
 
+  /** Nothing is left to find out about a refused turn: it ended, or the session is closing. */
+  #refusalOver(turn: TurnState): boolean {
+    return this.#openTurnKey !== String(turn.key) || this.#closeMode !== undefined
+  }
+
   /**
-   * Reconcile repeatedly until this turn's verdict stops resting on our own bookkeeping,
-   * or the budget runs out. Codex records `turn_aborted` after the fact, so the evidence
-   * that upgrades a verdict from `assumed` to `proven` simply is not there yet when the
-   * keystroke returns.
+   * Reconcile repeatedly until the child has said how the turn ended, or the budget runs out.
+   * Codex records `turn_aborted` after the fact, so the evidence simply is not there yet when
+   * the keystroke returns.
+   *
+   * `over` is asked, and not the verdict's confidence: a cancellation starts at `assumed`, but a
+   * refusal is `inferred` from our own keystroke, so confidence ended that wait on its first pass
+   * whether or not anything had been written (#599).
    *
    * ## It stops when the view says it cannot read
    *
@@ -2045,9 +2073,11 @@ export class CodexPtyHookAdapter implements AgentSession {
    * instead, on the first poll interval, and the verdict stays where the ESC left it -- which is
    * the same answer the budget expiring would have given, fifteen seconds sooner.
    *
-   * What it does NOT do is get the verdict upgraded later on its own. Nothing else calls a
+   * What it does NOT do is get a CANCELLATION's verdict upgraded later. Nothing else calls a
    * reconcile between here and `close()`: the tailer emits events, it does not re-adjudicate a
-   * turn that has already settled. So a cancellation that met a wedge stays `assumed` --
+   * turn that has already settled. (A refusal is watched for longer, because its seat cannot be
+   * sent to until the record is read; `cancel()` has already freed this one.) So a cancellation
+   * that met a wedge stays `assumed` --
    * "we typed ESC" -- until the close path reads the file and finds the `turn_aborted` that was
    * there all along, and the record survives to be found because the read that met the wedge
    * consumes it exactly once, whenever it lands. `wedgedTranscriptRead.test.ts` pins both ends of that: the `assumed` verdict while
@@ -2089,19 +2119,11 @@ export class CodexPtyHookAdapter implements AgentSession {
     return this.#opts.cancelEvidencePollMs ?? CANCEL_EVIDENCE_POLL_MS
   }
 
-  async #awaitTranscriptEvidence(turn: TurnState, budgetMs: number): Promise<void> {
+  async #awaitTranscriptEvidence(over: () => boolean, budgetMs: number): Promise<void> {
     const deadline = Date.now() + budgetMs
-    while (Date.now() < deadline) {
+    while (!over() && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.#cancelEvidencePollMs))
       await this.#reconcileFromTranscript()
-      const v = turn.tracker.verdict
-      if (v && v.confidence !== 'assumed') {
-        // The transcript, not our keystroke: the child wrote down how this turn finished, which
-        // is the only Codex evidence a #174 retry can act on. `assumed` is the ESC record and
-        // says nothing about whether the child stopped.
-        turn.childClosure ??= `the transcript records how it ended (${v.outcome}, ${v.confidence})`
-        return
-      }
       // The view has an outstanding read it has given up on and will not duplicate, so every
       // further iteration is refused on arrival and the evidence this is waiting for cannot
       // reach it. Spending the rest of the budget here is the parked wait in a different

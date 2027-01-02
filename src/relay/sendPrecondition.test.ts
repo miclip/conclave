@@ -221,6 +221,47 @@ class TurnSession implements AgentSession {
     })
   }
 
+  /** A permission denied in the OPEN turn, before anything says the turn is over (#599). */
+  refuseOpenTurn(): void {
+    if (!this.#open) throw new Error(`${this.sessionId} has no open turn to refuse`)
+    this.#refusedAs = ++this.#seq
+    this.#emit(this.#refusal(this.#open, this.#refusedAs, true))
+  }
+
+  /** The child's own record that the refused turn stopped: the ending is replaced, once. */
+  recordRefusedTurnOver(): void {
+    const key = this.#open
+    if (!key || this.#refusedAs === undefined) throw new Error(`${this.sessionId} has no refused turn`)
+    this.#open = undefined
+    this.#emit({
+      type: 'revision',
+      reason: 'late_signal',
+      replaces: [this.#refusedAs],
+      provenance: [],
+      seq: ++this.#seq,
+      at: Date.now(),
+      provisional: false,
+    })
+    this.#emit(this.#refusal(key, ++this.#seq, false))
+  }
+  #refusedAs: number | undefined
+  #refusal(key: TurnKey, seq: number, open: boolean): AgentEvent {
+    return {
+      type: 'turn_end',
+      verdict: {
+        outcome: 'permission_refused',
+        confidence: 'inferred',
+        provenance: [{ source: 'orchestrator', detail: 'denied' }],
+      },
+      synthesized: true,
+      ...(open ? { transportOpen: true } : {}),
+      turnKey: key,
+      seq,
+      at: Date.now(),
+      provisional: false,
+    }
+  }
+
   /** A tool call inside the open turn, so a refusal can say what the child is doing. */
   useTool(tool: string): void {
     this.#emit({ type: 'tool_use', tool, input: {}, seq: ++this.#seq, at: Date.now(), provisional: false })
@@ -787,3 +828,35 @@ test('#597 a real OpenCode seat whose abort is never answered ends the run peer_
     await relay.stop()
   }
 })
+
+for (const recorded of [true, false]) {
+  const how = recorded ? 'is sent to once the child records it over' : 'whose end is never recorded ends the run peer_busy'
+  test(`#599 a seat whose turn was refused a permission ${how}`, async (t) => {
+    // The relay learns of both from events alone, so the adapter's replacement ending is the only
+    // thing that can let the waiting send go.
+    const repo = tempRepo(t)
+    const impl = new TurnSession('implementer', 'impl-1', [...IMPL_REPLIES])
+    impl.childPid = 4242
+    impl.onSend = (_message, index) => {
+      impl.holdFrom = index === 1 ? 1 : undefined
+      if (index === 1) setTimeout(() => impl.refuseOpenTurn(), 50).unref()
+    }
+    const advisor = new TurnSession('advisor', 'advisor-1', [...ADVISOR_REPLIES])
+    const relay = await twoParty(repo, impl, advisor, { sendPreconditionMs: recorded ? 10_000 : 400 })
+    try {
+      const run = relay.start('Keep the work moving.')
+      const pause = await run.untilPause()
+      assert.match(pause?.detail ?? '', /permission_refused/, 'the refusal reaches the operator first')
+      if (recorded) setTimeout(() => impl.recordRefusedTurnOver(), 700).unref()
+      await run.continue()
+      const outcome = await run.result()
+
+      assert.equal(impl.sentWhileBusy, 0, 'nothing may be sent before the turn is known to be over')
+      assert.equal(outcome.reason, recorded ? 'done' : 'peer_busy', JSON.stringify(outcome))
+      assert.equal(impl.cancelled, recorded ? 0 : 1, 'only a seat still shut at the bound is cancelled')
+      assert.ok(preconditionNotes(relay).length > 0, 'and the relay did have to wait')
+    } finally {
+      await relay.stop()
+    }
+  })
+}

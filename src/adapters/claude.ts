@@ -13,8 +13,9 @@
  *                having sent ESC -- hence confidence `assumed`, and hence input mediation
  *                being a product-level guarantee rather than a convenience. The child does
  *                record an interruption in its TRANSCRIPT (`[Request interrupted by user]`),
- *                which `#recoverForRetry` reads for the one decision that needs the child's
- *                own word (#225). That evidence is deliberately not fed to the classifier;
+ *                read for the two decisions that need the child's own word: whether a
+ *                corrupted prompt may be sent again (#225), and whether a turn whose
+ *                permission was refused is over (#599). That evidence is deliberately not fed to the classifier;
  *                see `outcomes/precedence.test.ts` for what would change if it were.
  *   loss         a lost `Stop` must not become `process_exited` on shutdown. Before
  *                finalising anything, the transcript is reconciled: an assistant entry
@@ -23,6 +24,7 @@
  */
 
 import { hookTimeoutSeconds } from './hookTimeout.ts'
+import { LATE_EVIDENCE_MS, watchForEnding } from './lateEvidence.ts'
 import { sendHookTimeoutDiagnostic } from './sendHookTimeout.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -257,7 +259,7 @@ interface TurnState {
    * How the CHILD said this turn ended, if it has said so at all.
    *
    * Undefined until something the child produced closes the turn: its own `Stop`, a
-   * `SessionEnd`, the process exiting, or -- on Codex -- the transcript recording how the turn
+   * `SessionEnd`, the process exiting, or the transcript recording how THIS turn
    * finished. Conclave typing ESC does NOT set it, and that distinction is the whole reason
    * the field exists: `cancel()` closes the transport and mints a `cancelled` verdict from our
    * own record of the keystroke at `assumed` confidence, so a turn that was cancelled looks
@@ -287,7 +289,8 @@ export interface KnownTurn {
 /**
  * Fold what the adapter knows into what the transcript says.
  *
- * Claude Code writes no per-turn id into its transcript, so correspondence is positional.
+ * Correspondence is positional. (Current transcripts do name a turn, by `promptId`; only the
+ * reading of an interruption uses it.)
  * Hook-derived verdicts outrank transcript inference -- `Stop` PROVES completion, the
  * transcript only suggests it -- and a turn the adapter knows about beyond what the
  * transcript has recorded is appended rather than dropped, or a consumer folding `events()`
@@ -327,6 +330,9 @@ export function mergeKnownTurns(
   return turns
 }
 
+/** The first look for a refusal's record, which was on disk within 190 ms in each of three runs. */
+const REFUSAL_FIRST_LOOK_MS = 250
+
 export interface ClaudeAdapterOptions {
   cwd: string
   role: Role
@@ -338,6 +344,13 @@ export interface ClaudeAdapterOptions {
    * merely slow, which turns a recoverable corruption into a refusal.
    */
   promptRecoveryMs?: number | undefined
+  /**
+   * Overrides `LATE_EVIDENCE_MS`, how long a refused turn is watched for the record that ends it.
+   *
+   * Not for production use. Short of the relay's wait for a busy seat, a record the seat is being
+   * held for is never read.
+   */
+  lateEvidenceMs?: number | undefined
   inputOwnership?: InputOwnership | undefined
   /** Extra CLI args, e.g. ['--permission-mode', 'default']. */
   args?: string[] | undefined
@@ -1685,10 +1698,12 @@ export class ClaudePtyHookAdapter implements AgentSession {
    *   SessionEnd      the session is over, so no turn in it is running
    *   child exit      the strongest form of the same statement
    *   cancel()        ESC typed and the input queue drained -- a completed cancellation
+   *   the transcript  recording an ending, when something reconciles; and recording that a turn
+   *                   whose permission was refused was interrupted (`#watchRefusal`)
    *
    * A deadline expiring closes none of them, which is the whole point.
    *
-   * Three of those four are the CHILD's account and the fourth is ours. A completed
+   * All but one of those are the CHILD's account, and `cancel()` is ours. A completed
    * cancellation is the right rule for THIS question -- may a new send start? -- because a
    * cancelled seat is one an operator has taken back, and refusing forever after an unanswered
    * ESC would leave the seat unusable. It is not evidence that the child stopped: no Claude Code
@@ -1696,13 +1711,13 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * decision that turns on the child actually having stopped -- the #174 retry is the one that
    * does -- reads `TurnState.childClosure` instead, which only the child's own signals set. On
    * Claude that is now reachable: the child writes `[Request interrupted by user]` into its
-   * transcript, and `#recoverForRetry` reads it (#225). It reaches `childClosure` and nothing
-   * else, so this rule is unchanged.
+   * transcript, and `#recoverForRetry` reads it (#225).
    *
-   * The consequence is deliberate and worth stating: a turn whose `Stop` is LOST stays open here
-   * until something cancels it, and sends to that seat are refused meanwhile. That is the same
-   * answer `Relay#awaitSendable` already gives a busy seat -- cancel it and close it rather than
-   * send into it -- and the recovery is the same call, so the state is escapable.
+   * The consequence is deliberate and worth stating: a turn whose `Stop` is LOST, or whose refusal
+   * is never recorded, stays open here until something cancels it, and sends to that seat are
+   * refused meanwhile. That is the same answer `Relay#awaitSendable` already gives a busy seat --
+   * cancel it and close it rather than send into it -- and the recovery is the same call, so the
+   * state is escapable.
    */
   #openTurnKey: string | undefined
 
@@ -2276,7 +2291,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
   /**
    * This turn's own transcript record as last read, or `undefined` if it has not been written.
    *
-   * Claude Code puts no turn id in its transcript, so it is the newest record, and two things
+   * Matched without the transcript's `promptId`, so it is the newest record, and two things
    * must hold for that to be this turn's rather than the previous one's, which is already
    * complete and would end the drain at once. The prompt must match, which rules out history
    * from a resumed session; and it must not be the record ANOTHER turn's ending was announced
@@ -2443,8 +2458,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
       // the source of truth here: parseClaude concatenates every text block in the turn,
       // which is the running narration a reader following along actually sees. The Stop
       // hook's last_assistant_message is only the final paragraph, and is kept as a
-      // fallback for when the transcript cannot be read. Claude Code writes no per-turn
-      // id, so correspondence is positional.
+      // fallback for when the transcript cannot be read. Correspondence
+      // is positional.
       const narration = snap.turns[i]?.assistantText
       if (narration) turn.assistantText = narration
 
@@ -2753,10 +2768,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
       // unwinnable on a Claude seat: the retry existed and could never be taken, so every
       // corrupted prompt was terminal for the run. That is the whole of #225.
       //
-      // It does record the interruption in the TRANSCRIPT, and the parser now reads it. So this
-      // asks the weaker and sufficient question: does the child's own record still show a turn in
-      // progress? An empty answer is not evidence -- a transcript that cannot be read says
-      // nothing -- so only a positive reading counts.
+      // It does record the interruption in the TRANSCRIPT, naming the turn. Only that counts: a
+      // transcript that cannot be read, or has not got as far as this turn, says nothing (#599).
       await this.#interruptionRecorded(malformed)
     }
     if (!malformed.childClosure) {
@@ -2935,21 +2948,17 @@ export class ClaudePtyHookAdapter implements AgentSession {
   }
 
   /**
-   * Set `childClosure` if the child's transcript now shows this turn is not running (#225).
+   * Set `childClosure` if the child's transcript records that THIS turn was interrupted (#225).
    *
-   * Deliberately does NOT try to match the transcript's turn to `bad.turnKey`. Claude Code has
-   * no per-turn id in the transcript -- `prompt_id` arrives only through hooks -- so a match
-   * would rest on an index the parser assigns and the adapter overwrites. The question that can
-   * be answered from the file alone is the one that matters here: is the child mid-turn? We
-   * typed ESC at the only open turn, so a record with nothing in progress is the child saying it
-   * stopped.
+   * Matched by name: the record carries the same prompt id the hooks key a turn by. This used to
+   * ask only whether anything in the file was still running, which a transcript that had not
+   * reached the turn yet answered as well as one that had (#599).
    *
-   * `inferred` rather than `proven` in spirit: it is the child's own writing, but read as an
-   * absence rather than as a statement about this turn by name. Stated in the reason, because
-   * this string is what an operator reads when they ask why a retry was allowed.
+   * Only an interruption counts, and not an `end_turn`: a `Stop` hook can send a finished turn
+   * back to work under the same prompt id, and its record goes on reading as completed.
    */
-  async #interruptionRecorded(malformed: TurnState): Promise<void> {
-    if (!this.#view || malformed.childClosure) return
+  async #interruptionRecorded(turn: TurnState): Promise<void> {
+    if (!this.#view || turn.childClosure) return
     let snap: SessionSnapshot
     try {
       snap = await this.#view.snapshot()
@@ -2957,9 +2966,36 @@ export class ClaudePtyHookAdapter implements AgentSession {
       // Unreadable is not evidence of anything. Leave the loop to keep waiting.
       return
     }
-    if (snap.turns.length === 0) return
-    if (snap.turns.some((t) => t.state === 'in_progress')) return
-    malformed.childClosure = 'the child recorded the interruption in its transcript and shows no turn running'
+    if (!snap.turns.some((t) => t.promptId === String(turn.key) && t.state === 'cancelled')) return
+    turn.childClosure ??= 'the child recorded the interruption of this turn in its transcript'
+  }
+
+  /** Nothing is left to find out about a refused turn: it ended, or the session is closing. */
+  #refusalOver(turn: TurnState): boolean {
+    return this.#openTurnKey !== String(turn.key) || this.#closeMode !== undefined
+  }
+
+  /**
+   * Close the transport on a refused turn once the child records that it stopped (#599).
+   *
+   * Nothing else will: a denial raises no hook, `Stop` included (measured on 2.1.358). Our ESC
+   * does not, because a send into a turn that is still running is #117. So with no record the seat
+   * stays shut until `cancel()`, and the relay's wait for a busy seat has its own bound.
+   */
+  async #watchRefusal(turn: TurnState): Promise<void> {
+    await watchForEnding({
+      over: () => this.#refusalOver(turn),
+      firstMs: REFUSAL_FIRST_LOOK_MS,
+      windowMs: this.#opts.lateEvidenceMs ?? LATE_EVIDENCE_MS,
+      look: async () => {
+        await this.#interruptionRecorded(turn)
+        if (!turn.childClosure) return
+        this.#closeTransport(String(turn.key))
+        // The verdict stands. What changes is that the transport is no longer open, and nothing
+        // does if a `Stop` or a `cancel()` said so while the file was being read.
+        this.#apply(turn, undefined, true)
+      },
+    })
   }
 
   /** The shipped recovery bound unless this session was given another. */
@@ -3136,6 +3172,8 @@ export class ClaudePtyHookAdapter implements AgentSession {
         turn.tracker.observeOrchestrator({ sentPermissionDecision: decision }),
         true,
       )
+      // Not awaited: the decision has been typed, and how the child takes it is an event.
+      if (decision === 'deny') void this.#watchRefusal(turn)
     }
     void action
   }

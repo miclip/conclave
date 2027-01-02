@@ -22,7 +22,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
-import { CLAUDE_INTERRUPTION, parseClaude } from '../transcript/parse.ts'
+import { CLAUDE_INTERRUPTIONS, parseClaude } from '../transcript/parse.ts'
 import { ABSENT_LITERAL_CANARY, installedBundle } from '../registry/installedBundle.ts'
 import { ClaudePtyHookAdapter, readComposer } from './claude.ts'
 import { installFakeClis } from './fakeCli.ts'
@@ -82,21 +82,36 @@ async function corruptedSend(
   }
 }
 
-/** A user record shaped as Claude Code writes one: content is a plain string. */
-const user = (text: string) => ({ type: 'user', message: { content: text } })
+/**
+ * Measured on 2.1.358, and the same in transcripts from 2.1.250, 2.1.259 and 2.1.281 but for
+ * `rowSource`, which those do not have. The content is a LIST; a string is what a prompt is.
+ */
+const interrupted = (promptId: string, over: Record<string, unknown> = {}) => ({
+  type: 'user',
+  isSidechain: false,
+  promptId,
+  message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] },
+  rowSource: 'harness',
+  ...over,
+})
+const prompt = (promptId: string, text: string) => ({ type: 'user', promptId, message: { role: 'user', content: text } })
+/** What a transcript line says, a prompt's string or an interruption's one block. */
+const textOf = (line: string): string => {
+  const { content } = (JSON.parse(line) as { message: { content: string | { text: string }[] } }).message
+  return typeof content === 'string' ? content : content[0]!.text
+}
 const assistant = (text: string) => ({
   type: 'assistant',
   message: { content: [{ type: 'text', text }] },
 })
 
 test('#225 an interruption CLOSES the turn it follows rather than opening a new one', () => {
-  // The defect, and it cost twice. The marker is shaped exactly like a prompt -- a user message
-  // whose content is a string -- so it opened a turn of its own, left the real turn
-  // `in_progress` for ever, and buried the only evidence that the turn had ended.
+  // The defect, and it cost twice. The marker was taken for a prompt, so it opened a turn of its
+  // own, left the real turn `in_progress` for ever, and buried the only evidence it had ended.
   const { turns } = parseClaude([
-    user('do the thing'),
+    prompt('p1', 'do the thing'),
     assistant('working on it'),
-    user('[Request interrupted by user]'),
+    interrupted('p1'),
   ])
 
   assert.equal(turns.length, 1, 'one turn happened, not two')
@@ -108,10 +123,10 @@ test('#225 a prompt sent after an interruption is still a prompt', () => {
   // The interruption closes ONE turn. What follows it is ordinary work, and swallowing that
   // would trade a turn that never ends for a turn that never starts.
   const { turns } = parseClaude([
-    user('do the thing'),
+    prompt('p1', 'do the thing'),
     assistant('working'),
-    user('[Request interrupted by user]'),
-    user('do it again'),
+    interrupted('p1'),
+    prompt('p2', 'do it again'),
     assistant('done'),
   ])
 
@@ -128,9 +143,9 @@ test('#225 nothing written after the interruption is attached to the cancelled t
   // routes `report` to the other participant, so an advisor would read a truncated turn's
   // trailing sentence as its answer.
   const { turns } = parseClaude([
-    user('do the thing'),
+    prompt('p1', 'do the thing'),
     assistant('working on it'),
-    user('[Request interrupted by user]'),
+    interrupted('p1'),
     assistant('ok, stopping there'),
   ])
 
@@ -144,16 +159,11 @@ test('#225 nothing written after the interruption is attached to the cancelled t
   )
 })
 
-test('#225 the marker is matched with the suffix Claude Code appends, and only at the start', () => {
-  // `[^\]]*` is the program's own shape: it emits the marker bare and with a suffix. Anchored,
-  // because a turn whose REPORT quotes the marker is a turn that ran and said something, and
-  // cancelling that one would discard work on the strength of a quotation.
-  assert.ok(CLAUDE_INTERRUPTION.test('[Request interrupted by user]'))
-  assert.ok(CLAUDE_INTERRUPTION.test('[Request interrupted by user for tool use]'))
-  assert.equal(CLAUDE_INTERRUPTION.test('the log said [Request interrupted by user]'), false)
-
+test('#225 a turn that QUOTES the marker is not closed by it', () => {
+  // A turn whose report quotes the marker is a turn that ran and said something, and cancelling
+  // that one would discard work on the strength of a quotation.
   const { turns } = parseClaude([
-    user('do the thing'),
+    prompt('p1', 'do the thing'),
     assistant('the log said [Request interrupted by user] which I am quoting'),
   ])
   assert.equal(turns[0]?.state, 'in_progress', 'a quotation is not a closure')
@@ -174,10 +184,12 @@ test('#225 Claude Code still writes this marker — checked against the installe
     false,
     'the canary must be absent, or this search matches anything and proves nothing',
   )
-  assert.ok(
-    bundle.bytes.includes('[Request interrupted by user'),
-    `the interruption marker is no longer in ${bundle.at}; the #225 transcript evidence has moved`,
-  )
+  for (const marker of CLAUDE_INTERRUPTIONS) {
+    assert.ok(
+      bundle.bytes.includes(marker),
+      `${marker} is no longer in ${bundle.at}; the #225 transcript evidence has moved`,
+    )
+  }
 })
 
 test('#225 Claude Code still dispatches NO interruption hook — which is why the transcript is read', () => {
@@ -295,7 +307,7 @@ test('#560 a cancelled prompt the child RESTORES to its composer is not sent twi
     const records = readFileSync(TRANSCRIPT, 'utf8')
       .split('\n')
       .filter((line) => line !== '')
-      .map((line) => (JSON.parse(line) as { message: { content: string } }).message.content)
+      .map(textOf)
     assert.deepEqual(
       records,
       [message, '[Request interrupted by user]', message],
@@ -346,7 +358,7 @@ async function restoredComposerSend(
     const records = readFileSync(TRANSCRIPT, 'utf8')
       .split('\n')
       .filter((line) => line !== '')
-      .map((line) => (JSON.parse(line) as { message: { content: string } }).message.content)
+      .map(textOf)
     return { error, records: records.map((r) => (r === message ? 'MESSAGE' : r)), actions: [...session.inputLog] }
   } finally {
     for (const name of Object.keys(knobs)) delete process.env[name]
@@ -515,4 +527,131 @@ test('#235 no comment in the tree says the child records a cancellation NOWHERE'
     'these say the child records a cancellation nowhere; it records one in its transcript (#225, #235). ' +
       'Say "no hook reports it" instead, which is true and is what the code relies on.',
   )
+})
+
+// --- The record as Claude Code writes it (#599) --------------------------------------------
+
+const saying = (content: unknown) => ({ message: { role: 'user', content } })
+const FOR_TOOL_USE = '[Request interrupted by user for tool use]'
+
+for (const [what, over] of Object.entries({
+  'an ESC': {},
+  'a refused permission': saying([{ type: 'text', text: FOR_TOOL_USE }]),
+  // As 2.1.250, 2.1.259 and 2.1.281 wrote it.
+  'an older version, with no rowSource': { rowSource: undefined },
+})) {
+  test(`#599 the record Claude Code writes closes the turn it names: ${what}`, () => {
+    // Through JSON, as it is read: an absent field is absent and not undefined.
+    const record = JSON.parse(JSON.stringify(interrupted('p1', over)))
+    const { turns } = parseClaude([prompt('p1', 'do the thing'), assistant('working'), record])
+    assert.deepEqual(turns.map((t) => [t.prompt, t.state]), [['do the thing', 'cancelled']])
+  })
+}
+
+for (const [what, over] of Object.entries({
+  'its text is a list holding the marker': saying([{ type: 'text', text: [FOR_TOOL_USE] }]),
+  'its suffix is not one Claude Code writes': saying([{ type: 'text', text: '[Request interrupted by user for lunch]' }]),
+  'the marker is not the whole text': saying([{ type: 'text', text: `${FOR_TOOL_USE} ` }]),
+  'the marker is not the only block': saying([{ type: 'text', text: FOR_TOOL_USE }, { type: 'text', text: 'and more' }]),
+  'its one block is not text': saying([{ type: 'tool_result', text: FOR_TOOL_USE }]),
+  'its rowSource is not the harness': { rowSource: 'user' },
+  'its rowSource is null': { rowSource: null },
+  'it names no prompt': { promptId: undefined },
+  'it has no message': { message: undefined },
+})) {
+  test(`#599 a record is not an interruption when ${what}`, () => {
+    const { turns } = parseClaude([prompt('p1', 'do the thing'), assistant('working'), interrupted('p1', over)])
+    assert.deepEqual(turns.map((t) => t.state), ['in_progress'])
+  })
+}
+
+test('#599 a prompt that is exactly the phrase is a prompt', () => {
+  const { turns } = parseClaude([
+    prompt('p1', 'do the thing'),
+    { ...assistant('done'), message: { content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' } },
+    prompt('p2', '[Request interrupted by user]'),
+    assistant('stopped'),
+  ])
+  assert.deepEqual(turns.map((t) => [t.state, t.report]), [['completed', 'done'], ['in_progress', 'stopped']])
+})
+
+test('#599 an interruption of another turn, or of a subagent, leaves the running turn running', () => {
+  for (const record of [interrupted('p0'), interrupted('p1', { isSidechain: true })]) {
+    const { turns } = parseClaude([prompt('p1', 'do the thing'), assistant('working'), record])
+    assert.deepEqual(turns.map((t) => t.state), ['in_progress'])
+  }
+  const { turns } = parseClaude([
+    prompt('p1', 'do the thing'),
+    prompt('p2', 'and this'),
+    interrupted('p1'),
+    assistant('still going'),
+  ])
+  assert.deepEqual(turns.map((t) => [t.state, t.report]), [['cancelled', undefined], ['in_progress', 'still going']])
+})
+
+test('#599 of two prompts under one id, the interruption closes the later', () => {
+  const { turns } = parseClaude([prompt('p1', 'do the thing'), prompt('p1', 'queued'), interrupted('p1')])
+  assert.deepEqual(turns.map((t) => t.state), ['in_progress', 'cancelled'])
+})
+
+/** `corruptedSend` at a child that writes `record` on the ESC, over a transcript holding `history`. */
+async function corruptedSendRecording(record: unknown, { history = '', keepsTranscript = true } = {}) {
+  const knobs: Record<string, string> = {
+    ORCH_FAKE_LOSE: 'tail:9',
+    ORCH_FAKE_LOSE_TURNS: '1',
+    ORCH_FAKE_RESTORE_ON_ESC: '1',
+    ORCH_FAKE_INTERRUPT_TRANSCRIPT: '1',
+    ORCH_FAKE_INTERRUPT_RECORD: JSON.stringify(record),
+    ...(keepsTranscript ? { ORCH_FAKE_WRITE_TRANSCRIPT: '1' } : {}),
+  }
+  writeFileSync(TRANSCRIPT, history)
+  Object.assign(process.env, knobs)
+  let session: ClaudePtyHookAdapter | undefined
+  try {
+    session = await ClaudePtyHookAdapter.start({
+      cwd: RUN,
+      role: 'implementer' as const,
+      readyTimeoutMs: 20_000,
+      promptRecoveryMs: 4_000,
+    })
+    return await session
+      .send('a message the transport will mangle exactly once', { kind: 'orchestrator' })
+      .then(() => undefined, (e: Error) => e)
+  } finally {
+    for (const name of Object.keys(knobs)) delete process.env[name]
+    await session?.close()
+  }
+}
+
+test('#599 a corrupted prompt is retried on the record Claude Code really writes', async () => {
+  const error = await corruptedSendRecording(interrupted('TURN'))
+  assert.equal(error, undefined, `the retry should have been taken: ${error?.message ?? ''}`)
+})
+
+for (const [what, record] of Object.entries({
+  'an interruption of an earlier turn': interrupted('earlier'),
+  "a subagent's interruption": interrupted('TURN', { isSidechain: true }),
+  'a prompt that is the phrase': prompt('TURN', '[Request interrupted by user]'),
+  'a tool result that quotes it': interrupted('TURN', {
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: '[Request interrupted by user]' }] },
+  }),
+})) {
+  test(`#599 ${what} does not release the #174 retry`, async () => {
+    // The earlier turn is there to be cancelled, or naming it would prove nothing.
+    const history = JSON.stringify(prompt('earlier', 'an earlier message')) + '\n'
+    const error = await corruptedSendRecording(record, { history })
+    assert.ok(error, 'the child has not said that this turn stopped')
+    assert.match(error.message, /never confirmed that turn/)
+  })
+}
+
+test('#599 a transcript that has not reached the corrupted turn does not release the retry', async () => {
+  // Nothing in it is running, because the turn in question is not in it at all.
+  const history = [
+    prompt('earlier', 'an earlier message'),
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' } },
+  ].map((r) => JSON.stringify(r) + '\n').join('')
+  const error = await corruptedSendRecording({}, { history, keepsTranscript: false })
+  assert.ok(error, 'silence about this turn is not the child saying it stopped')
+  assert.match(error.message, /never confirmed that turn/)
 })

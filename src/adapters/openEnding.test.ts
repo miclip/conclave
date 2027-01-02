@@ -13,6 +13,7 @@ import test, { type TestContext } from 'node:test'
 import type { AgentEvent } from '../contract/session.ts'
 import { activeTurn } from '../outcomes/activeTurn.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
+import { TranscriptSessionView } from '../transcript/reconcile.ts'
 import { ClaudePtyHookAdapter } from './claude.ts'
 import { CodexPtyHookAdapter } from './codex.ts'
 import { event, MAIN, until } from './codexByHand.fixture.ts'
@@ -28,8 +29,16 @@ const TURN = 'turn-1'
 
 type Agent = 'claude' | 'codex'
 
+interface Booting {
+  idleMs?: number
+  recorded?: boolean
+  budgetMs?: number
+  /** Unset, the shipped window. */
+  lateMs?: number
+}
+
 /** `recorded` false: no hook names a transcript, so nothing can be read from one. */
-async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded = true } = {}) {
+async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded = true, budgetMs = 5_000, lateMs }: Booting = {}) {
   const transcript = join(tempDir(t, 'orch-open-ending'), 'transcript.jsonl')
   // Codex names its turns in the rollout, so a read while this one runs finds it running.
   writeFileSync(
@@ -40,8 +49,8 @@ async function boot(t: TestContext, agent: Agent, { idleMs = 600_000, recorded =
   )
   const opts = { cwd: RUN, role: 'implementer', readyTimeoutMs: 20_000, watchdogMs: 600_000, idleMs } as const
   const session = agent === 'claude'
-    ? await ClaudePtyHookAdapter.start(opts)
-    : await CodexPtyHookAdapter.start({ ...opts, cancelEvidenceBudgetMs: 5_000, cancelEvidencePollMs: 50 })
+    ? await ClaudePtyHookAdapter.start({ ...opts, lateEvidenceMs: lateMs })
+    : await CodexPtyHookAdapter.start({ ...opts, cancelEvidenceBudgetMs: budgetMs, cancelEvidencePollMs: 50, lateEvidenceMs: lateMs })
   const seen: AgentEvent[] = []
   const reading = (async () => {
     for await (const e of session.events()) seen.push(e)
@@ -192,3 +201,241 @@ test('#592 claude: what the terminal showed at a deadline is not repeated on a l
   assert.deepEqual(endings(), ['timed_out open', 'withdraws 0', 'permission_refused open', 'withdraws 1', 'permission_refused'])
   assert.deepEqual(details().map((ds) => ds.some((d) => d.startsWith('terminal showed'))), [true, false, false])
 })
+
+// --- A denial whose turn ends in the transcript and nowhere else (#599) -------------------
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const row = (record: Record<string, unknown>): string => JSON.stringify({ isSidechain: false, ...record }) + '\n'
+
+const FOR_TOOL_USE = '[Request interrupted by user for tool use]'
+
+/** What Claude Code 2.1.358 writes about 60 ms after a denial, as recorded. No hook goes with it. */
+const interruption = (promptId: string, over: Record<string, unknown> = {}): string =>
+  row({
+    type: 'user',
+    promptId,
+    message: { role: 'user', content: [{ type: 'text', text: FOR_TOOL_USE }] },
+    rowSource: 'harness',
+    ...over,
+  })
+
+/** The turn up to its denial: the prompt, the call, and the call's rejection. */
+const DENIED_TURN =
+  row({ type: 'user', promptId: TURN, message: { role: 'user', content: 'say it' } }) +
+  row({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } }], stop_reason: 'tool_use' },
+  }) +
+  row({
+    type: 'user',
+    promptId: TURN,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', is_error: true, content: 'rejected' }] },
+    toolDenialKind: 'user-rejected',
+  })
+
+const OVER: Record<Agent, string> = {
+  claude: interruption(TURN),
+  codex: event({ type: 'turn_aborted', turn_id: TURN, reason: 'interrupted' }),
+}
+
+const DENIED = ['permission_refused open']
+const FREED = ['permission_refused open', 'withdraws 0', 'permission_refused']
+
+type Booted = Awaited<ReturnType<typeof boot>>
+
+/** A denied turn with nothing written yet about how it ended. */
+async function denied(t: TestContext, agent: Agent, over: { budgetMs?: number; lateMs?: number } = {}) {
+  const b = await boot(t, agent, over)
+  if (agent === 'claude') appendFileSync(b.transcript, DENIED_TURN)
+  b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+  const refusing = b.session.decidePermission('deny')
+  let done = false
+  void refusing.then(() => { done = true })
+  await until('the refusal', () => b.endings().length > 0)
+  return { ...b, refusing, returned: () => done }
+}
+
+/** Our keystroke alone frees nothing: a send now could join a turn that is still running (#117). */
+async function stuck(b: Booted, when: string): Promise<void> {
+  assert.deepEqual(b.endings(), DENIED, `${when}: the ending must stand`)
+  assert.ok(activeTurn(b.seen), `${when}: a reader must still refuse to send`)
+  await assert.rejects(b.session.send('too soon', { kind: 'orchestrator' }), /a turn is already open/, when)
+}
+
+/** One replacement, the same outcome, and an ordinary send that is taken and completes. */
+async function freed(b: Booted): Promise<void> {
+  // Past the withdrawal: a `Stop` holds the ending itself back for its closing message.
+  await until('the replacement', () => b.endings().length > 2)
+  assert.deepEqual(b.endings(), FREED)
+  assert.equal(activeTurn(b.seen), undefined, 'a reader may send again')
+  const key = String(await b.session.send('and then', { kind: 'orchestrator' }))
+  b.hook('Stop', key)
+  const next = () => b.seen.find((e) => e.type === 'turn_end' && String(e.turnKey) === key)
+  await until('the next turn to end', () => next() !== undefined)
+  const end = next()
+  assert.equal(end?.type === 'turn_end' && end.verdict.outcome, 'completed')
+  assert.deepEqual(b.endings(), FREED, 'and the refusal was replaced once')
+}
+
+for (const agent of ['claude', 'codex'] as const) {
+  test(`#599 ${agent}: a turn recorded as over 1,500 ms after its denial frees the seat`, async (t) => {
+    const b = await denied(t, agent)
+    await sleep(1_500)
+    await stuck(b, 'before the record')
+    // Codex's denial is still waiting: this is that wait reading the record, and not the longer
+    // watch that takes over when it gives up, which would free the seat and hide #599 itself.
+    if (agent === 'codex') assert.equal(b.returned(), false, 'the denial must wait for the record')
+    appendFileSync(b.transcript, OVER[agent])
+    await freed(b)
+    await until('the denial to return', b.returned)
+  })
+
+  test(`#599 ${agent}: the watch expires, and then only cancel() frees the seat`, async (t) => {
+    const b = await denied(t, agent, { budgetMs: 100, lateMs: 400 })
+    await sleep(1_000)
+    appendFileSync(b.transcript, OVER[agent])
+    await sleep(1_500)
+    await stuck(b, 'after the watch')
+    await b.session.cancel()
+    await freed(b)
+  })
+
+  test(`#599 ${agent}: with no record at all the seat stays shut until cancel() frees it`, async (t) => {
+    const b = await denied(t, agent, { budgetMs: 300 })
+    await b.refusing
+    await sleep(1_000)
+    await stuck(b, 'with no record')
+    await b.session.cancel()
+    await freed(b)
+  })
+
+  test(`#599 ${agent}: a late Stop after a denial frees the seat, and the refusal stands`, async (t) => {
+    const b = await denied(t, agent, { budgetMs: 300 })
+    await b.refusing
+    await sleep(500)
+    await stuck(b, 'before the Stop')
+    b.hook('Stop')
+    await freed(b)
+  })
+}
+
+/** Everything that carries the phrase, or the shape, and is not this turn's interruption. */
+const NOT_THIS_INTERRUPTION: Record<string, string> = {
+  // With the turn it names, so that the transcript really holds a cancelled one.
+  'an interruption of an earlier turn':
+    row({ type: 'user', promptId: 'turn-0', message: { role: 'user', content: 'before' } }) + interruption('turn-0'),
+  "a subagent's interruption": interruption(TURN, { isSidechain: true }),
+  'a prompt that is the phrase': row({ type: 'user', promptId: TURN, message: { role: 'user', content: FOR_TOOL_USE } }),
+  'a tool result that quotes it': row({
+    type: 'user',
+    promptId: TURN,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: FOR_TOOL_USE }] },
+  }),
+  // A `Stop` hook can send a finished turn back to work under the same prompt id.
+  'an end_turn the turn went on working after': row({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' },
+  }),
+  'text that only begins with it': interruption(TURN, {
+    message: { role: 'user', content: [{ type: 'text', text: `${FOR_TOOL_USE} is what the log said` }] },
+  }),
+}
+
+for (const [what, decoy] of Object.entries(NOT_THIS_INTERRUPTION)) {
+  test(`#599 claude: ${what} does not free a denied turn`, async (t) => {
+    const b = await denied(t, 'claude')
+    appendFileSync(b.transcript, decoy)
+    await sleep(1_500)
+    await stuck(b, what)
+    // And the transcript was being read: without this the half above passes on a deaf adapter.
+    appendFileSync(b.transcript, OVER.claude)
+    await freed(b)
+  })
+}
+
+test('#599 codex: a record that lands after the wait has given up still frees the seat', async (t) => {
+  const b = await denied(t, 'codex', { budgetMs: 300 })
+  await b.refusing
+  await sleep(1_500)
+  await stuck(b, 'after the budget')
+  appendFileSync(b.transcript, OVER.codex)
+  await freed(b)
+})
+
+/** How many times the adapter has asked the transcript how things stand, from here on. */
+const reads = (t: TestContext) => {
+  const { mock } = t.mock.method(TranscriptSessionView.prototype, 'snapshot')
+  return () => mock.callCount()
+}
+
+/** Long enough for a watch left running to look twice more: it backs off from 250 ms. */
+const WATCHED_MS = 2_000
+/** Codex's wait polls, and the poll it is in when the turn ends still reads once. */
+const UNDER_WAY: Record<Agent, number> = { claude: 0, codex: 1 }
+
+test('#599 codex: cancel() waits for the record of this turn and no longer', async (t) => {
+  const b = await boot(t, 'codex')
+  await until('the turn', () => b.seen.some((e) => e.type === 'turn_start'))
+  const at = Date.now()
+  setTimeout(() => appendFileSync(b.transcript, OVER.codex), 500)
+  await b.session.cancel()
+  const took = Date.now() - at
+  assert.ok(took >= 450 && took < 2_500, `it took ${took} ms, of a budget of 5,000`)
+})
+
+for (const agent of ['claude', 'codex'] as const) {
+  test(`#599 ${agent}: a denial recorded at once costs one read, and nothing is watched after it`, async (t) => {
+    const b = await boot(t, agent)
+    b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+    appendFileSync(b.transcript, (agent === 'claude' ? DENIED_TURN : '') + OVER[agent])
+    const count = reads(t)
+    const at = Date.now()
+    await b.session.decidePermission('deny')
+    await until('the replacement', () => b.endings().length > 2)
+    assert.ok(Date.now() - at < 1_000, 'and the seat is free at once')
+    assert.equal(count(), 1)
+    await sleep(1_000)
+    assert.equal(count(), 1)
+    await freed(b)
+  })
+
+  test(`#599 ${agent}: cancel() ends the watch`, async (t) => {
+    const b = await denied(t, agent)
+    await sleep(300)
+    await b.session.cancel()
+    const count = reads(t)
+    await sleep(WATCHED_MS)
+    assert.ok(count() <= UNDER_WAY[agent], `${count()} reads after the seat was freed`)
+    assert.equal(b.returned(), true, 'and the denial is not left pending')
+  })
+
+  test(`#599 ${agent}: closing the session ends the watch, before the child has gone`, async (t) => {
+    const b = await denied(t, agent)
+    await sleep(300)
+    const terminate = b.session.pty.terminate.bind(b.session.pty)
+    let during = -1
+    const count = reads(t)
+    b.session.pty.terminate = async (...args: Parameters<typeof terminate>) => {
+      await sleep(WATCHED_MS)
+      during = count()
+      return terminate(...args)
+    }
+    await b.session.close('abandoned')
+    assert.ok(during >= 0 && during <= UNDER_WAY[agent], `${during} reads while closing`)
+  })
+
+  for (const decision of ['allow', 'deny'] as const) {
+    test(`#599 ${agent}: ${decision === 'allow' ? 'allowing a call' : 'denying in a turn already over'} reads nothing`, async (t) => {
+      const b = await boot(t, agent)
+      b.hook('PermissionRequest', TURN, { tool_name: 'Bash' })
+      if (decision === 'deny') {
+        b.hook('Stop')
+        await until('the ending', () => b.endings().length > 0)
+      }
+      const count = reads(t)
+      await b.session.decidePermission(decision)
+      await sleep(600)
+      assert.equal(count(), 0)
+    })
+  }
+}

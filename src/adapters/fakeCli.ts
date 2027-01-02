@@ -460,7 +460,7 @@ onComposerSubmit(function (prompt) {
   }
   // The prompt goes in the transcript too, or the marker below has no turn to close and the
   // record shows a child that never started anything.
-  writeTranscript({ type: 'user', message: { content: prompt } })
+  writeTranscript({ type: 'user', promptId: 'fake-turn-' + (turns + 1), message: { content: prompt } })
   // ORCH_FAKE_HONOURS_QUIT: leave on the child's own terms, as codex does (#187). Without it
   // this stand-in ignores /quit, which is the OTHER case worth testing -- the bounded fallback
   // to terminate, and the guarantee that a child which never goes still ends the shutdown.
@@ -571,7 +571,17 @@ if (process.env.ORCH_FAKE_INTERRUPT_TRANSCRIPT) {
     var s = d.toString()
     for (var i = 0; i < s.length; i++) {
       if (s.charAt(i) === '\\x1b' && s.charAt(i + 1) !== '[') {
-        writeTranscript({ type: 'user', message: { content: '[Request interrupted by user]' } })
+        // Shaped as 2.1.358 writes it: a list, naming the prompt it stopped (#599).
+        // ORCH_FAKE_INTERRUPT_RECORD writes another instead, as JSON, TURN standing for that id.
+        writeTranscript(process.env.ORCH_FAKE_INTERRUPT_RECORD
+          ? JSON.parse(process.env.ORCH_FAKE_INTERRUPT_RECORD.split('TURN').join('fake-turn-' + turns))
+          : {
+              type: 'user',
+              isSidechain: false,
+              promptId: 'fake-turn-' + turns,
+              message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] },
+              rowSource: 'harness',
+            })
         return
       }
     }

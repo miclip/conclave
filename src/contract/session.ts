@@ -361,6 +361,8 @@ export function isChildOutput(e: AgentEvent): boolean {
 
 export interface TurnRecord {
   key: TurnKey
+  /** Claude Code only: the `prompt_id` its hooks give this turn, where the transcript has it. */
+  promptId?: string | undefined
   prompt: string
   state: TurnLiveness
   confidence?: Confidence | undefined
