@@ -780,7 +780,7 @@ export class CodexPtyHookAdapter implements AgentSession {
           // Until this poller existed the view's events were never emitted at all, so the
           // duplication had nowhere to show up.
           if (e.type === 'turn_start' || e.type === 'turn_end') continue
-          this.#emit(e, view!)
+          this.#emitFromView(e, view!)
         }
         // After the loop, so what the review said is out before it is over.
         for (const ended of this.#endedReviews()) this.#settleFromRecord(ended.turn, ended.record)
@@ -804,11 +804,11 @@ export class CodexPtyHookAdapter implements AgentSession {
     this.#tailTimer = undefined
   }
 
-  /** Put an event on the stream, and say what number it was given there. */
-  #emit(e: UnnumberedEvent): number
+  /** Put an event on the stream, and say what number it was given there. Not overloads: Node 24.0.2 cannot strip them. */
+  #emit(e: UnnumberedEvent): number { return this.#deliver(this.#numbering.own(e)) }
   /** One that `view` derived, numbered by it. */
-  #emit(e: ViewEvent, view: TranscriptSessionView): number
-  #emit(e: UnnumberedEvent | ViewEvent, view?: TranscriptSessionView): number {
+  #emitFromView(e: ViewEvent, view: TranscriptSessionView): number { return this.#deliver(this.#numbering.fromView(view, e)) }
+  #deliver(e: AgentEvent): number {
     // The child SPOKE, as opposed to the turn merely existing. `isChildOutput` owns which events
     // count and why -- it is the contract's answer rather than this adapter's, because #82's
     // launch diagnosis asks the same question of the same events.
@@ -862,9 +862,9 @@ export class CodexPtyHookAdapter implements AgentSession {
         this.#producedBeforeTurn = true
       }
     }
-    const numbered = view ? this.#numbering.fromView(view, e as ViewEvent) : this.#numbering.own(e)
-    this.#events.push(numbered)
-    return numbered.seq
+    // Numbered just above and pushed here: nothing between them may emit, or the order would break.
+    this.#events.push(e)
+    return e.seq
   }
 
   /**
