@@ -586,7 +586,7 @@ for (const [name, Adapter] of ADAPTERS) {
 
     // And not overlapping. The order the input queue recorded is the proof: the message, then
     // the ESC that ended the malformed turn, then the message again. A re-send BEFORE the
-    // cancellation would be spliced into a running turn (#117), which is the failure the
+    // cancellation could join a turn that is still running, which is the failure the
     // observed-closure gate exists to prevent.
     assert.deepEqual(
       actions.filter((a) => a.kind === 'submit' || a.kind === 'cancel').map((a) => a.kind),
@@ -647,8 +647,8 @@ for (const [name, Adapter] of ADAPTERS) {
     // The second gate, exercised. This stand-in DOES confirm that the malformed turn ended --
     // it sends Stop for it -- and then opens a turn of its own when it is told to stop, which
     // is what a queued prompt or a human at the same terminal looks like from outside. An open
-    // turn is precisely the state in which a re-send is spliced into a running turn rather than
-    // replacing the malformed one (#117). The retry is available, the corruption would have
+    // turn is precisely the state in which a re-send can join a running turn rather than replace
+    // the malformed one. The retry is available, the corruption would have
     // cleared on a second attempt, and the message is still not typed again. That is the
     // intended trade: an unrepaired send is recoverable, and two corrupted messages are not.
     const sent = 'a message this seat will never be told twice'

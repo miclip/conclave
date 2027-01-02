@@ -3,9 +3,10 @@
  *
  * Four runs died of this in one operator session, three of them mid-task, every one reported as
  * `transport_failed` — a sentence that sends the operator to look at the CLI and the provider,
- * neither of which had done anything wrong. The child was still working, the send did not
- * start a turn of its own, so it produced no `UserPromptSubmit` hook and the relay concluded it had
- * lost the transport. The child was not killed either: it went on writing into the working tree
+ * neither of which had done anything wrong. The child was still working, the send
+ * produced no `UserPromptSubmit` hook, and the relay concluded it had lost the transport. (Current
+ * CLIs do fire one, under the running turn's key, which is no better: `outcomes/activeTurn.ts`.) The
+ * child was not killed either: it went on writing into the working tree
  * with nothing watching it.
  *
  * The fake here is unforgiving about the thing under test: `send()` THROWS the adapter's own
@@ -50,8 +51,8 @@ import { NO_DEADLINE_CLOCKS } from '../registry/types.ts'
 import { Relay } from './relay.ts'
 
 /**
- * A session that can hold a turn open, lag its transcript, or both — and that refuses input
- * exactly when a real CLI would.
+ * A session that can hold a turn open, lag its transcript, or both — and that fails a send
+ * made while a turn is open, as the sends in #117 failed.
  *
  * The two are separate dials on purpose. A turn held open with a settled transcript is the
  * hazard; a transcript lagging behind an ended turn is the flush race the settle loop owns. A

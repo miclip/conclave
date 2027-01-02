@@ -31,6 +31,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
+import { SEND_TURN_IN_FLIGHT } from '../outcomes/activeTurn.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
 import { TurnVerdictTracker, type VerdictUpdate } from '../outcomes/tracker.ts'
 import type { Provenance, Verdict } from '../contract/outcome.ts'
@@ -513,27 +514,6 @@ export function notNegotiatedAtBootMessage(waitedMs: number): string {
  */
 const SEND_ALREADY_SENDING =
   'a send is already in flight on this session and has not yet been acknowledged by a hook; wait for it to resolve or fail before sending again'
-
-/**
- * A `send()` while a turn is still open.
- *
- * A send made then can join the running turn, as Codex's does (#591), and cannot be relied on to
- * start one of its own, which is what its caller waits for: #117 is runs that ended that way. The
- * relay already waits (`#awaitSendable`), so this refuses a caller that did not, rather than
- * duplicating a guard that was working.
- *
- * It is also what makes the watchdog's per-turn touch correct: exactly one turn is open at a
- * time, so activity belongs to the live turn and nowhere else.
- *
- * How long the refusal can last is a separate question, and the absolute deadline is not the
- * answer to it. That clock bounds what the RUN waits for -- it emits a `timed_out` verdict and
- * releases the exchange (`outcomes/watchdog.ts`) -- and it neither ends the turn nor reopens the
- * transport, so a send is still refused after it fires, which is #117 rather than an oversight.
- * What lifts this refusal is a cancellation, terminal evidence in the transcript or a hook, or
- * the child exiting.
- */
-const SEND_TURN_IN_FLIGHT =
-  'a turn is already open on this session; a message sent now can join the running turn instead of starting its own, so this send is refused'
 
 /**
  * How long the deadline's transcript re-check may take before it is abandoned.
@@ -1811,13 +1791,15 @@ export class ClaudePtyHookAdapter implements AgentSession {
         }
         // THE SAME PROMPT DELIVERED TWICE IS ONE PROMPT (#300, #302).
         //
-        // The key is the CLI's own `prompt_id`, minted once per submission, so a second
-        // `UserPromptSubmit` carrying a key this adapter has already opened AND the text it
-        // opened it with is not a new turn and not a different event: it is the same hook
-        // reaching us again. Measured on both #300 runs: every implementer turn arrived twice,
-        // same key, byte-identical prompt, 65-94 ms apart -- two hook registrations, one from
-        // the project's `.claude/settings.json` and one from the `--settings` file this adapter
-        // writes, and Claude Code runs both (#302 has the reproduction).
+        // The key is the CLI's own `prompt_id`. It names a turn and not a submission: a message
+        // typed mid-turn is reported under the running turn's (2.1.358, #615). So the key alone
+        // does not say "the same hook again". A key this adapter has already opened AND the text it
+        // opened it with is this adapter's heuristic for it, and not proof: somebody who types the
+        // turn's own prompt again while it runs looks the same from here. Measured on both
+        // #300 runs: every implementer turn arrived twice, same key, byte-identical prompt, 65-94
+        // ms apart -- two hook registrations, one from the project's
+        // `.claude/settings.json` and one from the `--settings` file this adapter writes, and
+        // Claude Code runs both (#302 has the reproduction).
         //
         // What the second delivery did before this: on an ordinary send it found the pending
         // claim already resolved by the first, classified itself `unsolicited`, and was charged
@@ -1829,8 +1811,9 @@ export class ClaudePtyHookAdapter implements AgentSession {
         // silent half again.
         //
         // Still not a general dedup on the key: the text must match exactly. A different prompt
-        // under a known key is not something the CLI does, and if it ever did, hiding it would
-        // hide a fault -- so it falls through and is reported as it always was.
+        // under a known key is a message somebody typed mid-turn. It falls through, and that is a
+        // known fault, not a design: it replaces the running turn's state and announces a second
+        // `turn_start` for the same key (#615).
         //
         // Observed only while the turn is open. A late redelivery for a turn that has already
         // ended has nothing left to inform and must not reopen anything.
@@ -2681,7 +2664,7 @@ export class ClaudePtyHookAdapter implements AgentSession {
    * Returns only when a re-send is SAFE. Every other path throws, and the throw is the refusal
    * -- `send()` does not type anything after catching one. That asymmetry is deliberate: the
    * dangerous outcome here is not "gave up too early", it is "typed the message into a turn
-   * that was still running", which splices two messages together (#117) and produces a second
+   * that was still running", which can put two messages into one turn and produces a second
    * corrupted prompt out of a mechanism meant to repair the first.
    *
    * ## Why our own cancellation is not evidence

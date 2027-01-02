@@ -35,6 +35,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentEvent, AgentSession, Guarantees, InputOwnership, Role, SendProvenance, SessionSnapshot, SessionState, TurnBudget, TurnEndEvent, TurnKey, TurnRecord } from '../contract/session.ts'
 import { guaranteesFor, isChildOutput, turnKey } from '../contract/session.ts'
+import { SEND_TURN_IN_FLIGHT } from '../outcomes/activeTurn.ts'
 import { emptyTranscriptState } from '../outcomes/classify.ts'
 import { TurnVerdictTracker, type VerdictUpdate } from '../outcomes/tracker.ts'
 import { DEFAULT_WATCHDOG_MS, TAIL_INTERVAL_MS, TurnWatchdog } from '../outcomes/watchdog.ts'
@@ -240,24 +241,6 @@ const SEND_ALREADY_SENDING =
   'a send is already in flight on this session and has not yet been acknowledged by a hook; wait for it to resolve or fail before sending again'
 
 /**
- * A `send()` while a turn is still open.
- *
- * A send made then can join the running turn, as Codex's does (#591), and cannot be relied on to
- * start one of its own, which is what its caller waits for: #117 is runs that ended that way. The
- * relay already waits (`#awaitSendable`), so this refuses a caller that did not, rather than
- * duplicating a guard that was working.
- *
- * It is also what makes the watchdog's per-turn touch correct: exactly one turn is open at a
- * time, so activity belongs to the live turn and nowhere else.
- *
- * How long the refusal can last is a separate question, and the absolute deadline is not the
- * answer to it. That clock bounds what the RUN waits for -- it emits a `timed_out` verdict and
- * releases the exchange (`outcomes/watchdog.ts`) -- and it neither ends the turn nor reopens the
- * transport, so a send is still refused after it fires, which is #117 rather than an oversight.
- * What lifts this refusal is a cancellation, terminal evidence in the transcript or a hook, or
- * the child exiting.
- */
-/**
  * How long a cancellation waits for the child to write the evidence that proves it.
  *
  * Codex records `turn_aborted` after the fact, so when the ESC returns the proof does not exist
@@ -299,9 +282,6 @@ const QUIT_POLL_MS = 100
 const LOCATE_TRANSCRIPT_MS = 1_000
 
 const RECOVERY_POLL_MS = 50
-
-const SEND_TURN_IN_FLIGHT =
-  'a turn is already open on this session; a message sent now can join the running turn instead of starting its own, so this send is refused'
 
 /**
  * How long the deadline's transcript re-check may take before it is abandoned.
@@ -1835,7 +1815,7 @@ export class CodexPtyHookAdapter implements AgentSession {
    * Returns only when a re-send is SAFE. Every other path throws, and the throw is the refusal
    * -- `send()` does not type anything after catching one. That asymmetry is deliberate: the
    * dangerous outcome here is not "gave up too early", it is "typed the message into a turn
-   * that was still running", which splices two messages together (#117) and produces a second
+   * that was still running", which can put two messages into one turn and produces a second
    * corrupted prompt out of a mechanism meant to repair the first.
    *
    * ## Why our own cancellation is not evidence

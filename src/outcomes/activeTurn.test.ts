@@ -14,6 +14,7 @@ import { strict as assert } from 'node:assert'
 import test from 'node:test'
 import type { AgentEvent, RevisionEvent, TurnKey } from '../contract/session.ts'
 import { turnKey } from '../contract/session.ts'
+import { ABSENT_LITERAL_CANARY, installedBundle } from '../registry/installedBundle.ts'
 import { activeTurn, describeActiveTurn } from './activeTurn.ts'
 
 const T1 = turnKey('t1')
@@ -272,4 +273,25 @@ test('the description of a timed-out turn says the deadline decided nothing abou
   assert.match(line, /47s/)
   assert.match(line, /timed_out/)
   assert.match(line, /rather than anything having observed the child stop/)
+})
+
+test('#600 the installed Claude Code contains the mid-turn wrapper literal seen on 2.1.358', (t) => {
+  // ONLY the literal. Claude Code 2.1.358 put this sentence in front of a message it took into a
+  // running turn, in the request the #615 probe sent. If it is gone, measure again before believing
+  // what `activeTurn.ts` says.
+  //
+  // Its presence does not show that a message is taken into a turn, or which `prompt_id` the hook
+  // carries: those need a live session. Codex has no check here, because no text in it was tied to
+  // what #591 saw.
+  const found = installedBundle('claude')
+  if ('why' in found) {
+    t.skip(found.why)
+    return
+  }
+  t.diagnostic(`checked against ${found.at} (${found.bytes.byteLength}B)`)
+  assert.equal(found.bytes.includes(ABSENT_LITERAL_CANARY), false, 'the search matches anything, so it proves nothing')
+  assert.ok(
+    found.bytes.includes('The user sent a new message while you were working'),
+    'the text Claude Code 2.1.358 wrapped a mid-turn message in is gone: re-measure "Why nothing is sent mid-turn" in activeTurn.ts',
+  )
 })

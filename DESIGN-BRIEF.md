@@ -683,6 +683,12 @@ Neither CLI ingests input mid-turn — a message written at second 5 of a two-mi
 queued and delivered when that turn ends. So streaming widens the window in which a human
 can react to something already done, without widening the window in which reacting helps.
 
+**[Corrected 2027-01-01 — the CLIs do take input mid-turn.]** Measured on codex-cli 0.180.0 (#591)
+and Claude Code 2.1.358 (#615): a message typed while a turn is running can be taken into that
+turn. Conclave still holds it for the turn boundary, because such a message may have no turn of its
+own that can be identified and waited for; see `src/outcomes/activeTurn.ts`. The conclusion stands
+for anything sent through conclave.
+
 **The failure is not merely lateness, it is misapplication.** A late objection arrives
 unanchored: *"don't do that"* delivered at turn boundary reads as context for the **next**
 action, which may be something the human wanted. A correct objection can stop the right

@@ -4595,7 +4595,7 @@ export class Relay {
         kind: 'note',
         text:
           `${p.id} was mid-turn, so the relay waited ${waited} for the turn to end before ` +
-          `sending; sending into a live turn is what ends a run with no hook after the send`,
+          `sending; a message sent mid-turn can join the running turn instead of starting its own`,
       })
       this.#handle?.noteForceSend(p.id, 'sent_after_wait', elapsed)
       return
@@ -4772,7 +4772,7 @@ export class Relay {
 
   async #exchangeTurn(p: RelayParticipant, text: string, budget?: TurnBudget): Promise<TurnResult> {
     // Nothing is sent to a participant that is still working. First, because a send that lands
-    // mid-turn may never start a turn, which has ended runs (#117) -- and second, because
+    // mid-turn can join the running turn, and has ended runs (#117) -- and second, because
     // everything below this line is bookkeeping for a turn that is about to start, and a turn that
     // will never be sent must not be counted as one.
     await this.#awaitSendable(p)
@@ -10171,8 +10171,8 @@ export class Relay {
     //
     // Rotation's second step asks the advisor to write the handoff, on the advisor's own session.
     // If the relay is already mid-exchange with it -- routing a report, taking the next
-    // instruction -- that request is a SECOND concurrent send on one session, and both turns are
-    // lost: the transcript interleaves two prompts, `#exchange` slices events from a mark the
+    // instruction -- that request is a SECOND concurrent send on one session, and both answers
+    // are lost: it can join the turn already running, `#exchange` slices events from a mark the
     // other reader is already past, and whichever `turn_end` arrives first is attributed to
     // whichever call reads it. The handoff would then be assembled from an advisor turn that was
     // answering something else, and the replacement would be measured against it.
@@ -10189,8 +10189,8 @@ export class Relay {
     if (this.#busy(advisor.id)) {
       throw new Error(
         `the advisor (${advisor.id}) has a turn in flight, so rotating ${seatId} now would issue ` +
-          `the handoff request as a second concurrent send on that session: two turns would ` +
-          `interleave on one transcript and neither could be attributed. Rotate when the advisor ` +
+          `the handoff request as a second concurrent send on that session: it could join the ` +
+          `turn already running, and neither answer could be attributed. Rotate when the advisor ` +
           `is idle — the run loop's own rotation point and every pause are.`,
       )
     }
