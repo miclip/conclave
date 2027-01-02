@@ -14,7 +14,7 @@
  *     implemented here.
  */
 
-import type { AgentEvent, AgentSession, RevisionEvent, SessionSnapshot, TurnBudget, TurnEndEvent, TurnRecord } from '../contract/session.ts'
+import type { AgentEvent, AgentSession, RevisionEvent, SessionSnapshot, TurnBudget, TurnEndEvent, TurnRecord, TurnStartEvent } from '../contract/session.ts'
 import { formatVerdict, type Verdict } from '../contract/outcome.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import {
@@ -192,6 +192,12 @@ export interface RelayParticipant {
    */
   launch: ParticipantLaunch
   session: AgentSession
+  /**
+   * The SEAT's history: every session it has held, end to end, retired ones first.
+   *
+   * `seq` restarts with each and turn keys may repeat, so neither identifies an event in here
+   * once the seat has rotated. See `Relay#heard`.
+   */
   events: AgentEvent[]
   /** Compaction generation when this session joined. Degradation is measured against it. */
   baselineGeneration: number
@@ -1859,29 +1865,6 @@ second writer in the same checkout makes that attribution wrong, silently. Subag
 only read (research, review, search) can use the shared directory freely.`
 
 /**
- * The revision that withdrew a `turn_end`, and whatever replaced it.
- *
- * Adapters retract a verdict BY NUMBER — `revision.replaces` names the seq of the
- * `turn_end` being withdrawn (see `#apply` in `adapters/claude.ts`) — so this is an exact
- * link within one session. A compaction or rewrite revision names only what was read from the
- * transcript and so never matches an ending. But numbers restart with each session and a rotation
- * joins two into one `events`, where a retired session's revision can match (#621).
- *
- * The replacement is the next `turn_end` after it. The tracker emits the revision and its
- * successor back to back, and nothing can be sending this participant a new turn at the
- * points where this is consulted — between exchanges, or with the loop suspended at a pause.
- */
-function supersessionOf(
-  events: AgentEvent[],
-  end: TurnEndEvent,
-): { revision: RevisionEvent; replacement: TurnEndEvent | undefined } | undefined {
-  const i = events.findIndex((e) => e.type === 'revision' && e.replaces.includes(end.seq))
-  if (i < 0) return undefined
-  const replacement = events.slice(i + 1).find((e) => e.type === 'turn_end') as TurnEndEvent | undefined
-  return { revision: events[i] as RevisionEvent, replacement }
-}
-
-/**
  * What makes two `turn_incomplete` pauses the same question. See `Relay#incompleteAnswered`.
  *
  * A module function rather than a template written twice, because the whole latch turns on the
@@ -1974,7 +1957,8 @@ interface AdvisorAttempt {
 
 interface VerdictPause {
   handle: RunHandle
-  participant: string
+  /** The stream `endSeq` is a number in, which a rotation does not change (#621). See `Relay#heard`. */
+  stream: AgentEvent[] | undefined
   /** The `turn_end` the pause was raised on; a revision naming it withdraws the pause's claim. */
   endSeq: number
   outcome: string
@@ -2053,15 +2037,20 @@ export class Relay {
    */
   #unsolicitedBreachNoted = false
   /**
-   * Turns the seat opened for a command this relay typed, by key (#300).
+   * Turns the seat opened for a command this relay typed, and the session that opened each (#300).
    *
    * A command's turn is the relay's own doing, so it is waited for the way a dispatched turn is
    * -- until its `turn_end`, governed by the adapter's watchdog -- and never under the send
    * precondition's bound: a `/goal` turn is a WORKING turn that can outlast five minutes, and
    * ending the run `peer_busy` for it would end the run for doing what the advisor asked. The
-   * key is removed once its end has been seen, so the set holds at most the turns in flight.
+   * turn is removed once its end has been seen, so a session's set holds at most the turns in
+   * flight.
+   *
+   * Per SESSION, and by the `turn_start` event rather than its key: a key is unique within one
+   * session at best, so another seat's turn, or the retired session's, could carry it and end the
+   * wait (#621). Weak, because a retired session's command has nothing left to end it.
    */
-  readonly #commandTurns = new Set<string>()
+  readonly #commandTurns = new WeakMap<AgentSession, Set<TurnStartEvent>>()
   #participants = new Map<string, RelayParticipant>()
   #seq = 0
   #opts: RelayOptions
@@ -2896,35 +2885,89 @@ export class Relay {
    * answers it, which is the entire duration of the work.
    *
    * Separate from `#join` because rotation replaces a participant's session in place, and
-   * the replacement needs its own reader. The loop closes over the session rather than
-   * reading `p.session`, so the retired one's iteration ends with it rather than quietly
-   * pushing the new session's events under the old reader.
+   * the replacement needs its own reader. The loop closes over the SESSION and looks up who
+   * holds it for every event. It used to close over the participant, which for a replacement is
+   * its audition: promotion did not change that object's session, so the first replacement's
+   * reader went on speaking for the seat after a second rotation had retired it (#621).
    */
-  #attach(p: RelayParticipant, session: AgentSession = p.session): void {
+  #attach(p: RelayParticipant): void {
+    const session = p.session
+    this.#holders.set(session, p)
+    const heard = this.#heardFrom(session)
     // Kept rather than voided, because `stop()` has to be able to WAIT for it (#143). Keyed on
-    // the participant and overwritten on rotation, so what is stored is always the reader for the
-    // session `p.session` currently names -- a retired session's reader ends on its own, either
-    // with its stream or at the identity check below, and nothing needs to wait for that.
+    // the session, because a replacement's reader starts before it has the seat's id (#637). A
+    // retired session's reader ends on its own, either with its stream or at the lookup below,
+    // and nothing needs to wait for that.
     //
     // Storing it changes nothing about failure: it was unawaited before and it is unawaited now
     // until teardown, so a throw in here surfaces exactly as it always did.
     this.#forwarding.set(
-      p.id,
+      session,
       (async () => {
         for await (const e of session.events()) {
-          if (p.session !== session) return
-          p.events.push(e)
-          this.#trackPermission(p, e)
-          this.#trackSupersession(p, e)
+          const holder = this.#holders.get(session)
+          if (!holder) return
+          heard.push(e)
+          this.#streamOf.set(e, heard)
+          holder.events.push(e)
+          this.#trackPermission(holder, e)
+          this.#trackSupersession(holder, e)
           this.#chargeUnsolicitedTurn(e)
-          this.#stream.emit({ type: 'activity', participant: p.id, rank: p.rank, event: e })
+          this.#stream.emit({ type: 'activity', participant: holder.id, rank: holder.rank, event: e })
         }
       })(),
     )
   }
 
   /**
-   * Per participant: the `#attach` reader for the session it currently holds.
+   * Who each session speaks for: its seat, or its audition until it is promoted. No entry once it
+   * has been retired, which is what ends its reader.
+   */
+  #holders = new WeakMap<AgentSession, RelayParticipant>()
+
+  /**
+   * Each session's own events, and which of those streams each event is in.
+   *
+   * `RelayParticipant.events` is the SEAT's history: every session it has held, end to end, which
+   * is what an observer wants. Numbers restart with each session and turn keys may, so a question
+   * that matches on either is asked of these instead, and cannot reach another session (#621).
+   *
+   * The STREAM stands for the session wherever one has to be told from another. An event leads to
+   * its stream and never to the session, because the seat's history keeps its events for the whole
+   * run and would otherwise keep every retired session with them.
+   */
+  #heard = new WeakMap<AgentSession, AgentEvent[]>()
+  #streamOf = new WeakMap<AgentEvent, AgentEvent[]>()
+
+  #heardFrom(session: AgentSession): AgentEvent[] {
+    let heard = this.#heard.get(session)
+    if (!heard) this.#heard.set(session, (heard = []))
+    return heard
+  }
+
+  /**
+   * The revision that withdrew a `turn_end`, and whatever replaced it.
+   *
+   * Adapters retract a verdict BY NUMBER — `revision.replaces` names the seq of the
+   * `turn_end` being withdrawn (see `#apply` in `adapters/claude.ts`) — so this is an exact
+   * link within the session that said both, which is where it looks. A compaction or rewrite
+   * revision names only what was read from the transcript and so never matches an ending.
+   *
+   * The replacement is the next `turn_end` after it. The tracker emits the revision and its
+   * successor back to back, and nothing can be sending this participant a new turn at the
+   * points where this is consulted — between exchanges, or with the loop suspended at a pause.
+   */
+  #supersessionOf(end: TurnEndEvent): { revision: RevisionEvent; replacement: TurnEndEvent | undefined } | undefined {
+    const heard = this.#streamOf.get(end)
+    if (!heard) return undefined
+    const i = heard.findIndex((e) => e.type === 'revision' && e.replaces.includes(end.seq))
+    if (i < 0) return undefined
+    const replacement = heard.slice(i + 1).find((e) => e.type === 'turn_end') as TurnEndEvent | undefined
+    return { revision: heard[i] as RevisionEvent, replacement }
+  }
+
+  /**
+   * Per session: the `#attach` reader of its events.
    *
    * The barrier `stop()` closes the #143 race on. A `turn_end` emitted inside `close('graceful')`
    * exists before `close()` returns and reaches `p.events` only afterwards, through this reader --
@@ -2934,7 +2977,7 @@ export class Relay {
    * when the session's event stream finishes, which is a fact about the adapter rather than a
    * guess about how fast it is.
    */
-  #forwarding = new Map<string, Promise<void>>()
+  #forwarding = new WeakMap<AgentSession, Promise<void>>()
 
   /**
    * Which participants are stopped at a permission prompt, and for what.
@@ -3137,10 +3180,15 @@ export class Relay {
    * workaround was standing in for. The record is unaffected: the note is in the log, the
    * `supersede` event is still emitted, and the pause object handed to a caller is mutated in
    * place rather than replaced. See `RunHandle.supersede`.
+   *
+   * NOT UNDER A ROTATION (#636). An operator can rotate at the pause, and the late signal can
+   * arrive while that runs. The seat then has no session to take work, and the advisor is writing
+   * the handoff, so the withdrawal is published at once and the resume waits for the transaction
+   * to settle. See `#resumeAfterRotation`.
    */
   #trackSupersession(p: RelayParticipant, e: AgentEvent): void {
     const pending = this.#verdictPause
-    if (!pending || pending.participant !== p.id) return
+    if (!pending || pending.stream !== this.#streamOf.get(e)) return
 
     if (!pending.withdrawn) {
       if (e.type !== 'revision' || !e.replaces.includes(pending.endSeq)) return
@@ -3171,12 +3219,16 @@ export class Relay {
       // statement would be the report-states-what-is-not-so failure this project keeps finding.
       const willResume =
         outcome === 'completed' && pending.handle.pause !== undefined && !pending.handle.pause.modelRefusal
+      const rotating = this.#rotationsInFlight.size > 0
       const note =
         outcome === 'completed'
           ? willResume
             ? `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
-              `with completed; the turn ended, so the run is RESUMING rather than holding you to a ` +
-              `decision that no longer exists`
+              (rotating
+                ? `with completed; the turn ended, so the run will resume when the rotation in ` +
+                  `progress has settled, unless you answer first`
+                : `with completed; the turn ended, so the run is RESUMING rather than holding you to a ` +
+                  `decision that no longer exists`)
             : `the ${pending.outcome} verdict this pause was raised on was withdrawn and replaced ` +
               `with completed; the turn ended, but the run is still paused until you decide`
           : outcome === 'timed_out'
@@ -3204,25 +3256,42 @@ export class Relay {
       // already answered, in which case there is no pause to release and releasing would
       // resolve one decision twice.
       if (willResume && amended && pending.handle.pause) {
-        this.#record({
-          from: 'orchestrator',
-          fromRank: 'human',
-          to: [],
-          kind: 'note',
-          text:
-            `resuming: this pause was raised because that turn might be wedged, and the turn has ` +
-            `since ended. Nobody decided this -- the question stopped existing. The pause and its ` +
-            `withdrawal are both above.`,
-          supersession: true,
-        })
-        // Not awaited: `continue()` releases the suspended loop, and awaiting it inside the
-        // event handler that resumed it would nest the run within its own notification.
-        void pending.handle.continue().catch(() => {
-          // The run ended while this was in flight. There is nothing to resume and nothing to
-          // report: the outcome the operator receives already says the run is over.
-        })
+        if (rotating) this.#resumeAfterRotation = { handle: pending.handle, pause: pending.handle.pause }
+        else this.#resumeUndecided(pending.handle)
       }
     }
+  }
+
+  /** Release a pause whose question has stopped existing. See `#trackSupersession`. */
+  #resumeUndecided(handle: RunHandle): void {
+    this.#record({
+      from: 'orchestrator',
+      fromRank: 'human',
+      to: [],
+      kind: 'note',
+      text:
+        `resuming: this pause was raised because that turn might be wedged, and the turn has ` +
+        `since ended. Nobody decided this -- the question stopped existing. The pause and its ` +
+        `withdrawal are both above.`,
+      supersession: true,
+    })
+    // Not awaited: `continue()` releases the suspended loop, and awaiting it inside the
+    // event handler that resumed it would nest the run within its own notification.
+    void handle.continue().catch(() => {
+      // The run ended while this was in flight. There is nothing to resume and nothing to
+      // report: the outcome the operator receives already says the run is over.
+    })
+  }
+
+  /** A resume `#trackSupersession` owes, held while a rotation is in flight (#636). */
+  #resumeAfterRotation: { handle: RunHandle; pause: RunPause } | undefined
+
+  /** Pay it, if that same pause is still up: the operator may have answered it, or ended the run. */
+  #resumeIfRotationsSettled(): void {
+    const owed = this.#resumeAfterRotation
+    if (!owed || this.#rotationsInFlight.size > 0) return
+    this.#resumeAfterRotation = undefined
+    if (owed.handle.pause === owed.pause) this.#resumeUndecided(owed.handle)
   }
 
   #refusalFor(p: RelayParticipant, verdict: Verdict): PauseModelRefusal | undefined {
@@ -4319,7 +4388,7 @@ export class Relay {
     // not assigning anything.
     if (!attempt) return
     // The verdict as it stands NOW, which is not always the one the turn was failed on, and is
-    // sometimes not a verdict at all. `supersessionOf` answers in THREE states and all three mean
+    // sometimes not a verdict at all. `#supersessionOf` answers in THREE states and all three mean
     // different things:
     //
     //   - `undefined` — no revision names this `turn_end`, so its own verdict stands;
@@ -4338,7 +4407,7 @@ export class Relay {
     // The pause raised over this turn already handles the no-replacement case explicitly -- see
     // `preSuperseded` at the guard, which tells the operator the verdict was withdrawn with
     // nothing put in its place. This is the same fact, reaching the permanent record.
-    const superseded = supersessionOf(lead.events, attempt.end)
+    const superseded = this.#supersessionOf(attempt.end)
     const settled = superseded === undefined ? attempt.end : superseded.replacement
     const ended = settled?.verdict.outcome
     const record: TargetingRecord = attempt.admitted
@@ -4585,7 +4654,8 @@ export class Relay {
       throw new TurnAbandonedError(p.id, `${p.id}'s session was closed before this turn could be sent`)
     }
     await this.#awaitCommandTurns(p, closed)
-    if (!activeTurn(p.events)) {
+    const open = () => activeTurn(this.#heardFrom(p.session))
+    if (!open()) {
       this.#handle?.noteForceSend(p.id, 'sent', 0)
       return
     }
@@ -4593,10 +4663,10 @@ export class Relay {
     const bound = this.#opts.sendPreconditionMs ?? DEFAULT_SEND_PRECONDITION_MS
     const startedAt = Date.now()
     const eventsAtStart = p.events.length
-    let turn = activeTurn(p.events)
+    let turn = open()
     while (turn && Date.now() - startedAt < bound && !closed.done) {
       await Promise.race([new Promise((r) => setTimeout(r, 100)), closed.promise])
-      turn = activeTurn(p.events)
+      turn = open()
     }
     // Closed under us while waiting. Same reasoning as above, and checked after the loop rather
     // than inside it so the last look at `activeTurn` still counts: a close that ended the turn
@@ -4691,26 +4761,27 @@ export class Relay {
    * as it treats one on a dispatched turn.
    */
   async #awaitCommandTurns(p: RelayParticipant, closed: { done: boolean; promise: Promise<void> }): Promise<void> {
-    if (this.#commandTurns.size === 0) return
-    const unended = (): string | undefined => {
-      let open: string | undefined
-      for (const e of p.events) {
-        if (e.type === 'turn_start' && this.#commandTurns.has(String(e.turnKey))) open = String(e.turnKey)
-        else if (e.type === 'turn_end' && open !== undefined && (e.turnKey === undefined || String(e.turnKey) === open)) {
-          this.#commandTurns.delete(open)
-          open = undefined
-        }
+    // Off `p.session` each time it is asked, so a seat that changes hands stops waiting.
+    const unended = (): boolean => {
+      const turns = this.#commandTurns.get(p.session)
+      if (!turns) return false
+      const heard = this.#heardFrom(p.session)
+      for (const start of turns) {
+        const ended = heard
+          .slice(heard.indexOf(start) + 1)
+          .some((e) => e.type === 'turn_end' && (e.turnKey === undefined || e.turnKey === start.turnKey))
+        if (ended) turns.delete(start)
       }
-      return open
+      return turns.size > 0
     }
     const startedAt = Date.now()
-    let key = unended()
-    if (key === undefined) return
-    while (key !== undefined && !closed.done) {
+    let waiting = unended()
+    if (!waiting) return
+    while (waiting && !closed.done) {
       await Promise.race([new Promise((r) => setTimeout(r, TURN_POLL_MS)), closed.promise])
-      key = unended()
+      waiting = unended()
     }
-    if (key !== undefined) {
+    if (waiting) {
       throw new TurnAbandonedError(p.id, `${p.id}'s session was closed while the turn its command opened was still running`)
     }
     const elapsed = Date.now() - startedAt
@@ -4730,7 +4801,7 @@ export class Relay {
   /**
    * Watch for the turn a just-submitted command opens, and remember it (#300).
    *
-   * `before` is the seat's event count at the moment of submission, so only a `turn_start`
+   * `before` is the session's event count at the moment of submission, so only a `turn_start`
    * that arrived AFTER the keystrokes can be taken for the command's -- and only one carrying
    * the command's own text, exact on the trimmed line, which is the same test the adapters
    * apply to its echo (`#takeRawEcho`). A turn the seat began for some other reason in the
@@ -4741,12 +4812,12 @@ export class Relay {
    * not as a failure, because the seam says the outcome is unobserved and this is the one
    * observation that IS available.
    */
-  async #observeCommandTurn(p: RelayParticipant, before: number, line: string): Promise<void> {
+  async #observeCommandTurn(p: RelayParticipant, session: AgentSession, before: number, line: string): Promise<void> {
     const bound = this.#opts.commandTurnOpenMs ?? DEFAULT_COMMAND_TURN_OPEN_MS
     const startedAt = Date.now()
     const closed = this.#closeSignal(p.id)
     const opened = (): AgentEvent | undefined =>
-      p.events
+      this.#heardFrom(session)
         .slice(before)
         .find((e) => e.type === 'turn_start' && e.replay !== true && e.prompt.trim() === line.trim())
     let start = opened()
@@ -4755,7 +4826,7 @@ export class Relay {
       start = opened()
     }
     if (!start || start.type !== 'turn_start') return
-    this.#commandTurns.add(String(start.turnKey))
+    this.#commandTurns.set(session, (this.#commandTurns.get(session) ?? new Set()).add(start))
     this.#record({
       from: 'orchestrator',
       fromRank: 'human',
@@ -5426,6 +5497,8 @@ export class Relay {
       liveness?: { participant: RelayParticipant; emittedBefore: number }
       conflict?: AuthorityConflict
       verdictOf?: { participant: string; endSeq: number }
+      /** The event `verdictOf` names, which a number does not identify across a rotation (#621). */
+      restsOn?: TurnEndEvent
       /** `rotation_candidate` only: which class of degradation raised it (#247). */
       candidate?: { assessedAs: Assessment['reason'] }
       /** `operator_checkpoint` only: which checkpoint this pause is about. See `RunPause`. */
@@ -5651,8 +5724,9 @@ export class Relay {
     // Read here, after the last await, off the turn the pause rests on (#563): one place for every
     // seat, and it sees a refusal that replaced a deadline verdict during the reading above.
     const rests = p.verdictOf && this.#participants.get(p.verdictOf.participant)
-    const end = rests?.events.find((e): e is TurnEndEvent => e.type === 'turn_end' && e.seq === p.verdictOf!.endSeq)
-    const standing = rests && end && (supersessionOf(rests.events, end)?.replacement ?? end).verdict
+    const end = p.restsOn
+    const endedIn = end && this.#streamOf.get(end)
+    const standing = end && (this.#supersessionOf(end)?.replacement ?? end).verdict
     const modelRefusal = rests && standing && this.#refusalFor(rests, standing)
     if (modelRefusal) {
       const why = standing!.provenance.map((v) => `${v.source}: ${v.detail}`)
@@ -5759,7 +5833,7 @@ export class Relay {
             },
           }),
       atSeq: this.#seq,
-    })
+    }, endedIn)
     // Set by the line above; nothing runs between the two that could clear it -- with the one
     // exception the guard above already returned on, an ended handle, which `pauseAt` refuses to
     // install a pause on. Read as a value rather than asserted non-null so that a future ending
@@ -5767,11 +5841,14 @@ export class Relay {
     // so the emit and the refresher below cannot be handed a pause that does not exist.
     const pause = handle.pause
     if (!pause) return handle.outcome ?? this.#end('stopped')
-    // Which session is in the seat right now, read before the operator can change it. #118 needs
-    // the same fact for the same reason: an operator who ROTATED and then resumed did not answer
+    // Which session is in the seat right now, by its stream, read before the operator can change
+    // it. #118 needs the same fact for the same reason: an operator who ROTATED and then resumed did not answer
     // a question about this evidence, they replaced the thing the evidence was about, and
     // remembering that as an answer would silence the first pause raised against a new session.
-    const answering = p.latch?.seat.session
+    //
+    // Whose ENDING it is, where there is one: the seat can change hands while the child is being
+    // measured above, and the answer is then about a session that is already gone (#621).
+    const answering = endedIn ?? (p.latch && this.#heardFrom(p.latch.seat.session))
     this.#stream.emit({ type: 'pause', pause })
     // Started here and stopped in the `finally`, so its lifetime is exactly the suspension.
     // Nothing else in this method may return between the two.
@@ -5814,7 +5891,7 @@ export class Relay {
     // child that went quiet mid-decision is what they answered about -- latching the opening
     // `working` there would silence a later working pause on the strength of a reading nobody
     // saw. `#armIncomplete` takes it from there, and remembers nothing but a live child.
-    if (p.latch && p.latch.seat.session === answering) {
+    if (p.latch && this.#heardFrom(p.latch.seat.session) === answering) {
       // The verdict as it stands NOW, not the one the pause opened with. `#trackSupersession`
       // amends a pause in place while the operator reads it -- a `timed_out` withdrawn and
       // replaced with `completed`, or with a different fault -- and the answer they gave was
@@ -5851,7 +5928,7 @@ export class Relay {
    * writing down because it points at a different mechanism: the loop is suspended at `await
    * deciding` above for the whole pause, so `#halt` cannot run again, and a watchdog `revision`
    * or replacement `turn_end` arriving meanwhile goes to `#trackSupersession`, which amends THE
-   * SAME `RunPause` in place (`src/relay/run.ts:1280`). There was one pause, read twice. The
+   * SAME `RunPause` in place (`src/relay/run.ts:1289`). There was one pause, read twice. The
    * evidence was not re-derived because nothing had re-derived it since it was captured -- which
    * is the same defect, reached by a shorter path than the report proposed.
    *
@@ -7676,19 +7753,20 @@ export class Relay {
       // list are exactly the two that can type into a composer -- so reaching this is a
       // registration that declared a list for an adapter that cannot deliver one, and refusing
       // is better than typing into something that has no composer.
-      if (!impl.session.submitRaw) {
+      const { session } = impl
+      if (!session.submitRaw) {
         refuse(ruling.command, `${impl.agent} has no composer to deliver a command to, whatever its policy declares`)
         continue
       }
 
-      let before = impl.events.length
+      let before = this.#heardFrom(session).length
       try {
         // The same wait, and the same consequences, as any other send. If the bound expires
         // this cancels and closes the seat and throws, exactly as it would for an instruction:
         // a command is input, and a seat that cannot take input cannot take this either.
         await this.#awaitSendable(impl)
-        before = impl.events.length
-        await impl.session.submitRaw(ruling.line, `advisor command via ${lead.id}`)
+        before = this.#heardFrom(session).length
+        await session.submitRaw(ruling.line, `advisor command via ${lead.id}`)
       } catch (e) {
         // Caught rather than propagated, and only here. `#awaitSendable`'s give-up path has
         // already cancelled and closed the seat by the time it throws, so the run is ending
@@ -7714,7 +7792,7 @@ export class Relay {
       })
       // Then the one thing about it that CAN be observed: whether the seat opened a turn for it.
       // Tracked so the next send waits for that turn rather than landing inside it (#300).
-      await this.#observeCommandTurn(impl, before, ruling.line)
+      await this.#observeCommandTurn(impl, session, before, ruling.line)
     }
   }
 
@@ -7808,7 +7886,7 @@ export class Relay {
    */
   async #brief(handle: RunHandle | undefined, p: RelayParticipant, prompt: string): Promise<RunOutcome | undefined> {
     const { end, emittedBefore } = await this.#exchange(p, prompt)
-    const verdict = (supersessionOf(p.events, end)?.replacement ?? end).verdict
+    const verdict = (this.#supersessionOf(end)?.replacement ?? end).verdict
     if (!verdict.modelRefusal) return undefined
     return this.#halt(handle, {
       subject: { reason: 'turn_incomplete', participant: p.id },
@@ -7816,6 +7894,7 @@ export class Relay {
       evidence: verdict.provenance.map((v) => `${v.source}: ${v.detail}`),
       liveness: { participant: p, emittedBefore },
       verdictOf: { participant: p.id, endSeq: end.seq },
+      restsOn: end,
     })
   }
 
@@ -8751,9 +8830,9 @@ export class Relay {
         //
         // Resolved BEFORE the guard, not beside it, so there is one answer rather than a
         // dispatch decision and a record that can disagree about which verdict this turn ended
-        // on. With no revision -- every ordinary turn -- `supersessionOf` returns undefined and
+        // on. With no revision -- every ordinary turn -- `#supersessionOf` returns undefined and
         // `current` is `next.end`, so nothing about the common path moves.
-        const superseded = supersessionOf(lead.events, next.end)
+        const superseded = this.#supersessionOf(next.end)
         const current = superseded?.replacement ?? next.end
         if (superseded) {
           this.#record({
@@ -8796,7 +8875,7 @@ export class Relay {
         if (handle && current.verdict.outcome !== 'completed') {
           this.#verdictPause = {
             handle,
-            participant: lead.id,
+            stream: this.#streamOf.get(current),
             endSeq: current.seq,
             outcome: current.verdict.outcome,
             withdrawn: preSuperseded !== undefined,
@@ -8969,6 +9048,7 @@ export class Relay {
             evidence: [...evidence, ...lastExchangeEvidence()],
             liveness: { participant: lead, emittedBefore: next.emittedBefore },
             verdictOf: { participant: lead.id, endSeq: current.seq },
+            restsOn: current,
             // Raised already-superseded when the verdict behind it was withdrawn with nothing
             // put in its place, so the operator is never asked to adjudicate a claim the system
             // has retracted without being told it was retracted.
@@ -9764,7 +9844,7 @@ export class Relay {
         // transcript settle window that follows — the same window that is there because a
         // late `Stop` is expected. Pausing on a verdict the system has already retracted asks
         // the human to adjudicate nothing at all, so the current one is used instead.
-        const already = supersessionOf(seat.events, report.end)
+        const already = this.#supersessionOf(report.end)
         const current = already?.replacement ?? report.end
         if (already) {
           this.#record({
@@ -9809,7 +9889,7 @@ export class Relay {
           if (handle) {
             this.#verdictPause = {
               handle,
-              participant: seat.id,
+              stream: this.#streamOf.get(current),
               endSeq: current.seq,
               outcome: current.verdict.outcome,
               withdrawn: pre !== undefined,
@@ -9821,6 +9901,7 @@ export class Relay {
             evidence: current.verdict.provenance.map((p) => `${p.source}: ${p.detail}`),
             liveness: { participant: seat, emittedBefore: report.emittedBefore },
             verdictOf: { participant: seat.id, endSeq: current.seq },
+            restsOn: current,
             // The pause #107 counted nine of. `current` and not `report.end`, so a verdict the
             // adapter has already withdrawn and replaced is remembered as the one the operator
             // was actually shown -- the same value the detail and the grade above were taken
@@ -10239,6 +10320,7 @@ export class Relay {
       return await this.#rotateSeatTransaction(impl, advisor, cfg, reason, intent)
     } finally {
       this.#rotationsInFlight.delete(seatId)
+      this.#resumeIfRotationsSettled()
     }
   }
 
@@ -10390,24 +10472,23 @@ export class Relay {
       //
       // The audition's reader is kept rather than restarted: it is already the single
       // consumer of that session's queue, and attaching a second one would split the
-      // stream. Retargeting it means giving it the promoted identity and the one events
-      // array both objects now share -- the old session's reader retires itself on its
-      // next event, because `#attach` checks that it still owns `p.session`.
+      // stream. Retargeting it means making the SEAT the one that session speaks for, and
+      // the retired session no one's -- its reader stops at its next event.
+      this.#holders.delete(impl.session)
+      this.#holders.set(result.replacement, impl)
       audition.events.unshift(...impl.events)
       // Flags raised while the replacement was AUDITIONING were recorded against
       // `<seat>~replacement`, because `#raiseFlag` stores whichever id the participant had at
-      // the time. Rewriting the object's id below does not move them, and the closing question
+      // the time. Promotion does not move them, and the closing question
       // selects a seat's flags by the stable id -- so without this they are never shown to the
       // seat, never superseded, and if the seat happens to restate one it becomes a SECOND
       // outstanding entry. That is #131's inflated-duplicate defect reappearing by another
       // route, inside the change that fixes it.
       //
-      // Rewritten rather than filtered at the read site, for the reason the id is rewritten at
-      // all: an audition that is promoted IS this seat, retrospectively, and every other record
-      // of it already says so. Found by an independent review of this change, not by a test --
+      // Rewritten rather than filtered at the read site: an audition that is promoted IS this
+      // seat, retrospectively, and every other record of it already says so. Found by an independent review of this change, not by a test --
       // there was none for a flag raised during an audition, and there is one now.
       for (const f of this.flags) if (f.participant === audition.id) f.participant = impl.id
-      audition.id = impl.id
       impl.session = result.replacement
       impl.events = audition.events
       impl.baselineGeneration = 0
@@ -10604,8 +10685,9 @@ export class Relay {
       // has still taken the session away, and leaving the signal unfired would park a polling turn
       // on a session nobody is coming back to -- which is the leak, reinstated on the path least
       // able to afford it.
+      const session = p.session
       try {
-        await p.session.close('graceful')
+        await session.close('graceful')
       } finally {
         // The forwarding barrier, and it is in the `finally` on purpose. `close()` returning means
         // the adapter has said everything it is going to; this means the relay has HEARD it.
@@ -10624,7 +10706,7 @@ export class Relay {
         // exceptional path would replace a discarded verdict with a hang. `catch` because a
         // reader that threw has still stopped reading, and teardown is not where that gets
         // reported.
-        await this.#forwarding.get(p.id)?.catch(() => {})
+        await this.#forwarding.get(session)?.catch(() => {})
         this.#closeSignal(p.id).fire()
       }
     }

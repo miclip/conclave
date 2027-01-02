@@ -19,6 +19,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
+import type { Verdict } from '../contract/outcome.ts'
 import type { AgentSession } from '../contract/session.ts'
 import { AgentRegistry } from '../registry/registry.ts'
 import { FakeRotationSession } from '../rotation/fakeSession.ts'
@@ -1944,4 +1945,129 @@ test('an embedder cannot label its own rotation as the detector’s (#75)', asyn
     'operator_requested',
     'the pause is what classifies a public rotation, and there was none — the passed value is not read',
   )
+})
+
+// ---------------------------------------------------------------------------------------------
+// #621: numbers restart with each session, and a rotation joins two sessions into one `events`.
+
+const LATE_TIMEOUT: Verdict = {
+  outcome: 'timed_out',
+  confidence: 'uncertain',
+  provenance: [{ source: 'watchdog', detail: 'no output, and no Stop' }],
+}
+const LATE_STOP: Verdict = {
+  outcome: 'completed',
+  confidence: 'proven',
+  provenance: [{ source: 'hook', detail: 'the late Stop' }],
+}
+const REPLACEMENT_FAILED: Verdict = {
+  outcome: 'unknown_abnormal_end',
+  confidence: 'proven',
+  provenance: [{ source: 'transcript', detail: 'the replacement turn broke off' }],
+}
+const PARTIAL = 'Half of the second thing, and then'
+
+/**
+ * A whole run in which the seat rotates and the replacement's first WORKING turn fails.
+ *
+ * Both sessions spend turn 0 on something other than work -- the briefing for the retired one,
+ * the audition for the replacement -- so turn 1 ends at the same number in each. The retired
+ * session compacts by generation alone, because the event would take a number and shift its own.
+ *
+ * Stops at the pause if there is one and aborts there, so nothing after it is the run's doing.
+ */
+async function failAfterRotation(
+  t: TestContext,
+  o: { retiredWithdraws: boolean; verdict?: Verdict },
+) {
+  const advisor = new FakeRotationSession('advisor', 'codex', [
+    'Do the first thing.',
+    HANDOFF,
+    'Do the second thing.',
+    'DONE',
+  ])
+  const old = new FakeRotationSession('old', 'claude', ['ack', 'Did the first thing.'])
+  if (o.retiredWithdraws) old.endTurn = { index: 1, verdict: LATE_TIMEOUT, withdraw: LATE_STOP }
+  let sends = 0
+  old.onSend = () => {
+    if (sends++ === 1) old.compactionGeneration = 1
+  }
+  const verdict = o.verdict ?? REPLACEMENT_FAILED
+  const fresh = new FakeRotationSession('fresh', 'claude', [ACCEPTED, PARTIAL])
+  fresh.endTurn = { index: 1, verdict }
+
+  const relay = await relayOf(repo(t), advisor, [old, fresh], { maxAdvisorTurns: 4 })
+  t.after(() => relay.stop())
+  const run = relay.start('Keep the work moving.')
+  const pause = await run.untilPause()
+  const heard = [...advisor.received]
+  if (pause) await run.abort()
+  const outcome = await run.result()
+
+  // The premise, read off the joined stream rather than assumed: without the collision these
+  // tests would pass for having missed it.
+  const seat = relay.participants.find((p) => p.rank === 'implementer')!
+  assert.equal(relay.rotationWatch.rotations, 1)
+  assert.equal(seat.session, fresh)
+  const failed = seat.events.findIndex((e) => e.type === 'turn_end' && e.verdict === verdict)
+  assert.ok(failed > 0, 'the replacement’s failure is in the stream')
+  const { seq } = seat.events[failed]!
+  const before = seat.events.slice(0, failed)
+  assert.ok(before.some((e) => e.type === 'turn_end' && e.seq === seq), 'the retired session ended a turn at that number')
+  assert.equal(
+    before.some((e) => e.type === 'revision' && e.replaces.includes(seq)),
+    o.retiredWithdraws,
+    'and withdrew it, if this run says so',
+  )
+  assert.ok(!seat.events.slice(failed).some((e) => e.type === 'revision'), 'nothing withdrew the replacement’s own')
+
+  const second = relay.tasks().find(({ task }) => /second thing/.test(task.instruction))
+  assert.ok(second, 'the second instruction was admitted')
+  return { relay, pause, heard, outcome, grade: second.runtime.grade, end: second.runtime.end }
+}
+
+test('a failure after a rotation is RECORDED as itself, not as the retired session’s ending (#621)', async (t) => {
+  const { relay, grade, end } = await failAfterRotation(t, { retiredWithdraws: true })
+  const withdrawals = relay.log.filter((m) => m.kind === 'note' && /verdict was withdrawn/.test(m.text)).map((m) => m.text)
+  assert.deepEqual(
+    { grade, end: end?.verdict, withdrawals: withdrawals.length },
+    // One: the retired session's own, which really happened.
+    { grade: { outcome: 'unknown_abnormal_end', superseded: false }, end: REPLACEMENT_FAILED, withdrawals: 1 },
+    withdrawals.join('\n'),
+  )
+})
+
+test('the OPERATOR is asked about a failure after a rotation (#621)', async (t) => {
+  const { pause, outcome } = await failAfterRotation(t, { retiredWithdraws: true })
+  assert.ok(pause, `the run never paused; it ended '${outcome.reason}'`)
+  assert.equal(pause.reason, 'turn_incomplete')
+  assert.match(pause.detail, /unknown_abnormal_end/)
+  assert.ok(pause.evidence.some((e) => /the replacement turn broke off/.test(e)), pause.evidence.join('\n'))
+  assert.equal(pause.superseded, undefined, 'nothing has withdrawn it')
+})
+
+test('the ADVISOR is not handed a failed turn’s partial prose as a report after a rotation (#621)', async (t) => {
+  const { heard } = await failAfterRotation(t, { retiredWithdraws: true })
+  assert.ok(heard.some((m) => m.includes('Did the first thing.')), 'the completed report did reach it')
+  assert.deepEqual(heard.filter((m) => m.includes(PARTIAL)), [])
+})
+
+test('control: the same failure where the retired session withdrew nothing (#621)', async (t) => {
+  const { pause, heard, grade } = await failAfterRotation(t, { retiredWithdraws: false })
+  assert.equal(pause?.reason, 'turn_incomplete')
+  assert.deepEqual(grade, { outcome: 'unknown_abnormal_end', superseded: false })
+  assert.deepEqual(heard.filter((m) => m.includes(PARTIAL)), [])
+})
+
+test('a pause reads its OWN verdict after a rotation, not the retired ending at that number (#621)', async (t) => {
+  // The second lookup, and it needs no withdrawal: the retired session ended a turn at the same
+  // number, so the first match is its `completed` and the refusal is never seen.
+  const modelRefusal = { code: 'model_not_found', subreason: 'model_not_in_accessible_catalog' }
+  const { pause } = await failAfterRotation(t, {
+    retiredWithdraws: false,
+    verdict: { ...REPLACEMENT_FAILED, modelRefusal },
+  })
+  assert.ok(pause)
+  assert.equal(pause.modelRefusal?.code, 'model_not_found')
+  assert.deepEqual(pause.options, ['abort'])
 })

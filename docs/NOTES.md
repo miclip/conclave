@@ -527,13 +527,13 @@ it appears again, keep the assertion text and the file it came from before anyth
 
 2. Every consumer of a snapshot's `compactionGeneration` on main, and whether a pre-view snapshot can reach it:
 
-   - `#considerRotation` (`src/relay/relay.ts:6162`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6386-6390, :6432-6436, :6458, :6519-6529, :6534-6537`): runs only after a completed implementer turn (`src/relay/relay.ts:9893`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:1099-1111`), unless that turn was a `/review`: its hook names the reviewer's rollout, and there is no view until the session's own is found (#590). Claude's view is created at boot (`src/adapters/claude.ts:1755-1759`). Otherwise it cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2865`) and `assess()` would see no delta.
+   - `#considerRotation` (`src/relay/relay.ts:6239`, plus downstream `#acknowledge`/`#answeredByReplacement` at `src/relay/relay.ts:6463-6467, :6509-6513, :6535, :6596-6606, :6611-6614`): runs only after a completed implementer turn (`src/relay/relay.ts:9974`). A completed first turn means Codex's `SessionStart` hook already delivered `transcript_path` (`src/adapters/codex.ts:1099-1111`), unless that turn was a `/review`: its hook names the reviewer's rollout, and there is no view until the session's own is found (#590). Claude's view is created at boot (`src/adapters/claude.ts:1755-1759`). Otherwise it cannot observe pre-view — and would be inert anyway, since `baselineGeneration` starts at 0 (`src/relay/relay.ts:2854`) and `assess()` would see no delta.
 
    - `runReport` (`src/relay/report.ts:330-340`): reachable — a never-prompted Codex participant is snapshotted pre-view and the report records 0. But a session that never received a turn has no context and nothing to compact, so a verified read would also return 0; the report is descriptive, nothing acts on it, and it already carries the documented permanent-0 limitation from `KimiPrintAdapter`/`OpenCodeRunAdapter` (`src/adapters/kimi.ts:763`; the OpenCode run-per-turn adapter carried the same limitation and was replaced in #217).
 
    - `rotate` (`src/rotation/rotate.ts:410`): reachable — both adapters initialize `#state = 'running'` (`src/adapters/claude.ts:2509`, `src/adapters/codex.ts:1613`), so rotating an idle never-prompted Codex seat records `handoff.compactionGeneration: 0` from a pre-view snapshot. On main that field is written once and read nowhere in production (`src/rotation/handoff.ts:80` is the definition; only tests read it). Dead data unless an external embedder reads it — and again the value equals what a verified read of a never-prompted session would produce.
 
-   - Snapshot reads at `src/workspace/sessionRecord.ts:1850` and `src/relay/relay.ts:4912` consume only `snap.turns`; unaffected.
+   - Snapshot reads at `src/workspace/sessionRecord.ts:1850` and `src/relay/relay.ts:4983` consume only `snap.turns`; unaffected.
 
    **Conclusion:** there is no live misstatement of fact on main today. What is missing is provenance — a 0 meaning "not looked" is indistinguishable from "looked, none" — and no consumer on main acts on that distinction.
 
@@ -757,7 +757,7 @@ since its last full rewrite, and is dropped there, because the view never names 
 | Where | What it holds | Effect |
 |---|---|---|
 | Relay, `activeTurn()` | the live stream, matched by number | a rewrite can no longer reopen a finished turn |
-| `status.json` | `pause.verdictOf.endSeq`, an adapter number | names one event; read it against that seat's current session |
+| `status.json` | `pause.verdictOf.endSeq`, an adapter number | names one event, in the session whose turn raised the pause. That is NOT always the seat's current one: a pause outlives a rotation made at it |
 | `conclave events`, `events.ndjson` | the envelope's own `seq`, and the adapter's under `event.seq` | the envelope is as it was; `event.seq` no longer repeats within a session |
 | Run report, `audit()`, `pause.atSeq`, resume | `RelayMessage.seq` | none |
 | Commit trailer `Conclave-Advisor-Turn` | `Task.origin`, the advisor's `turn_end` number | the value differs; it is a label, and nothing matches on it |
@@ -771,12 +771,60 @@ event in each.
 
 - *The adapters never match across sessions.* Each has its own numbering, and its `replaces` names
   only what it delivered itself.
-- *The relay can.* After a rotation it holds both streams in one array and searches all of it, so a
-  retired session's revision can match an ending of its replacement, and lend it the wrong verdict.
-  Run on the relay's own `supersessionOf` with events written by hand, and not in a whole run. It was
-  so before #596 and is not fixed by it: #621.
-- *An operator's unexpired wait may.* It is keyed by seat and `endSeq`, and is not cleared by a
-  rotation. From reading the code only.
+- *The relay did, until #621.* After a rotation it holds both streams in one array, and searched all
+  of it, so a retired session's revision could match an ending of its replacement and lend it the
+  wrong verdict. Reproduced in whole runs over fake sessions. It now looks only in the stream of the
+  session that said the ending. The array is still the seat's whole history.
+- *An operator's unexpired wait did too.* It was keyed by seat and `endSeq` and outlived a rotation.
+  It is now kept per session, so a replacement does not inherit it and a rollback does not lose it.
+
+### Who matches on a number or a key, and in whose stream (#621)
+
+Every reader found by searching `src` and `bin` for `seq`, `endSeq`, `replaces` and `turnKey`.
+`RelayParticipant.events` is the seat's history, and joins every session it has held. The relay also
+keeps each session's own stream, and each event leads to the stream it is in.
+
+| Reader | Matches on | Looks in |
+|---|---|---|
+| `#supersessionOf`: grading, targeting, briefing, a pause's verdict | `replaces` | the ending's own stream |
+| `#trackSupersession`: a pause already up | `endSeq` | the stream of the ending it rests on |
+| `RunHandle` waits | `endSeq` | the same |
+| `#armIncomplete`, a remembered answer | no number; the seat | the same, so it is not kept for a replacement |
+| `#awaitCommandTurns`, `#observeCommandTurn` | `turnKey`, prompt text | the session the command was typed into |
+| `#awaitSendable`, by `activeTurn()` | both | the current session's stream |
+| `#exchangeTurn` | `turnKey` | the seat's history from the send on; a seat in an exchange cannot be rotated |
+| the console's `/continue`, by `activeTurn()` | both | the seat's history. Safe: a promoted replacement has ended a turn, which closes whatever was open before it |
+| `conclave events`, `events.ndjson`, `status.json` | nothing; they only carry the numbers | no session is named, so an outside reader has to infer it: #639 |
+
+A report can wait in the queue while the run is paused on another seat. It is not graded until it is
+taken, and `rotateSeat` refuses a seat with an ungraded turn, so its session is still the one in the
+seat. A seat CAN change hands between the grade and the pause, while the child is being measured.
+
+**What it takes with a real adapter.** From reading the adapters; the tests are over fake sessions,
+whose short turns make the numbers agree every time. A lookup that CAN find the wrong event is not
+yet a fault anyone can see: that also needs the wrong event to say something the right one does not.
+
+Numbers start again in every session of every adapter, but messages and tool calls take numbers too,
+so two endings sharing one is a coincidence. Keys: Claude's and Codex's are the CLI's own, except the
+fallback `unkeyed-N` for a hook that names no turn, which repeats. OpenCode's carry the session id.
+Kimi's are `kimi-N`, and repeat in every session.
+
+| Fault | Can the lookup collide? | Where it shows |
+|---|---|---|
+| Graded on the retired session's ending | Claude, Codex, OpenCode, on a number. Not Kimi, which sends no revisions | the same three: a failed turn is recorded and routed as completed |
+| A pause missing its own model refusal | all, on a number | Codex only. The refusal is all that is taken from the ending found, and no other adapter reports one |
+| A wait inherited | all, on a number | the replacement's pause says somebody chose to wait. Hardly for Kimi, whose turn ends with its process, leaving nothing to wait for |
+| A command's wait ended early | Claude and Codex, on `unkeyed-N` | the same two: the run gives up at the send bound. Kimi's keys repeat but it takes no commands |
+| A replacement held by a command it never ran | no collision needed | Claude and Codex, rotated at a pause while the command's turn is open. Not OpenCode: it posts the command and emits no `turn_start`, so there is no turn to wait for |
+| The first replacement still speaking for the seat | no collision needed for its activity; a number, to withdraw a pause | all, after a second rotation, for an event not yet handed over when its session closed. Withdrawing a pause needs a revision, so not Kimi |
+| The run resumed under a rotation (#636) | no collision needed | Claude, Codex, OpenCode: a late signal that the turn completed, while rotating at the pause about it |
+| `stop()` not waiting for the seat's reader (#637) | no collision needed | all, after one rotation, where the close itself establishes a verdict. Whether it does is a race on each (#146) |
+
+**How likely.** Rare so far, because rotation is. The 282 event logs kept on one development machine
+on 2027-01-02 hold one run that got as far as an audition, and no status there records a completed
+rotation. They hold 20 late signals, 15 of them an implementer's, and no `unkeyed-` key. So none of
+these has been seen in a real run. They would matter to a project that rotates often, and the last
+two first: they need one rotation and no coincidence. Those logs are one machine's and not a sample of use.
 
 **Older readers and older records.** A new run does not restore an older record's `endSeq` as a live
 lookup key: `--resume` replays the routing log as text, and no message in it carries one. A reader
