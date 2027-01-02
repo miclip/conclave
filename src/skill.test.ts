@@ -160,7 +160,8 @@ test('#183 the skill does not induce caution in place of describing mechanism', 
 function cli(args: string[], home: string): { code: number; out: string } {
   const r = spawnSync('node', [join(REPO, 'bin', 'conclave.ts'), ...args], {
     encoding: 'utf8',
-    env: { ...process.env, HOME: home },
+    // Empty as well, because it outranks HOME and `skill install` follows it (#617).
+    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
   })
   return { code: r.status ?? -1, out: `${r.stdout}${r.stderr}` }
 }

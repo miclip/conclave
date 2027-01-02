@@ -70,6 +70,11 @@ If you set `CODEX_HOME`, Codex seats use that directory's login, config, hooks a
 `~/.codex`. A relative value means the directory you started Conclave from. The directory must
 exist; Codex refuses one that does not, so Conclave does too.
 
+If you set `CLAUDE_CONFIG_DIR`, Claude seats and `conclave skill install` use that directory instead of
+`~/.claude`; a relative value is taken the same way, and Claude creates a missing directory. On macOS a
+custom directory [needs its own login](https://code.claude.com/docs/en/authentication#credential-management),
+even if you are signed in with `~/.claude`.
+
 `config check` answers for the directory it is run from. To ask which projects are affected:
 
 ```sh

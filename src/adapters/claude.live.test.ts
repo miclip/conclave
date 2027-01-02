@@ -34,6 +34,7 @@ import { sanitizedCopy } from '../process/childenv.ts'
 import { PtyProcess } from '../process/pty.ts'
 import { InputQueue } from '../process/input.ts'
 import type { AgentEvent, SessionSnapshot, TurnEndEvent } from '../contract/session.ts'
+import { redirectClaudeHome, withClaudeHome } from '../testkit/claudeHome.ts'
 import { containAdapterRunDirs, tempDir } from '../testkit/tempDir.ts'
 import { standingOutcomes } from '../testkit/withdrawals.ts'
 
@@ -402,10 +403,8 @@ test('a directory claude has never seen still boots, because the dialog gets ans
   // other session the operator has open, and the failure mode is losing THEIR data.
   //
   // So the child gets its own HOME instead, and the mutation lands in a directory this test
-  // deletes. It cannot be done with CLAUDE_CONFIG_DIR: `sanitizedCopy` strips every CLAUDE*
-  // variable, and rightly -- see `childenv.ts` on CLAUDE_CODE_CHILD_SESSION, whose claim is
-  // qualified by MODE and holds in the pty mode this file drives (#238) -- and `assertClean`
-  // throws rather than let one through. HOME is on the allowlist, so it is the seam that exists.
+  // deletes. `withClaudeHome` says why CLAUDE_CONFIG_DIR is taken away with it (#617). The child has
+  // its environment once `start` returns, so this process is redirected for no longer than that.
   //
   // Authentication survives on macOS because the OAuth credentials are in the Keychain, which is
   // per-user rather than per-HOME. On Linux they are a file under ~/.claude, so it is symlinked
@@ -428,10 +427,11 @@ test('a directory claude has never seen still boots, because the dialog gets ans
   }
 
   const dir = tempDir(t, 'conclave-trust')
-  process.env.HOME = home
   let session: ClaudePtyHookAdapter | undefined
   try {
-    session = await ClaudePtyHookAdapter.start({ cwd: dir, role: 'implementer' })
+    session = await withClaudeHome(process.env, home, () =>
+      ClaudePtyHookAdapter.start({ cwd: dir, role: 'implementer' }),
+    )
     assert.equal(session.isReady, true, 'an untrusted directory must not block SessionStart')
     // The acceptance is reported, and reported with the directory it applied to. Verified on
     // 2.1.232: ready in 2.1s from a directory with no trust record.
@@ -451,7 +451,6 @@ test('a directory claude has never seen still boots, because the dialog gets ans
     assert.ok(recorded, 'claude must have recorded a trust decision for the directory')
     assert.equal(recorded[1].hasTrustDialogAccepted, true, 'and it must be an ACCEPTANCE')
   } finally {
-    process.env.HOME = realHome
     await session?.close('graceful')
     // Swept twice, with a pause. The child's hooks are separate processes that inherited the
     // sandbox HOME, and one still exiting after `close` will happily recreate a directory under
@@ -538,9 +537,8 @@ test('#238 CLAUDE_CODE_CHILD_SESSION suppresses the transcript in PTY mode, and 
   /** One real turn in a real pty, with the variable forced in or left out. */
   const runOnce = async (withVar: boolean): Promise<{ wrote: number; answered: boolean }> => {
     const before = transcripts()
-    const env = sanitizedCopy(process.env as Record<string, string>, {
-      extra: { HOME: home },
-    }) as Record<string, string>
+    const env = sanitizedCopy(process.env as Record<string, string>)
+    redirectClaudeHome(env, home)
     // Put back exactly the thing under test, AFTER the guard, which is the only way to get it
     // past `assertClean` -- and the reason this cannot be done through the adapter at all.
     if (withVar) env['CLAUDE_CODE_CHILD_SESSION'] = '1'

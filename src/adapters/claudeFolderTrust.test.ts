@@ -237,6 +237,15 @@ test('a boot that fails after we answered says what it sent, and still offers th
   assert.match(msg, /--dangerously-skip-permissions does NOT cover it/)
 })
 
+test('#617 both trust remedies name the file this seat keeps trust in', () => {
+  const trust: FolderTrustAcceptance = { directory: '/w', keys: ['1', '\r'], at: 1 }
+  const seat = { screen: DIALOG, cwd: '/w', alive: true, configFile: '/chosen/.claude.json' }
+  for (const msg of [bootFailureMessage(seat), bootFailureMessage({ ...seat, trust })]) {
+    assert.match(msg, /hasTrustDialogAccepted to true in \/chosen\/\.claude\.json\./)
+    assert.ok(!msg.includes('~/.claude.json'), msg)
+  }
+})
+
 test('the pre-existing diagnostics survive, including the unanswered-dialog one', () => {
   // Answering can itself fail to run — a build where the detection never matched, a dialog
   // whose wording changed. The message that shipped before #108 is still the right one there,
