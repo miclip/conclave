@@ -89,11 +89,14 @@ function serializeArgs(input: unknown): string | undefined {
 const CLAUDE_COMPACTION_ATTACHMENTS = new Set(['compact_file_reference'])
 
 /**
- * What Claude Code writes into the transcript when a turn is interrupted (#225).
+ * What Claude Code writes into the transcript when a turn is interrupted (#225), by an ESC or by
+ * a refused permission, which adds ` for tool use`.
  *
- * It arrives as a USER message whose content is a plain string, which is the same shape as a
- * prompt -- so without this it opens a new turn whose prompt is the marker, leaves the real
- * turn `in_progress` forever, and hides the one piece of evidence that the turn ended.
+ * It is a USER record whose content is a LIST of one text block, and its `promptId` names the turn
+ * that stopped. Measured on 2.1.358, and the same in transcripts from 2.1.250, 2.1.259 and
+ * 2.1.281, which lack only the `rowSource: "harness"` it has now. This used to look for a plain
+ * STRING, which is what a prompt is: it missed every real interruption and took a prompt quoting
+ * the marker for one (#599).
  *
  * This matters beyond tidiness. The #174 retry may only re-type a message once the CHILD has
  * confirmed the turn ended, and no hook says so: `SessionEnd`, `Stop` and `StopFailure` are the
@@ -103,10 +106,29 @@ const CLAUDE_COMPACTION_ATTACHMENTS = new Set(['compact_file_reference'])
  * pins both halves of that so the next version cannot quietly change either.
  *
  * So the transcript is the only place the child records it, and reading it is what makes the
- * retry reachable on a Claude seat at all. The trailing `[^\]]*` is the program's own: it
- * matches the marker with or without the suffix Claude Code appends.
+ * retry reachable on a Claude seat at all. These two texts are the only ones seen, and nothing
+ * else is taken for one: a new wording costs a seat that waits for `cancel()`, where a guess
+ * could free a seat that is still working.
  */
-export const CLAUDE_INTERRUPTION = /^\[Request interrupted by user[^\]]*\]/
+export const CLAUDE_INTERRUPTIONS: readonly string[] = [
+  '[Request interrupted by user]',
+  '[Request interrupted by user for tool use]',
+]
+
+/**
+ * The prompt this record says was interrupted, or `undefined` if it says no such thing.
+ *
+ * By structure and not by the phrase, which a prompt, a tool result or a model may quote.
+ */
+function interruptedPrompt(d: Record<string, any>): string | undefined {
+  const content = d['message']?.content
+  if (d['isSidechain'] || !Array.isArray(content) || content.length !== 1) return undefined
+  // Absent as late as 2.1.281. Present, it says who wrote the record, and only the harness counts.
+  if (d['rowSource'] !== undefined && d['rowSource'] !== 'harness') return undefined
+  const [block] = content
+  if (block?.type !== 'text' || !CLAUDE_INTERRUPTIONS.includes(block.text)) return undefined
+  return typeof d['promptId'] === 'string' ? d['promptId'] : undefined
+}
 
 export function parseClaude(records: Record<string, any>[]): ParsedTranscript {
   const turns: TurnRecord[] = []
@@ -128,25 +150,25 @@ export function parseClaude(records: Record<string, any>[]): ParsedTranscript {
       }
       case 'user': {
         const content = d.message?.content
-        if (typeof content === 'string' && CLAUDE_INTERRUPTION.test(content.trim())) {
-          // NOT a prompt, though it is shaped exactly like one. The child is recording that the
-          // turn above it was interrupted, so it CLOSES that turn rather than opening another.
+        const interrupted = interruptedPrompt(d)
+        if (interrupted !== undefined) {
+          // The child is recording that a turn was interrupted, so it CLOSES the turn it names,
+          // and no other: one naming an earlier turn says nothing about the one running now.
           //
           // `cancelled` rather than a new outcome: the union already says what this is, and its
           // own note is that cancellation is known "because we caused it". Here the child says
           // so as well, which is the difference between our record of typing ESC and evidence
           // the child acted on it (#225).
-          if (current) {
-            current.state = 'cancelled'
-            current = undefined
-          }
+          const named = turns.findLast((t) => t.promptId === interrupted)
+          if (named) named.state = 'cancelled'
+          if (named === current) current = undefined
         } else if (typeof content === 'string') {
           // A plain-string user message is a prompt; a list is tool results coming back.
           current = {
-            // Claude Code has no per-turn id in the transcript itself -- prompt_id
-            // arrives only via hooks. Index keeps the view usable standalone; the
-            // adapter overwrites it once a hook supplies the real key.
+            // Positional, and the adapter overwrites it once a hook supplies the real key.
+            // `promptId` is that key where the record carries one.
             key: turnKey(`claude-transcript-turn-${turns.length}`),
+            ...(typeof d.promptId === 'string' ? { promptId: d.promptId } : {}),
             prompt: content,
             state: 'in_progress',
             toolCalls: [],

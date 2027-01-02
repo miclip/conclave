@@ -13,8 +13,8 @@
  *    Claude Code HOOK reports a cancellation. This log IS the evidence behind an `assumed`
  *    confidence grade, so it has to mean something.
  *
- *    Claude Code does record an interruption in its TRANSCRIPT, and one decision reads it
- *    (#225) -- but it reaches `TurnState.childClosure` and not the classifier, so this log
+ *    Claude Code does record an interruption in its TRANSCRIPT, and two decisions read it
+ *    (#225, #599) -- but it reaches `TurnState.childClosure` and not the classifier, so this log
  *    is still the whole of what grades a `cancelled` verdict.
  *
  * When input ownership is `external`, actions can enter the child without passing
